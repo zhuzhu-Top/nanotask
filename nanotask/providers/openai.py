@@ -107,14 +107,9 @@ class OpenAIProvider:
         cancel: CancellationToken | None = None,
     ) -> ProviderResponse:
         if self.api_surface == "responses":
-            try:
-                return await self._complete_responses(
-                    system_prompt, messages, tools, ephemeral_tail, cache_key, on_delta, cancel
-                )
-            except ProviderError as exc:
-                if exc.status_code not in {404, 405, 501}:
-                    raise
-                self.api_surface = "chat"
+            return await self._complete_responses(
+                system_prompt, messages, tools, ephemeral_tail, cache_key, on_delta, cancel
+            )
         return await self._complete_chat(
             system_prompt, messages, tools, ephemeral_tail, cache_key, on_delta, cancel
         )
@@ -225,6 +220,8 @@ class OpenAIProvider:
             if not isinstance(choices, list) or not choices:
                 continue
             choice = choices[0]
+            if choice.get("finish_reason") == "content_filter":
+                raise ProviderError("content_filter")
             if choice.get("finish_reason"):
                 state_box["finish_reason"] = str(choice["finish_reason"])
             delta = choice.get("delta")
@@ -348,6 +345,8 @@ async def _handle_responses_event(
         if delta:
             text_chunks.append(delta)
             await _emit_delta(on_delta, delta)
+    elif ev_type == "response.refusal.done":
+        raise ProviderError(str(event.get("refusal") or ev_type))
     elif ev_type in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
         delta = str(event.get("delta", ""))
         if delta:
@@ -363,17 +362,25 @@ async def _handle_responses_event(
             ordered_keys.append(key)
         calls_by_key[key]["arguments"] += str(event.get("delta", ""))
     elif ev_type in {"response.failed", "error"}:
-        raise ProviderError(str(event.get("error") or event.get("message") or "Responses stream failed"))
-    elif ev_type == "response.incomplete":
+        response = event.get("response")
+        nested_error = response.get("error") if isinstance(response, Mapping) else None
+        raise ProviderError(str(event.get("error") or nested_error or event.get("message") or "Responses stream failed"))
+    elif ev_type in {"response.incomplete", "response.completed"}:
+        _finish_responses_stream(event.get("response"), state_box, incomplete=ev_type == "response.incomplete")
+
+
+def _finish_responses_stream(response: Any, state_box: dict[str, Any], *, incomplete: bool) -> None:
+    if incomplete:
         state_box["finish_reason"] = "length"
-        resp_obj = event.get("response")
-        if isinstance(resp_obj, Mapping):
-            state_box["usage"] = _parse_usage(resp_obj.get("usage"))
-    elif ev_type == "response.completed":
-        resp_obj = event.get("response")
-        if isinstance(resp_obj, Mapping):
-            state_box["usage"] = _parse_usage(resp_obj.get("usage"))
-            state_box["finish_reason"] = str(resp_obj.get("status", "completed"))
+    if not isinstance(response, Mapping):
+        return
+    if incomplete:
+        details = response.get("incomplete_details")
+        if isinstance(details, Mapping) and details.get("reason") == "content_filter":
+            raise ProviderError(str(details.get("message") or details["reason"]))
+    else:
+        state_box["finish_reason"] = str(response.get("status", "completed"))
+    state_box["usage"] = _parse_usage(response.get("usage"))
 
 
 def _upsert_responses_call(

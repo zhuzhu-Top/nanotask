@@ -97,7 +97,7 @@ function fixtureRun(event: RunEventView, settings: SettingsView): RunView {
     host_id: String(p.host_id ?? "local"), workspace: String(p.workspace ?? "."),
     model: queued ? String(p.model || settings.provider.model) : "", system_prompt: "", tools: [],
     user_prompt: "", checkpoint_snapshot_id: "", checkpoint_backend: "", status: queued ? "created" : "running",
-    outcome: null, turn: 0, streaming_text: "", final_text: "", error: null, pending_approval: null, human_request_reason: "",
+    can_resume: false, outcome: null, turn: 0, streaming_text: "", final_text: "", error: null, pending_approval: null, human_request_reason: "",
     context: { estimated_tokens: 0, total_tokens: 0, compactions: 0,
       context_window_tokens: settings.policy.context_window_tokens, last_real_input_tokens: 0,
       last_cached_tokens: 0, occupancy_pct: 0, cache_hit_pct: 0, decayed_images: 0, pinned_facts: [] },

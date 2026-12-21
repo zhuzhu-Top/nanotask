@@ -68,16 +68,19 @@ describe("workspace event projection", () => {
       event(11, "approval.requested", { approval_id: "approval" }),
       event(12, "human.requested", { reason: "verify" }),
       event(13, "error.raised", { message: "transient" }),
-      event(14, "run.finished", { status: "failed", outcome: "failure", error: "failed" }),
-      event(15, "run.started"),
+      event(14, "run.finished", { status: "failed", can_resume: true, outcome: "failure", error: "failed" }),
+      event(15, "run.started", { model: "selected-model" }),
     ];
     fixture(event(1, "hook.decision"));
     const seed = store().runDetails.r;
+    fixture(...events.slice(0, -1));
+    expect(store().runDetails.r.can_resume).toBe(true);
     fixture(...events);
     const expected = store().runDetails.r;
     expect(store().snapshot.threads.r.title).toBe(`${"😀".repeat(42)} A...`);
     expect(store().snapshot.runs.r).toMatchObject({ has_mission: true, tool_call_count: 1 });
-    expect(expected).toMatchObject({ final_text: "answer", streaming_text: "", status: "running", outcome: null,
+    expect(expected).toMatchObject({ final_text: "answer", streaming_text: "", status: "running", can_resume: false,
+      model: "selected-model", outcome: null,
       error: "", pending_approval: null, human_request_reason: "", mission: { goal: "test", phases: [{ status: "planned" }] },
       context: { compactions: 2, total_tokens: 23, occupancy_pct: 50, cache_hit_pct: 25, pinned_facts: ["fact"] },
       artifacts: [{ id: "a" }], tool_calls: [{ call_id: "c", arguments: { x: 1 }, output: "full output" }],

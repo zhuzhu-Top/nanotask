@@ -200,6 +200,7 @@ export interface RunView {
   checkpoint_snapshot_id: string;
   checkpoint_backend: string;
   status: string;
+  can_resume: boolean;
   outcome: string | null;
   turn: number;
   streaming_text: string;

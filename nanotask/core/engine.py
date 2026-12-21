@@ -115,6 +115,7 @@ class RunEngine:
                 "turn": state.turn,
                 "resume_gen": state.resume_generation,
                 "thread_id": state.thread_id,
+                "model": self.provider.model,
                 "system_prompt": state.system_prompt,
                 "tools": list(self.tools.names()),
                 "prompt": latest_user_prompt,

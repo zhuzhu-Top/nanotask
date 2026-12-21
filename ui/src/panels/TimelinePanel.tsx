@@ -45,7 +45,7 @@ interface Props {
   onResume?: (runId: string) => void;
   onSteer: (text: string) => void;
   onCancel: () => void;
-  onFork?: () => void;
+  onFork?: (runId: string, atTurn?: number) => void;
   onOpenFile?: (path: string, host?: string) => void;
   onOpenMission?: () => void;
   onRequestRestore?: (runId: string, snapshotId: string, prompt: string) => void;
@@ -586,7 +586,7 @@ export function TimelinePanel({
 
           {runs.map((run) => {
             const callsById = indexCalls(run.tool_calls);
-            const canResume = ["interrupted", "failed", "cancelled"].includes(run.status);
+            const aborted = ["interrupted", "failed", "cancelled"].includes(run.status);
             const liveCalls = run.status === "running" ? run.tool_calls.filter((tc) => tc.status === "running") : [];
             const liveDisplays = liveCalls.map((tc) => ({ tc, display: describeTool(tc.name, tc.arguments) }));
             const currentActivity = liveDisplays[0]?.display.activity;
@@ -815,32 +815,45 @@ export function TimelinePanel({
                 </div>
               )}
 
-              {(run.error || canResume) && (
-                <div className="flex items-start justify-between gap-3 rounded-xl border border-bad/45 bg-bad/10 px-4 py-3 text-sm text-bad">
-                  <div className="min-w-0 flex-1 break-words">
-                    <div className="font-semibold">{t("Run {status}", { status: canResume ? run.status : "failed" })}</div>
-                    <div className="mt-0.5 font-mono text-xs">{run.error}</div>
+              {(run.error || aborted) && (
+                <div className="space-y-3 rounded-xl border border-bad/45 bg-bad/10 px-4 py-3 text-sm text-bad">
+                  <div className="break-words">
+                    <div className="font-semibold">{t("Run {status}", { status: aborted ? run.status : "failed" })}</div>
+                    <div className="mt-0.5 whitespace-pre-wrap font-mono text-xs">{run.error}</div>
                   </div>
-                  {canResume && onResume && !isRunning && (
-                    <button
-                      type="button"
-                      onClick={() => onResume(run.run_id)}
-                      className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-hover"
-                    >
-                      {t("Resume Checkpoint")}
-                    </button>
-                  )}
-                  {run.user_prompt && !isRunning && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSubmitting(true);
-                        onStartRun(run.user_prompt, []);
-                      }}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-bad/40 bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-hover"
-                    >
-                      <RotateCcw className="h-3 w-3" /> {t("Retry")}
-                    </button>
+                  {aborted && !isRunning && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {run.can_resume && onResume && (
+                        <button
+                          type="button"
+                          onClick={() => onResume(run.run_id)}
+                          className="rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-accent-ink hover:bg-accent-hover"
+                        >
+                          {t("Resume Checkpoint")}
+                        </button>
+                      )}
+                      {onFork && run.turn > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => onFork(run.run_id, run.turn - 1)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-hover"
+                        >
+                          <GitFork className="h-3 w-3" /> {t("Fork at Turn {n}", { n: run.turn - 1 })}
+                        </button>
+                      )}
+                      {run.user_prompt && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSubmitting(true);
+                            onStartRun(run.user_prompt, []);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-hover"
+                        >
+                          <RotateCcw className="h-3 w-3" /> {t("Restart")}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -961,7 +974,7 @@ export function TimelinePanel({
               {activeRun && !isRunning && onFork && (
                 <button
                   type="button"
-                  onClick={onFork}
+                  onClick={() => onFork(activeRun.run_id)}
                   className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-ink-secondary hover:bg-surface-hover hover:text-ink"
                 >
                   <GitFork className="h-3.5 w-3.5" /> {t("Fork Run")}

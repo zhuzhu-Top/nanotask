@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Literal
 
 import httpx
 import pytest
@@ -138,31 +139,46 @@ async def test_http_400_retry_is_selective_and_bounded(
     assert attempts == (3 if retry else 1)
 
 
-@pytest.mark.parametrize("status", [404, 405, 501, 401])
-async def test_responses_fallback_only_for_missing_endpoint(status: int) -> None:
+@pytest.mark.parametrize("status", [400, 401, 404, 405, 501])
+async def test_responses_errors_do_not_switch_api_surface(status: int) -> None:
     paths: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.path)
-        if request.url.path.endswith("/responses"):
-            return httpx.Response(status, json={"error": {"message": "unavailable"}})
-        body = json.loads(request.content)
-        assert body["messages"][0] == {"role": "system", "content": "workspace rules"}
-        return httpx.Response(200, stream=_AsyncBytesStream([
-            b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
-        ]))
+        return httpx.Response(status, json={"error": {"message": "unavailable"}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAIProvider(base_url="https://mock.local/v1", api_surface="responses", client=client)
-        if status == 401:
-            with pytest.raises(Exception, match="401"):
-                await provider.complete("workspace rules", [], [])
-            assert provider.api_surface == "responses" and paths == ["/v1/responses"]
-        else:
-            for _ in range(2):
-                assert (await provider.complete("workspace rules", [], [])).text == "ok"
-            assert provider.api_surface == "chat"
-            assert paths == ["/v1/responses", "/v1/chat/completions", "/v1/chat/completions"]
+        with pytest.raises(ProviderError, match=str(status)):
+            await provider.complete("workspace rules", [], [])
+        assert provider.api_surface == "responses" and paths == ["/v1/responses"]
+
+
+@pytest.mark.parametrize(("surface", "event", "error"), [
+    ("chat", {"choices": [{"finish_reason": "content_filter"}]}, "content_filter"),
+    ("responses", {"type": "response.refusal.done", "refusal": "Request refused"}, "Request refused"),
+    ("responses", {"type": "response.incomplete", "response": {
+        "incomplete_details": {"reason": "content_filter"},
+    }}, "content_filter"),
+    ("responses", {"type": "response.failed", "response": {
+        "error": {"message": "Rejected by upstream"},
+    }}, "Rejected by upstream"),
+])
+async def test_streamed_policy_rejection_is_an_error(
+    surface: Literal["chat", "responses"], event: dict[str, object], error: str,
+) -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, text=f"data: {json.dumps(event)}\n\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAIProvider(base_url="https://mock.local/v1", api_surface=surface, client=client)
+        with pytest.raises(ProviderError, match=error):
+            await provider.complete("workspace rules", [], [])
+        assert provider.api_surface == surface
+        assert paths == ["/v1/responses" if surface == "responses" else "/v1/chat/completions"]
 
 
 async def test_openai_chat_completions_streaming() -> None:

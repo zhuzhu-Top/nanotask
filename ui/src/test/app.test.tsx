@@ -101,19 +101,43 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
     window.localStorage.clear();
   });
 
-  it.each(["interrupted", "failed", "cancelled"])("resumes a %s run by ID", async (status) => {
+  it.each([
+    ["interrupted", true, 1], ["failed", true, 2], ["cancelled", false, 3], ["failed", false, 0],
+  ] as const)("offers explicit actions for a %s run (checkpoint=%s, turn=%i)", async (status, canResume, turn) => {
     const wsSend = vi.spyOn(NanoTaskWSClient.prototype, "send").mockImplementation(() => {});
     const connect = vi.spyOn(NanoTaskWSClient.prototype, "connect").mockImplementation(() => {});
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
     try {
       render(<App />);
       await waitFor(() => expect(connect).toHaveBeenCalled());
-      act(() => useAppStore.getState().applyFixtureJsonl(SAMPLE_FIXTURE_JSONL + "\n" + JSON.stringify({
-        run_id: "run_demo", seq: 10, kind: "run.finished", payload: { status }, timestamp: "",
-      })));
-      expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("button", { name: "Resume Checkpoint" }));
-      expect(wsSend).toHaveBeenCalledWith({ type: "cmd.run.resume", payload: { run_id: "run_demo" } });
+      act(() => useAppStore.getState().applyFixtureJsonl([
+        SAMPLE_FIXTURE_JSONL,
+        JSON.stringify({ run_id: "run_demo", seq: 10, kind: "turn.started", payload: { turn } }),
+        JSON.stringify({ run_id: "run_demo", seq: 11, kind: "run.finished",
+          payload: { status, can_resume: canResume, error: "Provider HTTP 400: rejected" } }),
+      ].join("\n")));
+      expect(screen.getByText("Provider HTTP 400: rejected")).toBeInTheDocument();
+      expect(wsSend.mock.calls.filter(([msg]) => /^cmd\.(run|settings)\./.test(msg.type))).toEqual([]);
+      const restart = screen.getByRole("button", { name: "Restart" });
+      expect(restart).not.toHaveClass("bg-accent");
+      if (canResume) {
+        const resume = screen.getByRole("button", { name: "Resume Checkpoint" });
+        expect(resume).toHaveClass("bg-accent");
+        fireEvent.click(resume);
+        expect(wsSend).toHaveBeenLastCalledWith({ type: "cmd.run.resume", payload: { run_id: "run_demo" } });
+      } else {
+        expect(screen.queryByRole("button", { name: "Resume Checkpoint" })).not.toBeInTheDocument();
+      }
+      if (turn > 1) {
+        fireEvent.click(screen.getByRole("button", { name: `Fork at Turn ${turn - 1}` }));
+        expect(wsSend).toHaveBeenLastCalledWith({ type: "cmd.run.fork", payload: { run_id: "run_demo", at_turn: turn - 1 } });
+      } else {
+        expect(screen.queryByRole("button", { name: /Fork at Turn/ })).not.toBeInTheDocument();
+      }
+      fireEvent.click(restart);
+      expect(wsSend).toHaveBeenLastCalledWith({ type: "cmd.run.start", payload: {
+        prompt: "Check pyproject.toml and summarize", host_id: "local", thread_id: "run_demo", read_only: false, attachments: [],
+      } });
     } finally {
       wsSend.mockRestore();
       connect.mockRestore();
