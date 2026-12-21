@@ -6,6 +6,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 
@@ -272,8 +273,10 @@ async def test_skills_and_mcp_and_subagents_and_git_and_guardrails(tmp_path: Pat
     assert good_call.plain_text() == "pong:7"
 
     # 3. SubagentPack depth enforcement
-    async def mock_child(req: ChildRunRequest) -> RunResult:
-        return RunResult(run_id=req.child_run_id, status=RunStatus.COMPLETED, outcome=RunOutcome.SUCCESS, final_text=f"child:{req.role.name}", error=None, turns=1, usage=__import__("nanotask.core").core.TokenUsage())
+    async def mock_child(req: ChildRunRequest, admission: AbstractAsyncContextManager[None]) -> RunResult:
+        async with admission:
+            return RunResult(req.child_run_id, RunStatus.COMPLETED, RunOutcome.SUCCESS,
+                             f"child:{req.role.name}", None, 1, ctx.state.usage)
 
     sub_reg = _TestRegistrar()
     SubagentPack(mock_child, max_depth=1).register(sub_reg)

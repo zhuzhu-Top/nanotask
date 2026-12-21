@@ -23,7 +23,6 @@ from nanotask.core import (
 )
 from nanotask.packs import (
     BackgroundProcessManager,
-    ChildRunRequest,
     MCPGateway,
     SelfDevManager,
     SubagentRegistry,
@@ -370,7 +369,7 @@ class ControlPlaneHub:
                 self.subagents.cancel_children(run_id, reason)
                 return {"ok": True}
             if run_id in self.subagents.children:
-                await self.subagents.cancel_one(run_id)
+                await self.subagents.cancel_one(run_id, reason)
                 return {"ok": True}
             return {"ok": False}
         if kind == "cmd.run.steer":
@@ -1226,7 +1225,7 @@ class ControlPlaneHub:
                 exec_recorder=self._host_directory if has_remote_hosts else None,
                 subagent_registry=self.subagents,
                 child_event_listener=self._on_run_event,
-                on_child_started=self._on_child_started,
+                on_child_handle=self._on_child_handle,
                 selfdev_manager=self._selfdev_manager_for(host_id, target.workspace),
                 self_dev_enabled=pol.self_dev_enabled,
                 on_selfdev_reload=self.request_supervised_reload if pol.self_dev_enabled else None,
@@ -1304,43 +1303,17 @@ class ControlPlaneHub:
             raise KeyError(f"unknown run_id: {run_id}")
         return handle
 
-    def _on_child_started(
-        self,
-        handle: RunHandle,
-        req: ChildRunRequest,
-        child_host_id: str,
-        child_model: str,
-    ) -> None:
-        """Immediately register a spawned child subagent into UIProjection so it streams live to the UI."""
-        parent = self.projection.snapshot.runs.get(req.parent_run_id)
-        thread_id = req.thread_id or (parent.thread_id if parent else self.projection.snapshot.active_thread_id)
-        ws = str(handle.state.metadata["workspace"])
-        run_view = self.projection.register_run(
-            req.child_run_id,
-            thread_id,
-            parent_run_id=req.parent_run_id,
-            role=req.role.name,
-            background=req.background,
-            host_id=child_host_id,
-            workspace=ws,
-            model=child_model or self._settings.provider.model,
-            prompt=req.prompt,
-        )
+    def _on_child_handle(self, handle: RunHandle) -> None:
         self._child_handles[handle.run_id] = handle
         self._set_engine_window(handle.engine, self._settings.policy.context_window_tokens)
+        child_task = self.subagents.children[handle.run_id].task
 
         def on_done(_: object) -> None:
             self._child_handles.pop(handle.run_id, None)
             self._schedule_reload_if_idle()
 
-        handle.add_done_callback(on_done)
-        patch = {
-            "type": "state.patch",
-            "seq": self.projection.snapshot.seq,
-            "payload": {"run_id": req.child_run_id, "run": run_view.model_dump(mode="json")},
-        }
-        self._patches.append(patch)
-        asyncio.create_task(self._broadcast(patch))
+        assert child_task is not None
+        child_task.add_done_callback(on_done)
 
     def _selfdev_manager_for(self, host_id: str, workspace: str) -> SelfDevManager | None:
         if host_id != "local":

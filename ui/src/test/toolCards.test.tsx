@@ -172,3 +172,18 @@ it("reuses completed and live semantic cards in the subagent inspector", () => {
   fireEvent.click(screen.getByRole("button", { name: /Edit app\.py/ }));
   expect(screen.getByText("+b")).toHaveClass("text-ok");
 });
+
+it("can cancel a queued subagent and displays its cancellation reason", () => {
+  const queued = { ...runningRun([]), status: "queued", parent_run_id: "parent" };
+  const onCancelRun = vi.fn();
+  const { rerender } = render(<SubagentPanel runs={{ [queued.run_id]: queued }} activeRunId={queued.run_id}
+    onSelectRun={vi.fn()} onCancelRun={onCancelRun} />);
+  expect(screen.getByText("· Queued")).toBeInTheDocument();
+  fireEvent.click(screen.getByTitle("Stop this subagent"));
+  expect(onCancelRun).toHaveBeenCalledWith(queued.run_id);
+  const cancelled = { ...queued, status: "cancelled", error: "Cancelled before admission" };
+  rerender(<SubagentPanel runs={{ [queued.run_id]: cancelled }} activeRunId={queued.run_id}
+    onSelectRun={vi.fn()} onCancelRun={onCancelRun} />);
+  expect(screen.queryByTitle("Stop this subagent")).not.toBeInTheDocument();
+  expect(screen.getByText("Cancelled before admission")).toBeInTheDocument();
+});

@@ -313,6 +313,7 @@ const zh: Record<string, string> = {
   "Revert file": "还原文件",
   "Stop background task": "停止后台任务",
   "Stop this subagent": "停止此子 Agent",
+  "Queued": "排队中",
   "Switch between full tool cards and compact phase-focused view": "在完整工具卡片与紧凑阶段视图间切换",
   "Toggle bottom docked Terminal (Ctrl+`)": "切换底部停靠终端 (Ctrl+`)",
   "Toggle line wrap": "切换自动换行",

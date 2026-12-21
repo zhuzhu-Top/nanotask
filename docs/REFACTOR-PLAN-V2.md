@@ -129,7 +129,7 @@ nanotask/
 │   └── ssh.py                      # ~/.ssh/config 解析、ControlMaster 复用池、远端 Daemon 隧道拉起与保活
 │
 ├── providers/                      # [L1] 模型接入层（零 Mixin）
-│   ├── base.py                     # ProviderCapabilities, DeltaCallback, ProviderError 分类
+│   ├── base.py                     # ProviderCapabilities，继承 core.ProviderError 的具体分类
 │   ├── transport.py                # 共享 HTTP/SSE 传输 + 退避重试 + Stall Watchdog + 密钥脱敏
 │   ├── openai.py                   # OpenAI-compatible (Responses API + Chat Completions)
 │   ├── anthropic.py                # Anthropic Messages API 原生适配

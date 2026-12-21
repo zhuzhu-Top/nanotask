@@ -7,16 +7,8 @@ import mimetypes
 from dataclasses import dataclass
 from pathlib import Path
 
+from nanotask.core.protocols import ProviderError
 from nanotask.core.types import ImagePart
-
-
-class ProviderError(RuntimeError):
-    """Base error for model provider failures."""
-
-    def __init__(self, message: str, *, status_code: int | None = None, retryable: bool = False) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.retryable = retryable
 
 
 class ProviderAuthError(ProviderError):

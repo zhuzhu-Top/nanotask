@@ -21,6 +21,15 @@ from nanotask.core.types import (
 DeltaCallback = Callable[[str], Awaitable[None] | None]
 
 
+class ProviderError(RuntimeError):
+    """Operational provider failure, distinct from cancellation or programming errors."""
+
+    def __init__(self, message: str, *, status_code: int | None = None, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
+
+
 class Provider(Protocol):
     model: str
 
@@ -69,7 +78,8 @@ class Store(Protocol):
 
 
 class ContextAssembler(Protocol):
-    async def build(self, state: RunState, tool_specs: Sequence[ToolSpec]) -> PromptContext: ...
+    async def build(self, state: RunState, tool_specs: Sequence[ToolSpec], *,
+                    cancel: CancellationToken | None = None) -> PromptContext: ...
 
 
 class ExitVerifier(Protocol):

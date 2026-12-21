@@ -6,6 +6,7 @@ import asyncio
 import copy
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from typing import Any
 
 from nanotask.app.handle import RunHandle
@@ -16,6 +17,7 @@ from nanotask.core import (
     ContentPart,
     ContextAssembler,
     EventBus,
+    EventKind,
     ExecutionTarget,
     ExitVerifier,
     Hook,
@@ -24,7 +26,9 @@ from nanotask.core import (
     Pack,
     Provider,
     RunBudget,
+    RunCancelledError,
     RunEngine,
+    RunOutcome,
     RunResult,
     RunState,
     RunStatus,
@@ -100,6 +104,7 @@ class Harness:
         run_id: str | None = None,
         deps: Mapping[str, Any] | None = None,
         cancel: CancellationToken | None = None,
+        admission: AbstractAsyncContextManager[None] | None = None,
     ) -> RunHandle:
         merged_deps = {**self.deps, **(dict(deps) if deps else {})}
         user_msg = Message.user(prompt, parts=parts, turn=0, pinned=True)
@@ -125,7 +130,7 @@ class Harness:
         )
         if state.run_id in self._handles or state.run_id in self._loading_runs:
             raise ValueError(f"run {state.run_id!r} already exists in this harness")
-        return self._launch(state, cancel, bootstrap=True, check_existing=run_id is not None)
+        return self._launch(state, cancel, bootstrap=True, check_existing=run_id is not None, admission=admission)
 
     async def resume(
         self,
@@ -162,15 +167,53 @@ class Harness:
         *,
         bootstrap: bool = False,
         check_existing: bool = False,
+        admission: AbstractAsyncContextManager[None] | None = None,
     ) -> RunHandle:
         token = cancel or CancellationToken()
+
+        async def _run() -> RunResult:
+            if bootstrap:
+                await self._run_bootstrap(state)
+            return await self.engine.run(state, cancel=token)
+
+        async def _publish(kind: EventKind, payload: dict[str, Any]) -> None:
+            event = await self.store.append_event(state.run_id, kind, payload)
+            state.last_event_seq = event.seq
+            await self.event_bus.publish(event)
+
+        async def _finish_admission(outcome: RunOutcome, error: str) -> None:
+            state.finish(outcome, error=error)
+            await self.store.save_run_summary(state)
+            await _publish(EventKind.RUN_FINISHED, {
+                "status": state.status.value, "outcome": outcome.value, "error": error,
+            })
 
         async def _drive() -> RunResult:
             if check_existing and await self.store.list_events(state.run_id):
                 raise ValueError(f"run {state.run_id!r} already exists; use resume instead")
-            if bootstrap:
-                await self._run_bootstrap(state)
-            return await self.engine.run(state, cancel=token)
+            if admission is None:
+                return await _run()
+            state.status = RunStatus.QUEUED
+            try:
+                await self.store.save_run_summary(state)
+                await _publish(EventKind.RUN_QUEUED, {
+                    **state.metadata, "thread_id": state.thread_id, "parent_run_id": state.parent_run_id,
+                    "prompt": state.messages[-1].metadata.get("display_prompt") or state.messages[-1].plain_text(),
+                })
+                async with admission:
+                    return await _run()
+            except RunCancelledError as exc:
+                await _finish_admission(RunOutcome.CANCELLED, exc.reason)
+                return self.engine.result_for_state(state)
+            except asyncio.CancelledError:
+                if state.status == RunStatus.QUEUED:
+                    token.cancel("queued run interrupted")
+                    await _finish_admission(RunOutcome.CANCELLED, token.reason)
+                raise
+            except Exception as exc:
+                if state.status == RunStatus.QUEUED:
+                    await _finish_admission(RunOutcome.FAILURE, str(exc))
+                raise
 
         task: asyncio.Future[RunResult]
         if state.status in {RunStatus.WAITING_APPROVAL, RunStatus.NEED_HUMAN}:

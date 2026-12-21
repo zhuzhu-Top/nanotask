@@ -36,7 +36,8 @@ from nanotask.core.types import (
 class DefaultContextAssembler:
     """Minimal fallback assembler used when no ContextPack is attached."""
 
-    async def build(self, state: RunState, tool_specs: Sequence[ToolSpec]) -> PromptContext:
+    async def build(self, state: RunState, tool_specs: Sequence[ToolSpec], *,
+                    cancel: CancellationToken | None = None) -> PromptContext:
         return PromptContext(
             system_prompt=state.system_prompt,
             messages=list(state.messages),
@@ -106,6 +107,7 @@ class RunEngine:
             if latest_user_msg is not None and isinstance(latest_user_msg.metadata.get("attachments"), list)
             else []
         )
+        await self.store.save_run_summary(state)
         await self._emit(
             state,
             EventKind.RUN_STARTED,
@@ -127,7 +129,6 @@ class RunEngine:
         await self.hooks.emit_before_run(state)
 
         try:
-            await self.store.save_run_summary(state)
             if state.turn == state.resume_generation == 0:
                 await self._save_checkpoint(state, {})
             if state.pending_tool_calls:
@@ -157,7 +158,8 @@ class RunEngine:
                 await self._emit(
                     state,
                     EventKind.RUN_FINISHED,
-                    {"status": state.status.value, "outcome": state.outcome.value if state.outcome else None},
+                    {"status": state.status.value, "outcome": state.outcome.value if state.outcome else None,
+                     "error": state.error},
                 )
         return self.result_for_state(state)
 
@@ -175,7 +177,7 @@ class RunEngine:
             await self._drain_steers(state)
             await self._emit(state, EventKind.TURN_STARTED, {"turn": state.turn})
 
-            prompt_ctx = await self.context_assembler.build(state, self.tools.specs())
+            prompt_ctx = await self.context_assembler.build(state, self.tools.specs(), cancel=cancel)
             tracker.budget = self.budget
             prompt_ctx.ephemeral_tail.append(tracker.meter_line())
             await self._emit(state, EventKind.CONTEXT_BUILT, prompt_ctx.manifest)

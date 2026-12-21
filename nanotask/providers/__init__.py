@@ -4,7 +4,6 @@ from nanotask.providers.anthropic import AnthropicProvider
 from nanotask.providers.base import (
     ProviderAuthError,
     ProviderCapabilities,
-    ProviderError,
     ProviderRateLimitError,
     ProviderStallError,
     ProviderTransportError,
@@ -21,7 +20,6 @@ __all__ = [
     "OpenAIProvider",
     "ProviderAuthError",
     "ProviderCapabilities",
-    "ProviderError",
     "ProviderRateLimitError",
     "ProviderStallError",
     "ProviderTransportError",

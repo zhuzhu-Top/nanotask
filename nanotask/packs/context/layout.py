@@ -5,8 +5,17 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
-from nanotask.core import ImagePart, Message, PromptContext, Provider, RunState, ToolSpec
+from nanotask.core import (
+    CancellationToken,
+    ImagePart,
+    Message,
+    PromptContext,
+    Provider,
+    RunState,
+    ToolSpec,
+)
 from nanotask.packs.context.compaction import (
     build_structured_handoff,
     clear_old_tool_observations,
@@ -55,7 +64,8 @@ class CacheFirstContextAssembler:
         self.artifacts_dir = artifacts_dir
         self.compaction_provider = compaction_provider
 
-    async def build(self, state: RunState, tool_specs: Sequence[ToolSpec]) -> PromptContext:
+    async def build(self, state: RunState, tool_specs: Sequence[ToolSpec], *,
+                    cancel: CancellationToken | None = None) -> PromptContext:
         # Step 1 (L1 media decay): strip pixels of old images FIRST so old screenshots
         # never trigger premature L2/L3 text compaction!
         decayed_messages, decayed_images = decay_old_images(
@@ -72,6 +82,7 @@ class CacheFirstContextAssembler:
 
         l2_cleared = 0
         l3_folded = False
+        semantic_compaction: dict[str, Any] | None = None
 
         # Step 3 (L2): Block observation clearing at soft threshold
         if occupancy >= self.soft_clear_ratio and occupancy < self.hard_handoff_ratio:
@@ -91,7 +102,7 @@ class CacheFirstContextAssembler:
         if occupancy >= self.hard_handoff_ratio:
             before = state.messages
             if self.compaction_provider is not None:
-                folded, _ = await semantic_compact_with_provider(
+                folded, semantic_compaction = await semantic_compact_with_provider(
                     self.compaction_provider,
                     state.messages,
                     mission=mission,
@@ -101,6 +112,7 @@ class CacheFirstContextAssembler:
                     artifacts_dir=self.artifacts_dir,
                     run_id=state.run_id,
                     current_turn=state.turn,
+                    cancel=cancel,
                 )
                 state.messages = folded
                 if not mission.is_empty():
@@ -139,7 +151,7 @@ class CacheFirstContextAssembler:
                 "sufficient, give the complete conclusion rather than continuing to explore."
             )
 
-        manifest = {
+        manifest: dict[str, Any] = {
             "turn": state.turn,
             "estimated_tokens": estimated_tokens,
             "context_window_tokens": self.context_window_tokens,
@@ -152,6 +164,8 @@ class CacheFirstContextAssembler:
             "l3_folded": l3_folded,
             "pinned_facts": list(state.pinned_facts),
         }
+        if semantic_compaction is not None:
+            manifest["semantic_compaction"] = semantic_compaction
         return PromptContext(
             system_prompt=state.system_prompt,
             messages=rendered_messages,

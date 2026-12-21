@@ -13,10 +13,10 @@ from typing import Any
 import httpx
 
 from nanotask.core.cancellation import CancellationToken, RunCancelledError
+from nanotask.core.protocols import ProviderError
 from nanotask.platform.secrets import SecretRedactor
 from nanotask.providers.base import (
     ProviderAuthError,
-    ProviderError,
     ProviderRateLimitError,
     ProviderStallError,
     ProviderTransportError,

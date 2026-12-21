@@ -5,9 +5,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import fnmatch
+import inspect
+import json
 import os
+import re
 import shlex
+import stat
+import sys
 from collections.abc import Mapping, Sequence
+from functools import cache
 from pathlib import Path, PurePosixPath
 from weakref import WeakValueDictionary
 
@@ -21,6 +27,121 @@ from nanotask.platform.ssh import build_ssh_auth_env, build_ssh_base_args
 _SSH_CONCURRENCY = 3
 _SSH_SLOTS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str, int | None], asyncio.Semaphore]
 _SSH_SLOTS = WeakValueDictionary()
+
+
+def _glob_brace_group(pattern: str) -> tuple[int, int, list[int]] | None:
+    stack: list[tuple[int, list[int]]] = []
+    group = None
+    # Treat a glob character class as opaque; its braces and commas are literal.
+    for token in re.finditer(r"\[!?\]?[^\]]*\]|[{},]", pattern):
+        char = token.group()
+        if char == "{":
+            stack.append((token.start(), []))
+        elif char == "," and stack:
+            stack[-1][1].append(token.start())
+        elif char == "}" and stack:
+            start, commas = stack.pop()
+            if commas and (group is None or start < group[0]):
+                group = (start, token.start(), commas)
+    return group
+
+
+def _glob_patterns(pattern: str) -> set[tuple[str, ...]]:
+    if "\x00" in pattern or len(pattern) > 4096:
+        raise ValueError("glob pattern contains NUL or exceeds 4096 characters")
+    pending = [pattern]
+    expanded = 1
+    paths: set[tuple[str, ...]] = set()
+    while pending:
+        branch = pending.pop()
+        group = _glob_brace_group(branch)
+        if group is not None:
+            start, end, commas = group
+            expanded += len(commas)
+            if expanded > 256:
+                raise ValueError("glob brace expansion exceeds 256 alternatives")
+            cuts = [start, *commas, end]
+            pending.extend(
+                branch[:start] + branch[a + 1:b] + branch[end + 1:]
+                for a, b in zip(cuts, cuts[1:], strict=False)
+            )
+            continue
+        if branch.startswith(("/", "\\")) or re.match(r"^[a-zA-Z]:", branch) or ".." in branch.split("/"):
+            raise ValueError("glob pattern must be relative to its root and cannot contain '..' components")
+        parts = tuple(part for part in branch.split("/") if part not in {"", "."})
+        if parts:
+            paths.add(parts if "/" in branch else ("**", *parts))
+    return paths
+
+
+def _glob_step(states: set[tuple[str, ...]], name: str) -> set[tuple[str, ...]]:
+    next_states = set()
+    for state in states:
+        while state and state[0] == "**":
+            next_states.add(state)  # Consume one component and keep recursing.
+            state = state[1:]  # Or consume zero components.
+        if state and fnmatch.fnmatchcase(name, state[0]):
+            next_states.add(state[1:])
+    return next_states
+
+
+def _glob_walk(base: Path, workspace: Path, patterns: set[tuple[str, ...]]) -> list[str]:
+    """Walk a canonical root without following or returning symlinks or junctions."""
+    if not base.is_dir():
+        raise NotADirectoryError(str(base))
+    try:
+        prefix = base.relative_to(workspace)
+    except ValueError:
+        prefix = base  # Explicitly permitted outside root: return absolute paths.
+    pending = [(base, prefix, patterns)] if patterns else []
+    matches = set()
+    while pending:
+        directory, rel, states = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                next_states = _glob_step(states, entry.name)
+                if not next_states:
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue  # Entry disappeared since scandir.
+                if stat.S_ISLNK(info.st_mode) or (
+                    sys.platform == "win32"
+                    and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                ):
+                    continue
+                path = rel / entry.name
+                if any(all(part == "**" for part in tail) for tail in next_states):
+                    matches.add(path.as_posix())
+                if stat.S_ISDIR(info.st_mode) and any(next_states):
+                    pending.append((directory / entry.name, path, next_states))
+    return sorted(matches)
+
+
+@cache
+def _ssh_glob_script() -> str:
+    # Ship the same traversal and matcher, not a second implementation requiring NanoTask on the host.
+    return (
+        "from __future__ import annotations\n"
+        "import fnmatch, json, os, re, stat, sys\nfrom pathlib import Path\n"
+        + "\n".join(inspect.getsource(function) for function in (
+            _glob_brace_group, _glob_patterns, _glob_step, _glob_walk,
+        ))
+        + """
+root, workspace, outside, pattern = json.loads(sys.argv[1])
+try:
+    workspace = Path(workspace).resolve()
+    base = Path(root).resolve(strict=True)
+except FileNotFoundError:
+    sys.exit(40)
+if not outside and base != workspace and workspace not in base.parents:
+    sys.exit(41)
+if not base.is_dir():
+    sys.exit(42)
+print(json.dumps(_glob_walk(base, workspace, _glob_patterns(pattern))))
+"""
+    )
 
 
 class LocalTarget:
@@ -145,17 +266,9 @@ class LocalTarget:
         return await asyncio.to_thread(_list)
 
     async def glob(self, pattern: str, *, root: str = ".") -> list[str]:
+        patterns = _glob_patterns(pattern)
         base = self.sandbox.resolve(root, write=False, must_exist=True)
-
-        def _glob() -> list[str]:
-            matches: list[str] = []
-            for item in sorted(base.rglob("*")):
-                rel = item.relative_to(base).as_posix()
-                if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(item.name, pattern):
-                    matches.append(self.sandbox.display_path(item))
-            return matches
-
-        return await asyncio.to_thread(_glob)
+        return await asyncio.to_thread(_glob_walk, base, self.sandbox.root, patterns)
 
     async def exec_command(
         self,
@@ -376,10 +489,27 @@ class SSHTarget:
         return items
 
     async def glob(self, pattern: str, *, root: str = ".") -> list[str]:
+        _glob_patterns(pattern)
         remote = self.resolve_remote_path(root, write=False)
-        cmd = f"cd {shlex.quote(remote)} && find . -maxdepth 8 -name {shlex.quote(pattern)} -print"
-        res = await self._ssh_exec(cmd)
-        return [line.removeprefix("./") for line in res.stdout.splitlines() if line.strip()]
+        request = json.dumps((remote, self.workspace, self.allow_outside_read, pattern))
+        res = await self._ssh_exec(shlex.join(["python3", "-I", "-c", _ssh_glob_script(), request]))
+        if res.timed_out:
+            raise TimeoutError(f"remote glob timed out ({remote})")
+        if res.exit_code == 40:
+            raise FileNotFoundError(remote)
+        if res.exit_code == 41:
+            raise SandboxViolationError(f"remote glob root escapes workspace: {root}")
+        if res.exit_code == 42:
+            raise NotADirectoryError(remote)
+        if res.exit_code != 0:
+            raise OSError(f"remote glob requires working python3 ({remote}): {res.stderr.strip()}")
+        try:
+            matches = json.loads(res.stdout)
+        except ValueError as exc:
+            raise OSError(f"invalid remote glob response ({remote})") from exc
+        if not isinstance(matches, list) or not all(isinstance(match, str) for match in matches):
+            raise OSError(f"invalid remote glob response ({remote})")
+        return matches
 
     async def exec_command(
         self,

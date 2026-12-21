@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Cpu,
   GitBranch,
   Loader2,
@@ -30,6 +31,9 @@ interface Props {
 type TreeFilter = "all" | "children" | "running";
 
 function StatusIcon({ status }: { status: string }) {
+  if (status === "queued") {
+    return <Clock className="h-3.5 w-3.5 shrink-0 text-ink-muted" />;
+  }
   if (status === "running" || status === "waiting_approval" || status === "waiting_human") {
     return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-ok" />;
   }
@@ -99,7 +103,7 @@ export function SubagentPanel({ runs, activeRunId, onSelectRun, onCancelRun, onO
     const isCollapsed = Boolean(collapsed[run.run_id]);
     const isSelected = selectedRun?.run_id === run.run_id;
     const isChild = run.parent_run_id !== null;
-    const isRunning = run.status === "running";
+    const canCancel = run.status === "running" || run.status === "queued";
 
     return (
       <div key={run.run_id} className="space-y-0.5">
@@ -156,10 +160,11 @@ export function SubagentPanel({ runs, activeRunId, onSelectRun, onCancelRun, onO
                 {run.model && <span>· {run.model}</span>}
                 <span>· T{run.turn}</span>
                 <span>· {run.tool_calls.length} tools</span>
+                {run.status === "queued" && <span>· {t("Queued")}</span>}
               </div>
             </button>
 
-            {isRunning && (
+            {canCancel && (
               <button
                 type="button"
                 title={t("Stop this subagent")}

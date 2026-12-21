@@ -157,6 +157,7 @@ async def test_async_subagent_inherits_ssh_and_streams_to_hub_projection(tmp_pat
 
     base = coding_harness(local_ws, provider=provider, store=store)
     hub = ControlPlaneHub(harness=base, supervisor=RunSupervisor(), hosts=hosts)
+    hub.subagents = shared_registry
 
     harness = coding_harness(
         local_ws,
@@ -166,7 +167,7 @@ async def test_async_subagent_inherits_ssh_and_streams_to_hub_projection(tmp_pat
         host_directory=stub_dir,
         subagent_registry=shared_registry,
         child_event_listener=hub._on_run_event,
-        on_child_started=hub._on_child_started,
+        on_child_handle=hub._on_child_handle,
     )
     harness.event_bus.add_listener(hub._on_run_event)
     hub.projection.register_run("run_root", "th_1", host_id="local", workspace=str(local_ws), prompt="Check mac async")
@@ -204,6 +205,12 @@ async def test_parent_lifecycle_with_running_and_queued_children(tmp_path: Path,
     registry = SubagentRegistry(max_concurrency=1)
     child_started = asyncio.Event()
     release_child = asyncio.Event()
+    patches: list[dict[str, Any]] = []
+    store = SQLiteStore(tmp_path / "runs.db")
+
+    async def broadcast(message: dict[str, Any]) -> None:
+        if message["type"] == "state.patch":
+            patches.append(message["payload"])
 
     class Provider(ReplayProvider):
         async def complete(self, system_prompt: str, messages: Any, tools: Any, **kwargs: Any) -> ProviderResponse:
@@ -229,7 +236,19 @@ async def test_parent_lifecycle_with_running_and_queued_children(tmp_path: Path,
             running, queued, pending = registry.list_for_thread("thread")
             assert [running.status, queued.status, pending.status] == ["running", "queued", "queued"]
             # An individually cancelled waiter exits while the only permit is still held.
-            assert (await asyncio.wait_for(registry.cancel_one(queued.child_run_id), 1))["status"] == "cancelled"
+            for child in (queued, pending):
+                view = hub.projection.snapshot.runs[child.child_run_id]
+                assert (view.status, view.parent_run_id, view.role) == ("queued", handle.run_id, "worker")
+                row = await store.get_run_summary(child.child_run_id)
+                assert row is not None and row["status"] == "queued"
+            reply = await asyncio.wait_for(hub.handle_command({
+                "type": "cmd.run.cancel", "payload": {"run_id": queued.child_run_id, "reason": "skip this child"},
+            }), 2)
+            assert reply == {"ok": True}
+            row = await store.get_run_summary(queued.child_run_id)
+            assert row is not None and (row["status"], row["error"]) == ("cancelled", "skip this child")
+            view = hub.projection.snapshot.runs[queued.child_run_id]
+            assert (view.status, view.error) == ("cancelled", "skip this child")
             assert running.status == "running"
             if finish == "failed":
                 raise RuntimeError("parent provider failed")
@@ -240,7 +259,13 @@ async def test_parent_lifecycle_with_running_and_queued_children(tmp_path: Path,
                 raise asyncio.CancelledError
             return ProviderResponse(text="parent done")
 
-    harness = coding_harness(tmp_path, provider=Provider([]), subagent_registry=registry)
+    provider = Provider([])
+    base = coding_harness(tmp_path, provider=provider, store=store)
+    hub = ControlPlaneHub(harness=base)
+    hub.subagents = registry
+    harness = coding_harness(tmp_path, provider=provider, store=store, subagent_registry=registry,
+                             on_child_handle=hub._on_child_handle, child_event_listener=hub._on_run_event)
+    await hub.attach_client("test", broadcast)
     handle = harness.start("parent", thread_id="thread")
     try:
         if finish == "failed":
@@ -259,13 +284,27 @@ async def test_parent_lifecycle_with_running_and_queued_children(tmp_path: Path,
         results = await asyncio.wait_for(asyncio.gather(*(c.task for c in children if c.task)), 2)
         expected = ["completed", "cancelled", "completed"] if finish == "completed" else ["cancelled"] * 3
         assert [res.status.value for res in results] == expected
+        for child, expected_status in zip(children, expected, strict=True):
+            lifecycle = [p["run"]["status"] for p in patches if p["run_id"] == child.child_run_id
+                         and p["event"]["kind"] in {"run.queued", "run.started", "run.finished"}]
+            assert lifecycle == (["queued", "running", expected_status] if child.running
+                                 else ["queued", expected_status])
+        restored = ControlPlaneHub(harness=base)
+        try:
+            await restored.hydrate_from_store()
+            cancelled = restored.projection.snapshot.runs[children[1].child_run_id]
+            assert (cancelled.status, cancelled.error, cancelled.user_prompt) == ("cancelled", "skip this child", "b")
+        finally:
+            await restored.close()
         await asyncio.wait_for(registry.sem.acquire(), 1)
         registry.sem.release()
         registry.scopes.acquire(handle.run_id, "replacement", ".")
         registry.scopes.release(handle.run_id, "replacement")
     finally:
-        await registry.close_all()
+        await hub.close()
         await harness.close()
+        await base.close()
+        store.close()
 
 
 async def test_audit_fixes_isolated_cache_key_bounded_child_turns_scope_validation_and_shell_info(

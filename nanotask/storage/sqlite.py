@@ -402,13 +402,13 @@ class SQLiteStore:
         return await asyncio.to_thread(_op)
 
     async def mark_active_runs_interrupted(self) -> int:
-        """Called at daemon/server startup to mark previously running runs as interrupted."""
+        """Mark runs whose queued or running tasks did not survive server restart."""
         def _op() -> int:
             now = utc_now_iso()
             with self._lock, self._conn:
                 cur = self._conn.execute(
-                    "UPDATE runs SET status = ?, outcome = ?, updated_at = ? WHERE status = ?",
-                    (RunStatus.INTERRUPTED.value, "interrupted", now, RunStatus.RUNNING.value),
+                    "UPDATE runs SET status = ?, outcome = ?, updated_at = ? WHERE status IN (?, ?)",
+                    (RunStatus.INTERRUPTED.value, "interrupted", now, RunStatus.RUNNING.value, RunStatus.QUEUED.value),
                 )
                 return int(cur.rowcount)
 

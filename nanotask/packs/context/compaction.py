@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from nanotask.core import Message, Provider, TextPart
+from nanotask.core import CancellationToken, Message, Provider, ProviderError, TextPart
 from nanotask.packs.context.mission import (
     MissionLedger,
     apply_mission_update,
@@ -229,10 +229,13 @@ async def semantic_compact_with_provider(
     artifacts_dir: Path | None = None,
     run_id: str = "",
     current_turn: int = 0,
-) -> tuple[list[Message], bool]:
+    cancel: CancellationToken | None = None,
+) -> tuple[list[Message], dict[str, Any]]:
     """Use the active main model to semantically extract discoveries/dead-ends/WIP before folding old turns."""
+    if cancel is not None:
+        cancel.raise_if_cancelled()
     if not messages:
-        return [], False
+        return [], {"status": "skipped"}
     max_turn = max(m.turn for m in messages)
     tail_cutoff = max(0, max_turn - tail_turns + 1)
     older_msgs = [m for m in messages if not m.pinned and m.turn < tail_cutoff]
@@ -248,7 +251,7 @@ async def semantic_compact_with_provider(
                 run_id=run_id,
                 current_turn=current_turn,
             ),
-            False,
+            {"status": "skipped"},
         )
 
     excerpt_lines: list[str] = []
@@ -275,15 +278,25 @@ async def semantic_compact_with_provider(
     )
 
     wip_summary = ""
-    used_llm = False
+    diagnostic: dict[str, Any] = {"status": "applied"}
     try:
         resp = await provider.complete(
             compaction_prompt,
             [Message.user(user_payload, turn=0)],
             [],
+            cancel=cancel,
         )
+    except ProviderError as exc:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        diagnostic = {"status": "failed", "kind": type(exc).__name__, "status_code": exc.status_code}
+    else:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         parsed = _extract_json_object(resp.text)
-        if parsed is not None:
+        if parsed is None:
+            diagnostic = {"status": "failed", "kind": "invalid_json", "message": "Expected a JSON object"}
+        else:
             apply_mission_update(
                 mission,
                 add_discoveries=parsed.get("new_discoveries"),
@@ -291,9 +304,6 @@ async def semantic_compact_with_provider(
                 open_questions=parsed.get("open_questions") if "open_questions" in parsed else None,
             )
             wip_summary = str(parsed.get("wip_summary") or "").strip()
-            used_llm = True
-    except Exception:
-        used_llm = False
 
     folded = build_structured_handoff(
         messages,
@@ -306,7 +316,7 @@ async def semantic_compact_with_provider(
         run_id=run_id,
         current_turn=current_turn,
     )
-    return folded, used_llm
+    return folded, diagnostic
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
@@ -325,5 +335,5 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     try:
         loaded = json.loads(s[start : end + 1])
         return loaded if isinstance(loaded, dict) else None
-    except ValueError:
+    except json.JSONDecodeError:
         return None

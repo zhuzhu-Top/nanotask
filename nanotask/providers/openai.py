@@ -10,7 +10,7 @@ from typing import Any, Literal
 import httpx
 
 from nanotask.core.cancellation import CancellationToken
-from nanotask.core.protocols import DeltaCallback
+from nanotask.core.protocols import DeltaCallback, ProviderError
 from nanotask.core.types import (
     ArtifactRefPart,
     ImagePart,
@@ -21,7 +21,7 @@ from nanotask.core.types import (
     ToolCall,
     ToolSpec,
 )
-from nanotask.providers.base import ProviderCapabilities, ProviderError, encode_image_part
+from nanotask.providers.base import ProviderCapabilities, encode_image_part
 from nanotask.providers.transport import HTTPTransport
 
 

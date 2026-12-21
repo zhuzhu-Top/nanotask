@@ -20,6 +20,7 @@ def utc_now_iso() -> str:
 
 class RunStatus(StrEnum):
     CREATED = "created"
+    QUEUED = "queued"
     RUNNING = "running"
     WAITING_APPROVAL = "waiting_approval"
     NEED_HUMAN = "need_human"

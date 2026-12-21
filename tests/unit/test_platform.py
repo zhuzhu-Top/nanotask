@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import shlex
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from unittest.mock import AsyncMock
 
 import pytest
 
 from nanotask.core import CancellationToken, RunCancelledError
+from nanotask.core.protocols import CommandResult
 from nanotask.platform import (
     DirectoryLock,
     DirectoryLockedError,
@@ -238,11 +242,109 @@ Host *
     assert paths.data_dir.is_dir()
 
 
+def _glob_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[LocalTarget, SSHTarget, AsyncMock]:
+    ssh = SSHTarget("test", "/workspace")
+
+    async def run_script(command: str) -> CommandResult:
+        python, isolated, flag, source, payload = shlex.split(command)
+        assert (python, isolated, flag) == ("python3", "-I", "-c")
+        root, workspace, outside, pattern = json.loads(payload)
+        relative = PurePosixPath(root).relative_to(workspace)
+        # Execute the real payload on this test filesystem, including on Windows.
+        proc = await run_command(
+            [sys.executable, isolated, flag, source, json.dumps((str(tmp_path / relative), str(tmp_path), outside, pattern))],
+            cwd=tmp_path,
+        )
+        return proc
+
+    transport = AsyncMock(side_effect=run_script)
+    monkeypatch.setattr(ssh, "_ssh_exec", transport)
+    return LocalTarget(tmp_path), ssh, transport
+
+
+async def test_target_glob_pathnames_and_braces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    deep = "src/" + "d/" * 10 + "last.py"
+    quoted = "quoted ' $; root"
+    odd_name = "name\nwith newline.txt" if os.name != "nt" else "name with space.txt"
+    for name in ("src/a.py", "src/a.md", "src/lib/b.py", "src/lib/B.PY", "else/src/c.py", deep,
+                 "x/a.json", "x/{label}.txt", "src/.hidden.py", f"{quoted}/{odd_name}"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    local, ssh, transport = _glob_targets(tmp_path, monkeypatch)
+    cases = [
+        ("src/*.py", ".", ["src/.hidden.py", "src/a.py"]),
+        ("src/**/*.py", ".", ["src/.hidden.py", "src/a.py", deep, "src/lib/b.py"]),
+        ("*.py", ".", ["else/src/c.py", "src/.hidden.py", "src/a.py", deep, "src/lib/b.py"]),
+        ("./*.py", "src", ["src/.hidden.py", "src/a.py"]),
+        ("{src/a.{py,md,py},x/*.json}", ".", ["src/a.md", "src/a.py", "x/a.json"]),
+        ("{a.py,lib/[bB].py}", "src", ["src/a.py", "src/lib/b.py"]),
+        ("x/[{}]label[}].txt", ".", ["x/{label}.txt"]),
+        ("*.txt", quoted, [f"{quoted}/{odd_name}"]),
+        ("src/l?b", ".", ["src/lib"]),
+        ("nonexistent/*", ".", []),
+    ]
+    for pattern, root, expected in cases:
+        transport.reset_mock()
+        assert await local.glob(pattern, root=root) == expected
+        assert await ssh.glob(pattern, root=root) == expected
+        transport.assert_awaited_once()
+
+
+async def test_target_glob_rejects_unsafe_patterns_and_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    local, ssh, transport = _glob_targets(tmp_path, monkeypatch)
+    for target in (local, ssh):
+        for pattern in ("/etc/*", "{*.py,../*}", "src/../*.py", "C:*.py", "bad\x00name", "{a,b}" * 9):
+            with pytest.raises(ValueError):
+                await target.glob(pattern)
+        with pytest.raises(SandboxViolationError):
+            await target.glob("*", root="..")
+    transport.assert_not_awaited()
+
+
+async def test_target_glob_skips_symlinks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").touch()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "safe.txt").touch()
+    try:
+        (workspace / "escape").symlink_to(outside, target_is_directory=True)
+        (workspace / "alias.txt").symlink_to(workspace / "safe.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation unavailable")
+    local, ssh, transport = _glob_targets(workspace, monkeypatch)
+    for target in (local, ssh):
+        assert await target.glob("*") == ["safe.txt"]
+        with pytest.raises(SandboxViolationError):
+            await target.glob("*", root="escape")
+    assert transport.await_count == 2
+
+
+@pytest.mark.parametrize("result, error", [
+    (CommandResult(127, "", "python3: not found"), OSError),
+    (CommandResult(0, "not JSON", ""), OSError),
+    (CommandResult(0, '["ok", 1]', ""), OSError),
+    (CommandResult(0, "[]", "", timed_out=True), TimeoutError),
+])
+async def test_ssh_glob_fails_without_fallback(
+    monkeypatch: pytest.MonkeyPatch, result: CommandResult, error: type[Exception],
+) -> None:
+    target = SSHTarget("test", "/workspace")
+    transport = AsyncMock(return_value=result)
+    monkeypatch.setattr(target, "_ssh_exec", transport)
+    with pytest.raises(error):
+        await target.glob("*.txt")
+    transport.assert_awaited_once()
+    assert shlex.split(transport.call_args.args[0])[0] == "python3"
+
+
 def _pid_is_alive(pid: int) -> bool:
     if os.name == "nt":
         import ctypes
 
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32
         handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
             return False

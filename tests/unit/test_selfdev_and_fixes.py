@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Never
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -12,6 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from nanotask.app import HostConfig, HostRegistry, RunSupervisor, coding_harness
 from nanotask.core import (
     CancellationToken,
+    ProviderError,
     ProviderResponse,
     ReplayProvider,
     RunState,
@@ -22,7 +24,7 @@ from nanotask.core import (
 from nanotask.packs import LAST_KNOWN_GOOD_REF, SelfDevManager
 from nanotask.platform import LocalTarget, WorkspaceSnapshotManager
 from nanotask.platform.sandbox import SandboxViolationError
-from nanotask.providers import HTTPTransport, ProviderError
+from nanotask.providers import HTTPTransport
 from nanotask.server import ControlPlaneHub, create_web_app
 from nanotask.storage import SQLiteStore
 
@@ -127,7 +129,7 @@ async def test_workspace_agents_md_rules_mission_update_and_read_lints(tmp_path:
     provider = ReplayProvider([
         ProviderResponse(
             text="",
-            tool_calls=[
+            tool_calls=(
                 ToolCall(
                     id="c1",
                     name="mission_update",
@@ -136,7 +138,7 @@ async def test_workspace_agents_md_rules_mission_update_and_read_lints(tmp_path:
                     },
                 ),
                 ToolCall(id="c2", name="read_lints", arguments={"paths": ["bad.py"]}),
-            ],
+            ),
         ),
         ProviderResponse(text="Checked lints."),
     ])
@@ -291,6 +293,7 @@ async def test_selfdev_reload_endpoint_requires_supervisor(tmp_path: Path) -> No
     )
     app, _ = create_web_app(hub, ui_dist_dir=tmp_path / "no-dist")
 
+    client: TestClient[Never, None]
     async with TestServer(app) as server, TestClient(server) as client:
         r1 = await client.post("/api/selfdev/reload", json={"reason": "test"})
         assert r1.status == 409

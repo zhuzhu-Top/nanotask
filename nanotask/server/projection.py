@@ -240,6 +240,14 @@ class UIProjection:
 
     def apply_event(self, event: RunEvent) -> dict[str, Any]:
         run = self._state.runs.get(event.run_id)
+        if run is None and event.kind == EventKind.RUN_QUEUED:
+            p = event.payload
+            run = self.register_run(
+                event.run_id, str(p["thread_id"]), parent_run_id=p.get("parent_run_id"),
+                host_id=str(p.get("host_id", "local")), workspace=str(p.get("workspace", ".")),
+                model=str(p.get("model", "")) or self._state.settings.provider.model,
+                role=str(p.get("role", "")), background=bool(p.get("background", False)),
+            )
         if run is None:
             run = RunView(
                 run_id=event.run_id, thread_id=event.run_id, status="running",
@@ -368,8 +376,7 @@ def _apply_control_events(run: RunView, event: RunEvent, p: dict[str, Any]) -> N
         run.status = str(p.get("status", "completed"))
         outcome = p.get("outcome")
         run.outcome = str(outcome) if outcome is not None else None
-        if run.status == "completed" or run.outcome == "success":
-            run.error = ""
+        run.error = str(p.get("error") or "")
 
 
 def _reduce_run_event(
@@ -377,7 +384,15 @@ def _reduce_run_event(
 ) -> None:
     p = event.payload
     kind = event.kind
-    if kind == EventKind.RUN_STARTED:
+    if kind == EventKind.RUN_QUEUED:
+        run.status = "queued"
+        run.user_prompt = str(p.get("prompt", ""))
+        run.model = str(p.get("model") or run.model)
+        run.host_id = str(p.get("host_id") or run.host_id)
+        run.workspace = str(p.get("workspace") or run.workspace)
+        run.role = str(p.get("role") or run.role)
+        run.background = bool(p.get("background", False))
+    elif kind == EventKind.RUN_STARTED:
         _apply_run_started(run, event, p, threads)
     elif kind == EventKind.USER_MESSAGE:
         _apply_user_message(run, event, p, threads)

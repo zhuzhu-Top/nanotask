@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 
@@ -154,9 +155,9 @@ def _make_subagent_pack(
     exec_recorder: ExecRecorder | None,
     subagent_registry: SubagentRegistry | None,
     child_event_listener: Callable[[RunEvent], Awaitable[None] | None] | None,
-    on_child_started: Callable[[RunHandle, ChildRunRequest, str, str], None] | None,
+    on_child_handle: Callable[[RunHandle], None] | None,
 ) -> SubagentPack:
-    async def _spawn_child(req: ChildRunRequest) -> RunResult:
+    async def _spawn_child(req: ChildRunRequest, admission: AbstractAsyncContextManager[None]) -> RunResult:
         parent_cap = budget.max_turns if budget is not None else 0
         child_max_turns = parent_cap if 0 < parent_cap < 20 else 20
         child_budget = RunBudget(
@@ -192,27 +193,28 @@ def _make_subagent_pack(
             host_directory=host_directory,
             exec_recorder=exec_recorder,
             child_event_listener=child_event_listener,
-            on_child_started=on_child_started,
         )
         if child_event_listener is not None:
             child.event_bus.add_listener(child_event_listener)
         handle = child.start(
             f"[Role: {req.role.name} | Scope: {req.scope}]\n{req.prompt}",
+            user_metadata={"display_prompt": req.prompt},
             run_id=req.child_run_id,
             thread_id=req.thread_id or None,
             cancel=req.cancel,
+            admission=admission,
             metadata={
                 "host_id": child_host_id, "workspace": child_target.workspace, "role": req.role.name,
-                "background": req.background, "read_only": not req.role.can_write,
+                "background": req.background, "read_only": not req.role.can_write, "model": child_model_name,
             },
         )
         handle.state.parent_run_id = req.parent_run_id
         handle.state.pack_data["subagent_depth"] = req.depth
         handle.state.pack_data["root_run_id"] = req.root_run_id
         try:
-            if on_child_started is not None:
-                on_child_started(handle, req, child_host_id, child_model_name)
-            return await handle.wait()
+            if on_child_handle is not None:
+                on_child_handle(handle)
+            return await asyncio.shield(handle.wait())
         finally:
             if not handle.done:
                 handle.cancel("child runner stopped")
@@ -269,7 +271,7 @@ def coding_harness(
     exec_recorder: ExecRecorder | None = None,
     subagent_registry: SubagentRegistry | None = None,
     child_event_listener: Callable[[RunEvent], Awaitable[None] | None] | None = None,
-    on_child_started: Callable[[RunHandle, ChildRunRequest, str, str], None] | None = None,
+    on_child_handle: Callable[[RunHandle], None] | None = None,
     selfdev_manager: SelfDevManager | None = None,
     self_dev_enabled: bool = False,
     on_selfdev_reload: ReloadCallback | None = None,
@@ -385,7 +387,7 @@ def coding_harness(
                 exec_recorder=exec_recorder,
                 subagent_registry=subagent_registry,
                 child_event_listener=child_event_listener,
-                on_child_started=on_child_started,
+                on_child_handle=on_child_handle,
             )
         )
     if budget is not None:

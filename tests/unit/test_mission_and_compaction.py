@@ -2,25 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
+import pytest
 
 from nanotask.app import HostConfig, HostRegistry, RunSupervisor, coding_harness
 from nanotask.core import (
     BudgetTracker,
+    CancellationToken,
+    EventKind,
     ImagePart,
     Message,
     PromptContext,
     ProviderResponse,
     ReplayProvider,
     RunBudget,
+    RunCancelledError,
+    RunEngine,
     RunState,
+    RunStatus,
     ToolCall,
+    ToolRegistry,
     ToolResult,
 )
 from nanotask.packs.context import (
+    CacheFirstContextAssembler,
     MissionLedger,
     build_structured_handoff,
     semantic_compact_with_provider,
@@ -28,8 +38,9 @@ from nanotask.packs.context import (
 from nanotask.packs.context.mission import apply_mission_update
 from nanotask.packs.guardrails import AntiThrashHook
 from nanotask.providers import OpenAIProvider
+from nanotask.providers.base import ProviderTransportError
 from nanotask.server import ControlPlaneHub
-from nanotask.storage import SQLiteStore
+from nanotask.storage import InMemoryStore, SQLiteStore
 
 
 def test_default_budget_has_unlimited_turns() -> None:
@@ -186,7 +197,7 @@ async def test_active_model_semantic_compaction_enriches_mission_ledger(tmp_path
         Message.user("Next step", turn=6),
         Message.assistant("Continuing", turn=6),
     ]
-    folded, used_llm = await semantic_compact_with_provider(
+    folded, diagnostic = await semantic_compact_with_provider(
         compactor,
         msgs,
         mission=mission,
@@ -195,10 +206,60 @@ async def test_active_model_semantic_compaction_enriches_mission_ledger(tmp_path
         run_id="run_sem",
         current_turn=6,
     )
-    assert used_llm is True
+    assert diagnostic == {"status": "applied"}
     assert any("0xDEADBEEF" in d.fact for d in mission.discoveries)
     assert "Ruled out ChaCha20 in outer layer" in mission.dead_ends
     assert any("Ready to test full packet decryption." in m.plain_text() for m in folded)
+
+
+def _long_compaction_state() -> RunState:
+    return RunState(turn=6, last_input_tokens=2_000, messages=[
+        Message.user("task", pinned=True),
+        *(Message.assistant(f"old observation {i}", turn=i) for i in range(1, 5)),
+        Message.user("current work", turn=6),
+    ])
+
+
+@pytest.mark.parametrize("invalid_json", [True, False])
+async def test_semantic_compaction_failure_is_in_stored_manifest(invalid_json: bool) -> None:
+    class Compactor(ReplayProvider):
+        async def complete(self, *args: Any, **kwargs: Any) -> ProviderResponse:
+            if invalid_json:
+                return ProviderResponse(text="{malformed}")
+            raise ProviderTransportError("service unavailable", status_code=503)
+
+    store = InMemoryStore()
+    engine = RunEngine(provider=ReplayProvider([ProviderResponse(text="done")]), store=store, tools=ToolRegistry(),
+                       context_assembler=CacheFirstContextAssembler(context_window_tokens=1_000, tail_turns=2,
+                                                                    compaction_provider=Compactor([])))
+    state = _long_compaction_state()
+    assert (await engine.run(state)).status == RunStatus.COMPLETED
+    event = next(e for e in await store.list_events(state.run_id) if e.kind == EventKind.CONTEXT_BUILT)
+    assert event.payload["l3_folded"] is True
+    diagnostic = event.payload["semantic_compaction"]
+    assert diagnostic["status"] == "failed"
+    assert diagnostic["kind"] == ("invalid_json" if invalid_json else "ProviderTransportError")
+    if not invalid_json:
+        assert diagnostic["status_code"] == 503
+
+
+@pytest.mark.parametrize("error", [RunCancelledError("stop"), asyncio.CancelledError(), RuntimeError("bug")])
+async def test_semantic_compaction_propagates_cancellation_and_programming_errors(error: BaseException) -> None:
+    token = CancellationToken()
+
+    class Compactor(ReplayProvider):
+        async def complete(self, *args: Any, **kwargs: Any) -> ProviderResponse:
+            assert kwargs["cancel"] is token
+            raise error
+
+    state = _long_compaction_state()
+    before = list(state.messages)
+    assembler = CacheFirstContextAssembler(context_window_tokens=1_000, tail_turns=2,
+                                            compaction_provider=Compactor([]))
+    with pytest.raises(type(error)) as caught:
+        await assembler.build(state, [], cancel=token)
+    assert caught.value is error
+    assert state.messages == before
 
 
 async def test_stagnation_nudge_reminds_without_aborting() -> None:

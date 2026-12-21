@@ -14,6 +14,7 @@ from nanotask.core.protocols import (
     ExitVerifier,
     FileStat,
     Provider,
+    ProviderError,
     Store,
 )
 from nanotask.core.replay import RecordedCall, ReplayProvider
@@ -73,6 +74,7 @@ __all__ = [
     "PackRegistrar",
     "PromptContext",
     "Provider",
+    "ProviderError",
     "ProviderResponse",
     "RecordedCall",
     "ReplayProvider",

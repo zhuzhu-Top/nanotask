@@ -12,6 +12,7 @@ from nanotask.core.types import utc_now_iso
 
 
 class EventKind(StrEnum):
+    RUN_QUEUED = "run.queued"
     RUN_STARTED = "run.started"
     USER_MESSAGE = "user.message"
     TURN_STARTED = "turn.started"

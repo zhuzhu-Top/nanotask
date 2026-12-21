@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -45,7 +45,7 @@ class ChildRunRequest:
     background: bool = False
 
 
-ChildRunner = Callable[[ChildRunRequest], Awaitable[RunResult]]
+ChildRunner = Callable[[ChildRunRequest, contextlib.AbstractAsyncContextManager[None]], Awaitable[RunResult]]
 
 
 @dataclass(slots=True)
@@ -110,12 +110,12 @@ class SubagentRegistry:
             return list(self.children.values())
         return [c for c in self.children.values() if c.thread_id == thread_id or not c.thread_id]
 
-    async def cancel_one(self, child_run_id: str) -> dict[str, Any]:
+    async def cancel_one(self, child_run_id: str, reason: str = "cancelled via subagent") -> dict[str, Any]:
         rec = self.children.get(child_run_id)
         if rec is None:
             raise KeyError(f"unknown child_run_id: {child_run_id}")
         if rec.task is not None and not rec.task.done():
-            rec.cancel.cancel("cancelled via subagent")
+            rec.cancel.cancel(reason)
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(asyncio.shield(rec.task), timeout=3.0)
         return rec.snapshot(include_full_text=False)
@@ -166,7 +166,7 @@ class SubagentPack:
         self._owns_registry = registry is None
         self.registry = registry or SubagentRegistry(max_concurrency=max_concurrency)
 
-    def _launch_child(
+    async def _launch_child(
         self,
         req: ChildRunRequest,
         *,
@@ -186,12 +186,18 @@ class SubagentPack:
             cancel=req.cancel,
         )
         self.registry.children[req.child_run_id] = rec
+        queued = asyncio.Event()
+
+        @contextlib.asynccontextmanager
+        async def admission() -> AsyncIterator[None]:
+            queued.set()
+            async with cancellation_slot(self.registry.sem, req.cancel):
+                rec.running = True
+                yield
 
         async def _execute() -> RunResult:
             try:
-                async with cancellation_slot(self.registry.sem, req.cancel):
-                    rec.running = True
-                    rec.result = await self.child_runner(req)
+                rec.result = await self.child_runner(req, admission())
             except RunCancelledError as exc:
                 rec.result = RunResult(req.child_run_id, RunStatus.CANCELLED, RunOutcome.CANCELLED,
                                        "", exc.reason, 0, TokenUsage())
@@ -207,11 +213,13 @@ class SubagentPack:
                 rec.finished_at = time.monotonic()
                 if locked_scope:
                     self.registry.scopes.release(req.root_run_id, req.child_run_id)
+                queued.set()
             return rec.result
 
         rec.task = asyncio.create_task(_execute(), name=f"subagent-{req.child_run_id}")
         if req.background:
             rec.task.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+        await queued.wait()
         return rec
 
     async def _handle_spawn(
@@ -268,7 +276,7 @@ class SubagentPack:
             model=model.strip(),
             background=background,
         )
-        rec = self._launch_child(req, locked_scope=locked_scope)
+        rec = await self._launch_child(req, locked_scope=locked_scope)
 
         if background:
             return ToolResult.ok(

@@ -14,6 +14,7 @@ from nanotask.core import (
     EventKind,
     ImagePart,
     Message,
+    ProviderError,
     ProviderResponse,
     ReplayProvider,
     RunEngine,
@@ -28,7 +29,6 @@ from nanotask.providers import (
     HTTPTransport,
     OpenAIProvider,
     ProviderAuthError,
-    ProviderError,
     ProviderStallError,
     lookup_model_limits,
 )
@@ -377,13 +377,14 @@ async def test_sqlite_store_six_tables_durability_and_maintenance(tmp_path: Path
         cp = await db.load_latest_checkpoint("run_sql_1")
         assert cp is not None and cp.turn == 1
 
-        # Crash recovery: simulate an orphaned running row
-        orphan = RunState(run_id="run_orphan", thread_id="th_1", status=RunStatus.RUNNING)
-        await db.save_run_summary(orphan)
+        # Crash recovery: neither an executing child nor a waiter survives restart.
+        for status in (RunStatus.RUNNING, RunStatus.QUEUED):
+            await db.save_run_summary(RunState(run_id=status.value, thread_id="th_1", status=status))
         marked = await db.mark_active_runs_interrupted()
-        assert marked == 1
-        summary = await db.get_run_summary("run_orphan")
-        assert summary is not None and summary["status"] == "interrupted"
+        assert marked == 2
+        for run_id in ("running", "queued"):
+            summary = await db.get_run_summary(run_id)
+            assert summary is not None and summary["status"] == "interrupted"
 
         # Optimistic locked pack_state
         v1 = await db.set_pack_state("run", "run_sql_1", "context", "pins", {"facts": ["f1"]}, expected_version=0)
@@ -395,7 +396,7 @@ async def test_sqlite_store_six_tables_durability_and_maintenance(tmp_path: Path
         pruned = await db.prune_stream_deltas()
         assert pruned >= 3
         stats = await db.stats()
-        assert stats["workspaces"] == 1 and stats["runs"] == 2 and stats["pack_state"] == 1
+        assert stats["workspaces"] == 1 and stats["runs"] == 3 and stats["pack_state"] == 1
         await db.wal_checkpoint()
         await db.vacuum()
     finally:
