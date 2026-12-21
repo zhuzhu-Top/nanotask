@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Check, Copy, WrapText } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ensureLanguageLoaded, highlightCodeSync, normalizeLang } from "../theme/highlighter";
-import { t } from "../i18n";
+import { t, useLocale } from "../i18n";
 
 interface Props {
   content: string;
@@ -11,6 +11,7 @@ interface Props {
 }
 
 function CodeBlock({ children, className }: { children: React.ReactNode; className?: string }) {
+  useLocale();
   const [copied, setCopied] = useState(false);
   const [wrap, setWrap] = useState(false);
   const [langTick, setLangTick] = useState(0);
@@ -90,7 +91,7 @@ function CodeBlock({ children, className }: { children: React.ReactNode; classNa
   );
 }
 
-export function MarkdownView({ content, filePreview = false }: Props) {
+export const MarkdownView = memo(function MarkdownView({ content, filePreview = false }: Props) {
   return (
     <div className="nt-prose space-y-2.5 text-ink">
       <Markdown
@@ -151,4 +152,4 @@ export function MarkdownView({ content, filePreview = false }: Props) {
       </Markdown>
     </div>
   );
-}
+});

@@ -31,11 +31,9 @@ const SAMPLE_FIXTURE_JSONL = [
     kind: "context.built",
     payload: {
       estimated_tokens: 12000,
-      total_tokens: 120,
-      compactions: 2,
+      l2_cleared: 2,
       last_real_input_tokens: 10000,
       last_cached_tokens: 8000,
-      occupancy_pct: 9.4,
       decayed_images: 4,
     },
     timestamp: "",
@@ -68,7 +66,7 @@ const SAMPLE_FIXTURE_JSONL = [
     payload: { text: "Inspecting **project** `nanotask`\n\n```python\ndef solve(x: int) -> int:\n    return x + 1\n```" },
     timestamp: "",
   }),
-  JSON.stringify({ run_id: "run_demo", seq: 7, kind: "model.completed", payload: { turn: 1 }, timestamp: "" }),
+  JSON.stringify({ run_id: "run_demo", seq: 7, kind: "model.completed", payload: { turn: 1, usage: { output: 120 } }, timestamp: "" }),
   JSON.stringify({
     run_id: "run_demo",
     seq: 8,
@@ -171,7 +169,7 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
     fireEvent.click(screen.getByRole("button", { name: /^context$/i }));
     expect(screen.getByText("Total Tokens: 120")).toBeInTheDocument();
     expect(screen.getByText("10,000 / 128,000")).toBeInTheDocument();
-    expect(screen.getByText("L2/L3 Compactions: 2")).toBeInTheDocument();
+    expect(screen.getByText("L2/L3 Compactions: 1")).toBeInTheDocument();
   });
 
   it("shows AuthGate only when server responds 401 (opt-in token mode)", async () => {
@@ -354,14 +352,14 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
     expect(screen.getByRole("button", { name: /Jump to latest|Follow live output/i })).toBeInTheDocument();
 
     // New streaming token arrives -> must NOT yank scrollTop back down
-    const curRun = useAppStore.getState().snapshot.runs.run_demo;
     act(() => {
       useAppStore.getState().applyServerMessage({
         type: "state.patch",
         seq: 99,
         payload: {
+          seq: 99,
           run_id: "run_demo",
-          run: { ...curRun, status: "running", streaming_text: "More streaming text..." },
+          event: { seq: 99, run_id: "run_demo", kind: "model.delta", timestamp: "", payload: { text: "More streaming text..." } },
         },
       });
     });
@@ -411,6 +409,7 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
     expect(screen.getByText(/Running Tasks \(0\)/i)).toBeInTheDocument();
 
     // Selecting a remote SSH host in terminal selector must persist (regression guard against snap-back)
+    const savedRun = useAppStore.getState().runDetails.run_demo;
     act(() => {
       const snap = useAppStore.getState().snapshot;
       useAppStore.getState().applyServerMessage({
@@ -418,6 +417,7 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
         seq: snap.seq + 1,
         payload: {
           ...snap,
+          seq: snap.seq + 1,
           hosts: [
             ...snap.hosts,
             {
@@ -458,14 +458,16 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
     // Live Mission Board & Phase Focus compact toggle
     act(() => {
       const cur = useAppStore.getState().snapshot.runs.run_demo;
-      useAppStore.getState().applyServerMessage({
+      useAppStore.getState().applyServerMessages([
+        { type: "state.run_detail", seq: useAppStore.getState().snapshot.seq, payload: { run: savedRun } },
+        {
         type: "state.patch",
         seq: 120,
         payload: {
+          seq: 120,
           run_id: "run_demo",
-          run: {
-            ...cur,
-            mission: {
+          summary: { ...cur, has_mission: true },
+          event: { seq: 120, run_id: "run_demo", timestamp: "", kind: "artifact.created", payload: { kind: "mission", data: {
               goal: "Audit protocol framing",
               phases: [
                 { id: "p1", title: "Locate entry", status: "completed", objective: "", outcome: "Found sub_104A20" },
@@ -475,10 +477,9 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
               dead_ends: ["Not PKCS7"],
               open_questions: [],
               replan_log: ["Added dynamic check"],
-            },
-          },
+            } } },
         },
-      });
+      }]);
     });
     expect(screen.getByTestId("mission-board")).toBeInTheDocument();
     expect(screen.getByText(/Phase 2\/2 · Verify table/i)).toBeInTheDocument();

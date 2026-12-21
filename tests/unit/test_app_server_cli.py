@@ -198,7 +198,10 @@ async def test_server_ws_projection_auth_and_ai_debug_bridge(tmp_path: Path) -> 
             })
             pin_snap = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
             assert pin_snap["type"] == "state.snapshot"
-            assert "pinned_invariant_42" in pin_snap["payload"]["runs"][run_id]["context"]["pinned_facts"]
+            await ws.send_json({"type": "cmd.run.detail", "payload": {"run_id": run_id}})
+            pin_detail = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+            assert pin_detail["type"] == "state.run_detail"
+            assert "pinned_invariant_42" in pin_detail["payload"]["run"]["context"]["pinned_facts"]
 
     # Open default mode (no token required) works directly
     open_app, empty_token = create_web_app(ControlPlaneHub(harness=harness))

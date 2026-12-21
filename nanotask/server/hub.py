@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -48,6 +47,7 @@ from nanotask.server.protocol import (
     MCPServerView,
     MissionView,
     ProviderSettingsView,
+    RunDetail,
     RunView,
     ServerMessage,
     SettingsView,
@@ -111,7 +111,6 @@ class ControlPlaneHub:
         debug_bridge: DebugBridge | None = None,
         harness_factory: HostHarnessFactory | None = None,
         snapshots: WorkspaceSnapshotManager | None = None,
-        patch_buffer_size: int = 512,
     ) -> None:
         self.harness = harness
         self.supervisor = supervisor or RunSupervisor()
@@ -136,7 +135,7 @@ class ControlPlaneHub:
         self._settings = _settings_from_harness(harness)
         self.projection = UIProjection(hosts=self._host_views(), settings=self._settings)
         self._clients: dict[str, WSSender] = {}
-        self._patches: deque[dict[str, Any]] = deque(maxlen=patch_buffer_size)
+        self._broadcast_seq = 0
         self._lock = asyncio.Lock()
         self.harness.event_bus.add_listener(self._on_run_event)
 
@@ -282,37 +281,18 @@ class ControlPlaneHub:
         }
         await store.set_pack_state("app", "global", "server", "hosts", payload)
 
-    async def attach_client(
-        self, client_id: str, sender: WSSender, *, last_seq: int = 0
-    ) -> None:
+    async def attach_client(self, client_id: str, sender: WSSender) -> None:
         async with self._lock:
+            # Existing clients must see pending control state, but joining is not a state change.
+            await self._flush_control_state_locked()
+            await sender(self._snapshot_message_locked())
             self._clients[client_id] = sender
-            self.projection.set_hosts(self._host_views())
-            if last_seq > 0 and self._patches and self._patches[0]["seq"] <= last_seq + 1:
-                for patch in self._patches:
-                    if int(patch["seq"]) > last_seq:
-                        await sender(
-                            ServerMessage(
-                                type="state.patch",
-                                seq=int(patch["seq"]),
-                                payload=patch,
-                            ).model_dump(mode="json")
-                        )
-                return
-            snap = self.projection.snapshot
-            await sender(
-                ServerMessage(
-                    type="state.snapshot",
-                    seq=snap.seq,
-                    payload=snap.model_dump(mode="json"),
-                ).model_dump(mode="json")
-            )
 
     async def detach_client(self, client_id: str) -> None:
         async with self._lock:
             self._clients.pop(client_id, None)
 
-    async def handle_command(self, raw: dict[str, Any]) -> dict[str, Any]:
+    async def handle_command(self, raw: dict[str, Any], *, client_id: str | None = None) -> dict[str, Any]:
         cmd = ClientCommand.model_validate(raw)
         p = cmd.payload
 
@@ -323,7 +303,7 @@ class ControlPlaneHub:
             self.debug_bridge.resolve_action_ack(cmd.request_id, p)
             return {"ok": True}
         if cmd.type.startswith("cmd.run."):
-            return await self._handle_run_command(cmd.type, p)
+            return await self._handle_run_command(cmd.type, p, client_id=client_id)
         if cmd.type.startswith("cmd.thread."):
             return await self._handle_thread_command(cmd.type, p)
         if cmd.type.startswith("cmd.host."):
@@ -358,7 +338,12 @@ class ControlPlaneHub:
             return await self._handle_pin(p)
         raise ValueError(f"unsupported command: {cmd.type}")
 
-    async def _handle_run_command(self, kind: str, p: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_run_command(self, kind: str, p: dict[str, Any], *, client_id: str | None) -> dict[str, Any]:
+        if kind == "cmd.run.detail":
+            if client_id is None:
+                raise ValueError("run details require a WebSocket client")
+            await self._send_run_detail(client_id, str(p.get("run_id", "")))
+            return {"ok": True}
         if kind == "cmd.run.start":
             return await self._start_run(p)
         if kind == "cmd.run.cancel":
@@ -600,8 +585,13 @@ class ControlPlaneHub:
             return {"ok": True, "thread_id": tid}
         if kind == "cmd.thread.select":
             tid = str(p.get("thread_id", ""))
-            self.projection.select_thread(tid)
+            run_id = str(p.get("run_id", ""))
             thread = self.projection.snapshot.threads[tid]
+            if run_id and run_id not in thread.run_ids:
+                raise ValueError(f"run {run_id} does not belong to thread {tid}")
+            self.projection.select_thread(tid)
+            if run_id:
+                self.projection.snapshot.active_run_id = run_id
             self._show_workspace(thread.host_id, thread.workspace)
             await self._broadcast_snapshot()
             return {"ok": True, "thread_id": tid}
@@ -1253,49 +1243,69 @@ class ControlPlaneHub:
             if not self._clients:
                 return False
             first_sender = next(iter(self._clients.values()))
-        msg = ServerMessage(
-            type="debug.action",
-            seq=self.projection.snapshot.seq,
-            payload={"request_id": request_id, "action": action},
-        ).model_dump(mode="json")
-        await first_sender(msg)
-        return True
+            msg = ServerMessage(
+                type="debug.action",
+                seq=self.projection.snapshot.seq,
+                payload={"request_id": request_id, "action": action},
+            ).model_dump(mode="json")
+            await first_sender(msg)
+            return True
+
+    async def _send_run_detail(self, client_id: str, run_id: str) -> None:
+        async with self._lock:
+            await self._flush_control_state_locked()
+            sender = self._clients.get(client_id)
+            if sender is None:
+                return
+            run = self.projection.snapshot.runs.get(run_id)
+            if run is None:
+                raise KeyError(f"unknown run_id: {run_id}")
+            await sender(ServerMessage(
+                type="state.run_detail",
+                seq=self.projection.snapshot.seq,
+                payload=RunDetail(run=run).model_dump(mode="json"),
+            ).model_dump(mode="json"))
 
     async def _on_run_event(self, event: RunEvent) -> None:
-        patch = self.projection.apply_event(event)
-        self._patches.append(patch)
-        msg = ServerMessage(
-            type="state.patch",
-            seq=int(patch["seq"]),
-            payload=patch,
-        ).model_dump(mode="json")
-        await self._broadcast(msg)
+        async with self._lock:
+            # A command can mutate state and then await persistence before its broadcast.
+            # Publish that control state before reducing the next event, not after it.
+            await self._flush_control_state_locked()
+            patch = self.projection.apply_event(event)
+            msg = ServerMessage(type="state.patch", seq=patch["seq"], payload=patch).model_dump(mode="json")
+            await self._broadcast_locked(msg)
 
     async def broadcast_snapshot(self) -> None:
         await self._broadcast_snapshot()
 
     async def _broadcast_snapshot(self) -> None:
-        snap = self.projection.snapshot
-        msg = ServerMessage(
+        async with self._lock:
+            await self._broadcast_locked(self._snapshot_message_locked())
+
+    def _snapshot_message_locked(self) -> dict[str, Any]:
+        snap = self.projection.workspace_snapshot()
+        return ServerMessage(
             type="state.snapshot",
             seq=snap.seq,
             payload=snap.model_dump(mode="json"),
         ).model_dump(mode="json")
-        await self._broadcast(msg)
 
-    async def _broadcast(self, msg: dict[str, Any]) -> None:
-        async with self._lock:
-            senders = list(self._clients.items())
-        dead: list[str] = []
-        for cid, sender in senders:
+    async def _flush_control_state_locked(self) -> None:
+        # Control commands do not hold the hub lock across I/O. If one updates
+        # the projection during fan-out, publish the newer state too.
+        while self._broadcast_seq != self.projection.snapshot.seq:
+            if not self._clients:
+                self._broadcast_seq = self.projection.snapshot.seq
+                break
+            await self._broadcast_locked(self._snapshot_message_locked())
+
+    async def _broadcast_locked(self, msg: dict[str, Any]) -> None:
+        for cid, sender in list(self._clients.items()):
             try:
                 await sender(msg)
             except Exception:
-                dead.append(cid)
-        if dead:
-            async with self._lock:
-                for cid in dead:
-                    self._clients.pop(cid, None)
+                self._clients.pop(cid, None)
+        self._broadcast_seq = msg["seq"]
 
     def _require_handle(self, run_id: str) -> Any:
         handle = self.supervisor.get(run_id)

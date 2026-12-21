@@ -135,9 +135,12 @@ async def test_http_control_plane_auto_snapshot_restore_and_undo(tmp_path: Path)
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=3.0)
                 if msg["type"] == "state.snapshot" and msg["payload"].get("active_run_id"):
                     run_id = str(msg["payload"]["active_run_id"])
-                    snap_id = str(msg["payload"]["runs"][run_id]["checkpoint_snapshot_id"])
                 elif msg["type"] == "state.patch" and msg["payload"]["event"]["kind"] == "run.finished":
                     break
+            await ws.send_json({"type": "cmd.run.detail", "payload": {"run_id": run_id}})
+            detail = await asyncio.wait_for(ws.receive_json(), timeout=3.0)
+            assert detail["type"] == "state.run_detail"
+            snap_id = detail["payload"]["run"]["checkpoint_snapshot_id"]
             assert run_id and snap_id
             assert (folder / "hello.py").read_text(encoding="utf-8") == "greeting = 'WRONG'\n"
 

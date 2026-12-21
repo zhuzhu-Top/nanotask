@@ -183,7 +183,7 @@ nanotask/
 ├── server/                         # [L4] 薄控制面协议服务（~550 行，基于 aiohttp 原生 HTTP+WS）
 │   ├── protocol.py                 # Pydantic 契约：ClientCommand, ServerMessage, UIStateSnapshot, DebugPayload
 │   ├── projection.py               # 权威 UIProjection：EventStream -> 确定性 UIStateSnapshot / Patch
-│   ├── hub.py                      # 单条 WebSocket Hub（断线按 last_seq 补发、心跳、多主机代理转发）
+│   ├── hub.py                      # WebSocket Hub（重连摘要、按需详情、心跳、多主机代理转发）
 │   ├── debug_bridge.py             # AI Debug Bridge 端点（ui-state/diff、ui-action、遥测存储与脱敏）
 │   └── app.py                      # aiohttp 工厂 + `serve_ui(harness)` 一行嵌入入口（强绑定 127.0.0.1 + 随机 Token）
 │
@@ -196,7 +196,7 @@ ui/                                 # [L5] 现代瘦前端（React 19 + TS + Tai
 ├── src/
 │   ├── generated/protocol.ts       # 由 `nanotask codegen` 自动生成，严禁手工编辑
 │   ├── store/useAppStore.ts        # 全应用唯一 Zustand Store（直收 Snapshot/Patch，零业务状态机）
-│   ├── transport/wsClient.ts       # 单条 WS 客户端（自动重连 + last_seq 补齐 + Debug Bridge 遥测回传）
+│   ├── transport/wsClient.ts       # WS 客户端（自动重连 + 按需水合 + Debug Bridge 遥测回传）
 │   ├── debug/bridge.ts             # 捕获错误/console、暴露 semantic ui-action 调度、支持 ?fixture= 模式
 │   ├── styles/theme.css            # 唯一 CSS 文件（Tailwind v4 + 主题色变量）
 │   ├── components/ui/              # 标准 shadcn/ui 原语组件
@@ -442,7 +442,7 @@ serve_ui(harness, port=8765)
   3. 本机 `server/hub.py` 将前端针对该主机的 WS Command 与事件流透明路由到远端 Daemon。
 - **核心优势**：
   - 远端文件读写、ripgrep、`apply_patch`、编译测试、后台进程、Git、远端 MCP 全部在远端原生执行，零网络往返延迟；
-  - 断网/合盖后远端任务不中断，重连后按 `last_seq` 瞬间补齐全部事件与日志；
+  - 断网/合盖后远端任务不中断，重连后获取最新会话摘要和可见 Run 详情；
   - 远端 Daemon 仅监听远端 loopback / stdio，**绝不向公网或局域网暴露未鉴权端口**。
 
 #### 模式 B：Agentless `SSHTarget`（无代理直连模式，针对无法安装 Python 的受限设备）
@@ -462,7 +462,8 @@ serve_ui(harness, port=8765)
 
 - **唯一实时通道**：`WS /ws?token=<session_token>`（仅监听 `127.0.0.1`）。
 - **下行消息（Server -> UI）**：
-  - `state.snapshot`：完整权威 `UIStateSnapshot`（首次连接或重连版本号落后太多时下发）；
+  - `state.snapshot`：`WorkspaceSnapshot` 会话和 Run 摘要（首次连接、重连及控制面状态变更）；
+  - `state.run_detail`：响应 `cmd.run.detail` 的单条 `RunView`，和实时补丁有序交付；
   - `state.patch`：带严格递增 `seq` 的结构化增量补丁（文本 delta、工具状态更新、审批队列变化、子 Agent 状态）；
   - `debug.request`：由 AI Debug Bridge 触发的语义动作指令（仅在开启 Debug Bridge 时生效）。
 - **上行消息（UI -> Server）**：
@@ -560,7 +561,7 @@ SQLite 仅保留 **6 张表**（~450 行代码）：
   1. 实现 `HarnessProfile`、`HarnessBuilder`（含 `with_deps`）、`RunHandle`（实时 `steer`/`pause`/`resume`/`cancel`/`fork`/`events()`）、`presets.py`、`config.py`、`RunSupervisor`（多设备/多会话隔离 + `WorkspaceGuard`）、`HostRegistry`（管理 `local` + `ssh://` 隧道与远端 `nanotask daemon` 自动拉起/断线重连）；
   2. 实现 `cli/main.py`：`run`、`daemon`、`inspect`、`replay`、`doctor`、`db`、`codegen`；
   3. 编写 2 个外部二次开发样板（`examples/minimal_agent.py`、`examples/mobile_automation_mock.py` 模拟截图+`ExitVerifier`+`steer`+人工接管）纳入 CI 验证。
-- **验收**：CLI 端到端闭环全绿；外部模拟自动化脚本跑通多模态截图、验证打回、实时 `steer` 与人工接管全链路；SSH 远端 Daemon 隧道与断线按 `last_seq` 续传集成测试通过。
+- **验收**：CLI 端到端闭环全绿；外部模拟自动化脚本跑通多模态截图、验证打回、实时 `steer` 与人工接管全链路；SSH 远端 Daemon 隧道和 WebUI 重连水合集成测试通过。
 
 ### Phase 5：薄控制面 `server/` + `serve_ui(harness)` + AI Debug Bridge（1.5 天）
 - **交付**：

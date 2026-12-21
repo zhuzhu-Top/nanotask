@@ -1,21 +1,11 @@
 import { create } from "zustand";
 import type {
-  AttachmentKind,
-  RunView,
-  ServerMessage,
-  SettingsView,
-  UIStateSnapshot,
+  AttachmentKind, RunEventView, RunSummary, RunView, ServerMessage, SettingsView, WorkspaceSnapshot,
 } from "../generated/protocol";
+import { reduceRunEvent, summarizeTitle } from "./runProjection";
 
 export type PanelKind =
-  | "timeline"
-  | "files"
-  | "changes"
-  | "mission"
-  | "terminal"
-  | "artifacts"
-  | "context"
-  | "subagents";
+  | "timeline" | "files" | "changes" | "mission" | "terminal" | "artifacts" | "context" | "subagents";
 export type ConnectionState = "disconnected" | "connecting" | "connected" | "auth_required" | "fixture";
 
 export interface ComposerAttachment {
@@ -33,7 +23,9 @@ export interface ComposerAttachment {
 }
 
 interface AppStoreState {
-  snapshot: UIStateSnapshot;
+  snapshot: WorkspaceSnapshot;
+  runDetails: Record<string, RunView>;
+  selectedRunId: string;
   activePanel: PanelKind;
   selectedFilePath: string;
   composerDraft: string;
@@ -59,6 +51,7 @@ interface AppStoreState {
   recordWindowError: (msg: string) => void;
   recordConsoleError: (msg: string) => void;
   applyServerMessage: (msg: ServerMessage) => void;
+  applyServerMessages: (msgs: ServerMessage[]) => void;
   applyFixtureJsonl: (jsonlText: string) => void;
   executeDebugAction: (action: Record<string, unknown>) => Record<string, unknown>;
   reset: () => void;
@@ -66,403 +59,175 @@ interface AppStoreState {
 
 const DEFAULT_SETTINGS: SettingsView = {
   provider: {
-    kind: "openai",
-    base_url: "http://127.0.0.1:8765/v1",
-    model: "gpt-5.6-sol",
-    api_surface: "responses",
-    reasoning_effort: "off",
-    available_models: [],
-    healthy: false,
-    last_error: "",
+    kind: "openai", base_url: "http://127.0.0.1:8765/v1", model: "gpt-5.6-sol", api_surface: "responses",
+    reasoning_effort: "off", available_models: [], healthy: false, last_error: "",
   },
   custom_system_prompt: "",
   skill_paths: [],
   skills: [],
   mcp_servers: [],
   policy: {
-    default_exec_policy: "allow",
-    ask_tools: [],
-    deny_tools: [],
-    redact_secrets: true,
-    max_turns: 0,
-    max_seconds: 0,
-    context_window_tokens: 128000,
-    media_retention_turns: 3,
-    self_dev_enabled: false,
-    self_dev_require_approval: true,
+    default_exec_policy: "allow", ask_tools: [], deny_tools: [], redact_secrets: true,
+    max_turns: 0, max_seconds: 0, context_window_tokens: 128000, media_retention_turns: 3,
+    self_dev_enabled: false, self_dev_require_approval: true,
   },
 };
 
-const EMPTY_SNAPSHOT: UIStateSnapshot = {
-  seq: 0,
-  active_host_id: "local",
-  active_thread_id: "",
-  active_run_id: "",
-  last_undo_snapshot_id: "",
-  last_undo_label: "",
-  hosts: [
-    {
-      id: "local",
-      mode: "local",
-      host: "localhost",
-      workspace: ".",
-      port: null,
-      identity_file: "",
-      has_password: false,
-      connected: true,
-      os_info: "",
-      last_error: "",
-    },
-  ],
-  threads: {},
-  runs: {},
-  settings: DEFAULT_SETTINGS,
+const EMPTY_SNAPSHOT: WorkspaceSnapshot = {
+  seq: 0, active_host_id: "local", active_thread_id: "", active_run_id: "", last_undo_snapshot_id: "", last_undo_label: "",
+  hosts: [{ id: "local", mode: "local", host: "localhost", workspace: ".", port: null,
+    identity_file: "", has_password: false, connected: true, os_info: "", last_error: "" }],
+  threads: {}, runs: {}, settings: DEFAULT_SETTINGS,
 };
 
-function makeEmptyRun(runId: string): RunView {
+const initial = () => ({
+  snapshot: structuredClone(EMPTY_SNAPSHOT), runDetails: {}, selectedRunId: "",
+  activePanel: "timeline" as PanelKind, selectedFilePath: "", composerDraft: "", composerAttachments: [],
+  settingsOpen: false, connectionState: "disconnected" as ConnectionState, token: "", lastError: null,
+  windowErrors: [], consoleErrors: [],
+});
+
+function fixtureRun(event: RunEventView, settings: SettingsView): RunView {
+  const queued = event.kind === "run.queued";
+  const p = queued ? event.payload : {};
   return {
-    run_id: runId,
-    thread_id: runId,
-    parent_run_id: null,
-    role: "",
-    background: false,
-    host_id: "local",
-    workspace: ".",
-    model: "",
-    system_prompt: "",
-    tools: [],
-    user_prompt: "",
-    checkpoint_snapshot_id: "",
-    checkpoint_backend: "",
-    status: "running",
-    outcome: null,
-    turn: 0,
-    streaming_text: "",
-    final_text: "",
-    error: null,
-    pending_approval: null,
-    human_request_reason: "",
-    context: {
-      estimated_tokens: 0,
-      total_tokens: 0,
-      compactions: 0,
-      context_window_tokens: 128000,
-      last_real_input_tokens: 0,
-      last_cached_tokens: 0,
-      occupancy_pct: 0,
-      cache_hit_pct: 0,
-      decayed_images: 0,
-      pinned_facts: [],
-    },
-    timeline: [],
-    tool_calls: [],
-    artifacts: [],
-    mission: null,
+    run_id: event.run_id, thread_id: String(p.thread_id ?? event.run_id),
+    parent_run_id: p.parent_run_id == null ? null : String(p.parent_run_id),
+    role: String(p.role ?? ""), background: Boolean(p.background),
+    host_id: String(p.host_id ?? "local"), workspace: String(p.workspace ?? "."),
+    model: queued ? String(p.model || settings.provider.model) : "", system_prompt: "", tools: [],
+    user_prompt: "", checkpoint_snapshot_id: "", checkpoint_backend: "", status: queued ? "created" : "running",
+    outcome: null, turn: 0, streaming_text: "", final_text: "", error: null, pending_approval: null, human_request_reason: "",
+    context: { estimated_tokens: 0, total_tokens: 0, compactions: 0,
+      context_window_tokens: settings.policy.context_window_tokens, last_real_input_tokens: 0,
+      last_cached_tokens: 0, occupancy_pct: 0, cache_hit_pct: 0, decayed_images: 0, pinned_facts: [] },
+    timeline: [], tool_calls: [], artifacts: [], mission: null,
   };
 }
 
-function reduceFixtureEvent(snap: UIStateSnapshot, row: Record<string, unknown>): void {
-  const runId = String(row.run_id ?? "fixture_run");
-  const seq = Number(row.seq ?? snap.seq + 1);
-  const kind = String(row.kind ?? "");
-  const payload = (row.payload ?? {}) as Record<string, unknown>;
-  const ts = String(row.timestamp ?? "");
+export function summarizeRun(run: RunView): RunSummary {
+  const { run_id, thread_id, parent_run_id, role, background, host_id, model, status, turn } = run;
+  return { run_id, thread_id, parent_run_id, role, background, host_id, model, status, turn,
+    prompt_preview: Array.from(run.user_prompt).slice(0, 160).join(""),
+    tool_call_count: run.tool_calls.length, has_mission: run.mission !== null };
+}
 
-  if (!snap.runs[runId]) {
-    snap.runs[runId] = makeEmptyRun(runId);
-    snap.active_run_id = runId;
-    if (!snap.threads[runId]) {
-      snap.threads[runId] = {
-        thread_id: runId,
-        host_id: "local",
-        workspace: ".",
-        title: "Fixture Session",
-        run_ids: [runId],
-        updated_at: ts,
-      };
-      snap.active_thread_id = runId;
-    }
-  }
-  const run = snap.runs[runId];
-  snap.seq = Math.max(snap.seq + 1, seq);
-
-  if (kind === "run.started") {
-    run.status = "running";
-    if (typeof payload.system_prompt === "string") run.system_prompt = payload.system_prompt;
-    if (Array.isArray(payload.tools)) run.tools = payload.tools.map(String);
-    if (typeof payload.prompt === "string") run.user_prompt = payload.prompt;
-  } else if (kind === "user.message") {
-    const text = String(payload.text ?? "");
-    if (text) {
-      run.user_prompt = text;
-      snap.threads[run.thread_id].title = text.slice(0, 44);
-      run.timeline.push({
-        seq,
-        kind,
-        turn: Number(payload.turn ?? 0),
-        role: "user",
-        text,
-        reasoning_summary: "",
-        tool_name: "",
-        call_id: "",
-        arguments: {},
-        output: "",
-        duration_ms: 0,
-        is_error: false,
-        pinned: false,
-        artifact_id: "",
-        attachments: [],
-        timestamp: ts,
-      });
-    }
-  } else if (kind === "turn.started") {
-    run.turn = Number(payload.turn ?? run.turn);
-    run.streaming_text = "";
-  } else if (kind === "context.built") {
-    run.context.estimated_tokens = Number(payload.estimated_tokens ?? run.context.estimated_tokens);
-    run.context.total_tokens = Number(payload.total_tokens ?? run.context.total_tokens);
-    run.context.compactions = Number(payload.compactions ?? run.context.compactions);
-    run.context.last_real_input_tokens = Number(payload.last_real_input_tokens ?? run.context.last_real_input_tokens);
-    run.context.last_cached_tokens = Number(payload.last_cached_tokens ?? run.context.last_cached_tokens);
-    run.context.occupancy_pct = Number(payload.occupancy_pct ?? run.context.occupancy_pct);
-    run.context.decayed_images = Number(payload.decayed_images ?? run.context.decayed_images);
-    if (run.context.last_real_input_tokens > 0) {
-      run.context.cache_hit_pct = Math.round((run.context.last_cached_tokens / run.context.last_real_input_tokens) * 1000) / 10;
-    }
-  } else if (kind === "model.delta") {
-    run.streaming_text += String(payload.text ?? "");
-  } else if (kind === "model.completed") {
-    const finalText = String(payload.text ?? run.streaming_text);
-    const reasoning = String(payload.reasoning_summary ?? "");
-    if (finalText || reasoning) {
-      run.timeline.push({
-        seq,
-        kind,
-        turn: run.turn,
-        role: "assistant",
-        text: finalText,
-        reasoning_summary: reasoning,
-        tool_name: "",
-        call_id: "",
-        arguments: {},
-        output: "",
-        duration_ms: 0,
-        is_error: false,
-        pinned: false,
-        artifact_id: "",
-        attachments: [],
-        timestamp: ts,
-      });
-      if (finalText) run.final_text = finalText;
-      run.streaming_text = "";
-    }
-  } else if (kind === "tool.started") {
-    run.tool_calls.push({
-      call_id: String(payload.call_id ?? ""),
-      name: String(payload.tool ?? ""),
-      status: "running",
-      arguments: (payload.arguments ?? {}) as Record<string, unknown>,
-      preview: "",
-      output: "",
-      duration_ms: 0,
-      is_error: false,
-      started_at: ts,
-    });
-  } else if (kind === "tool.completed") {
-    const callId = String(payload.call_id ?? "");
-    const isErr = Boolean(payload.is_error);
-    const preview = String(payload.preview ?? "");
-    const output = String(payload.output ?? preview);
-    const duration = Number(payload.duration_ms ?? 0);
-    const target = [...run.tool_calls].reverse().find((t) => t.call_id === callId);
-    const args = target?.arguments ?? {};
-    if (target) {
-      target.status = isErr ? "error" : "completed";
-      target.is_error = isErr;
-      target.preview = preview;
-      target.output = output;
-      target.duration_ms = duration;
-    }
-    run.timeline.push({
-      seq,
-      kind,
-      turn: run.turn,
-      role: "tool",
-      text: preview,
-      reasoning_summary: "",
-      tool_name: String(payload.tool ?? ""),
-      call_id: callId,
-      arguments: args,
-      output,
-      duration_ms: duration,
-        is_error: isErr,
-        pinned: false,
-        artifact_id: "",
-        attachments: [],
-        timestamp: ts,
-    });
-  } else if (kind === "artifact.created") {
-    run.artifacts.push({
-      id: String(payload.artifact_id ?? ""),
-      kind: String(payload.kind ?? "text"),
-      title: String(payload.title ?? ""),
-      path: String(payload.path ?? ""),
-      mime_type: "",
-      data: (payload.data ?? {}) as Record<string, unknown>,
-    });
-  } else if (kind === "approval.requested") {
-    run.status = "waiting_approval";
-    run.pending_approval = {
-      approval_id: String(payload.approval_id ?? ""),
-      run_id: runId,
-      call_id: String(payload.call_id ?? ""),
-      tool: String(payload.tool ?? ""),
-      reason: String(payload.reason ?? ""),
-      risk: String(payload.risk ?? "medium"),
+function projectFixture(jsonlText: string) {
+  const snapshot = structuredClone(EMPTY_SNAPSHOT);
+  const runDetails: Record<string, RunView> = Object.create(null);
+  snapshot.threads = Object.create(null);
+  snapshot.runs = Object.create(null);
+  for (const line of jsonlText.split("\n")) {
+    if (!line.trim()) continue;
+    const row = JSON.parse(line) as Partial<RunEventView>;
+    const event: RunEventView = {
+      run_id: row.run_id ?? "fixture_run", seq: row.seq ?? snapshot.seq + 1,
+      kind: row.kind ?? "", payload: row.payload ?? {}, timestamp: row.timestamp ?? "",
     };
-  } else if (kind === "human.requested") {
-    run.status = "need_human";
-    run.human_request_reason = String(payload.reason ?? "");
-  } else if (kind === "run.finished") {
-    run.status = String(payload.status ?? "completed");
-    run.outcome = payload.outcome ? String(payload.outcome) : null;
+    const runId = event.run_id;
+    const existing = runDetails[runId];
+    const before = existing ?? fixtureRun(event, snapshot.settings);
+    const threadId = before.thread_id;
+    let thread = Object.hasOwn(snapshot.threads, threadId) ? snapshot.threads[threadId] : undefined;
+    if (!thread) thread = { thread_id: threadId, host_id: before.host_id, workspace: before.workspace,
+      title: "New Session", run_ids: [], updated_at: event.timestamp };
+    if (!existing && before.parent_run_id === null) {
+      thread.run_ids.push(runId);
+      thread.updated_at = event.timestamp;
+      snapshot.active_run_id = runId;
+      snapshot.active_thread_id = threadId;
+    }
+    const after = reduceRunEvent(before, event);
+    if (["", "New Session", "Session"].includes(thread.title)) {
+      const candidate = event.kind === "model.completed" ? String(event.payload.text || before.streaming_text)
+        : event.kind === "run.started" ? String(event.payload.prompt ?? "")
+          : event.kind === "user.message" ? String(event.payload.text ?? "") : "";
+      thread.title = summarizeTitle(candidate) || thread.title;
+    }
+    Object.defineProperty(snapshot.threads, threadId, { value: thread, enumerable: true, configurable: true, writable: true });
+    runDetails[runId] = after;
+    Object.defineProperty(snapshot.runs, runId, { value: summarizeRun(after), enumerable: true, configurable: true, writable: true });
+    // Historic fixtures may reuse event sequences; the workspace cursor never goes backwards.
+    snapshot.seq = Math.max(snapshot.seq + 1, event.seq);
   }
+  return { snapshot, runDetails, selectedRunId: "", connectionState: "fixture" as const, lastError: null };
 }
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
-  snapshot: structuredClone(EMPTY_SNAPSHOT),
-  activePanel: "timeline",
-  selectedFilePath: "",
-  composerDraft: "",
-  composerAttachments: [],
-  settingsOpen: false,
-  connectionState: "disconnected",
-  token: "",
-  lastError: null,
-  windowErrors: [],
-  consoleErrors: [],
-
-  setActivePanel: (panel) => set({ activePanel: panel }),
+  ...initial(),
+  setActivePanel: (activePanel) => set({ activePanel }),
   setSelectedFilePath: (selectedFilePath) => set({ selectedFilePath }),
   setComposerDraft: (composerDraft) => set({ composerDraft }),
   appendComposerDraft: (snippet) =>
-    set((s) => ({
-      composerDraft: s.composerDraft ? `${s.composerDraft}\n${snippet}` : snippet,
-    })),
-  addComposerAttachment: (att) =>
-    set((s) => {
-      const id = att.id || `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-      const isDuplicate =
-        att.kind === "file" || att.kind === "folder" || att.kind === "changes"
-          ? s.composerAttachments.some((x) => x.kind === att.kind && x.path === att.path)
-          : false;
-      if (isDuplicate) return s;
-      return { composerAttachments: [...s.composerAttachments, { ...att, id }] };
-    }),
-  removeComposerAttachment: (id) =>
-    set((s) => ({
-      composerAttachments: s.composerAttachments.filter((a) => a.id !== id),
-    })),
+    set((s) => ({ composerDraft: s.composerDraft ? `${s.composerDraft}\n${snippet}` : snippet })),
+  addComposerAttachment: (att) => set((s) => {
+    const id = att.id || `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const isDuplicate = (att.kind === "file" || att.kind === "folder" || att.kind === "changes") &&
+      s.composerAttachments.some((x) => x.kind === att.kind && x.path === att.path);
+    return isDuplicate ? s : { composerAttachments: [...s.composerAttachments, { ...att, id }] };
+  }),
+  removeComposerAttachment: (id) => set((s) => ({ composerAttachments: s.composerAttachments.filter((a) => a.id !== id) })),
   clearComposerAttachments: () => set({ composerAttachments: [] }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
-  setActiveRunId: (runId) =>
-    set((s) => ({ snapshot: { ...s.snapshot, active_run_id: runId } })),
+  setActiveRunId: (selectedRunId) => set({ selectedRunId }),
   setConnectionState: (connectionState) => set({ connectionState }),
   setToken: (token) => set({ token }),
   setLastError: (lastError) => set({ lastError }),
+  recordWindowError: (msg) => set((s) => ({ windowErrors: [...s.windowErrors.slice(-49), msg] })),
+  recordConsoleError: (msg) => set((s) => ({ consoleErrors: [...s.consoleErrors.slice(-49), msg] })),
 
-  recordWindowError: (msg) =>
-    set((s) => ({ windowErrors: [...s.windowErrors.slice(-49), msg] })),
-  recordConsoleError: (msg) =>
-    set((s) => ({ consoleErrors: [...s.consoleErrors.slice(-49), msg] })),
-
-  applyServerMessage: (msg) => {
-    if (msg.type === "state.snapshot") {
-      set({
-        snapshot: msg.payload as unknown as UIStateSnapshot,
-        lastError: null,
-      });
-      return;
-    }
-    if (msg.type === "state.patch") {
-      const runId = String(msg.payload.run_id ?? "");
-      const runData = msg.payload.run as unknown as RunView | undefined;
-      if (!runId || !runData) return;
-      set((s) => {
-        const nextThreads = { ...s.snapshot.threads };
-        const thread = nextThreads[runData.thread_id];
-        if (thread && runData.user_prompt && (thread.title === "New Session" || thread.title === "Session")) {
-          nextThreads[runData.thread_id] = {
-            ...thread,
-            title: runData.user_prompt.length > 44 ? `${runData.user_prompt.slice(0, 44)}...` : runData.user_prompt,
-          };
+  applyServerMessage: (msg) => get().applyServerMessages([msg]),
+  applyServerMessages: (msgs) => set((s) => {
+    let { snapshot, runDetails, selectedRunId, lastError } = s;
+    for (const msg of msgs) {
+      if (msg.type === "state.snapshot") {
+        snapshot = msg.payload;
+        runDetails = {};
+        selectedRunId = "";
+        lastError = null;
+      } else if (msg.type === "state.run_detail") {
+        const { run } = msg.payload;
+        // Ordered by the server with patches, and only requested for runs in the workspace.
+        if (Object.hasOwn(snapshot.runs, run.run_id)) runDetails = { ...runDetails, [run.run_id]: run };
+      } else if (msg.type === "state.patch") {
+        const patch = msg.payload;
+        if (patch.seq <= snapshot.seq) continue;
+        const previous = Object.hasOwn(runDetails, patch.run_id) ? runDetails[patch.run_id] : undefined;
+        const base = patch.run ?? previous;
+        if (base) {
+          const run = reduceRunEvent(base, patch.event);
+          if (run !== previous) runDetails = { ...runDetails, [patch.run_id]: run };
         }
-        return {
-          snapshot: {
-            ...s.snapshot,
-            seq: msg.seq,
-            active_run_id: s.snapshot.active_run_id || runId,
-            threads: nextThreads,
-            runs: {
-              ...s.snapshot.runs,
-              [runId]: runData,
-            },
-          },
+        snapshot = {
+          ...snapshot, seq: patch.seq,
+          runs: patch.summary ? { ...snapshot.runs, [patch.run_id]: patch.summary } : snapshot.runs,
+          threads: patch.thread ? { ...snapshot.threads, [patch.thread.thread_id]: patch.thread } : snapshot.threads,
+          active_run_id: patch.active_run_id ?? snapshot.active_run_id,
+          active_thread_id: patch.active_thread_id ?? snapshot.active_thread_id,
         };
-      });
-      return;
+      } else if (msg.type === "error") {
+        lastError = String(msg.payload.message ?? "server error");
+      }
     }
-    if (msg.type === "error") {
-      set({ lastError: String(msg.payload.message ?? "server error") });
-    }
-  },
-
-  applyFixtureJsonl: (jsonlText) => {
-    const next: UIStateSnapshot = structuredClone(EMPTY_SNAPSHOT);
-    for (const line of jsonlText.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      reduceFixtureEvent(next, JSON.parse(trimmed) as Record<string, unknown>);
-    }
-    set({ snapshot: next, connectionState: "fixture", lastError: null });
-  },
-
+    return snapshot === s.snapshot && runDetails === s.runDetails && selectedRunId === s.selectedRunId && lastError === s.lastError
+      ? s : { snapshot, runDetails, selectedRunId, lastError };
+  }),
+  applyFixtureJsonl: (jsonlText) => set(projectFixture(jsonlText)),
   executeDebugAction: (action) => {
     const kind = String(action.type ?? "");
     if (kind === "select_panel") {
-      const panel = String(action.panel ?? "timeline") as PanelKind;
-      set({ activePanel: panel });
+      get().setActivePanel(String(action.panel ?? "timeline") as PanelKind);
     } else if (kind === "open_settings") {
-      set({ settingsOpen: Boolean(action.open ?? true) });
+      get().setSettingsOpen(Boolean(action.open ?? true));
     } else if (kind === "select_run") {
-      const runId = String(action.run_id ?? "");
-      set((s) => ({ snapshot: { ...s.snapshot, active_run_id: runId } }));
+      get().setActiveRunId(String(action.run_id ?? ""));
     } else if (kind === "load_fixture" && typeof action.jsonl === "string") {
       get().applyFixtureJsonl(action.jsonl);
     }
     const cur = get();
-    return {
-      active_panel: cur.activePanel,
-      settings_open: cur.settingsOpen,
-      active_run_id: cur.snapshot.active_run_id,
-      client_seq: cur.snapshot.seq,
-      run_count: Object.keys(cur.snapshot.runs).length,
-      thread_count: Object.keys(cur.snapshot.threads).length,
-    };
+    return { active_panel: cur.activePanel, settings_open: cur.settingsOpen,
+      active_run_id: cur.selectedRunId || cur.snapshot.active_run_id, client_seq: cur.snapshot.seq,
+      run_count: Object.keys(cur.snapshot.runs).length, thread_count: Object.keys(cur.snapshot.threads).length };
   },
-
-  reset: () =>
-    set({
-      snapshot: structuredClone(EMPTY_SNAPSHOT),
-      activePanel: "timeline",
-      selectedFilePath: "",
-      composerDraft: "",
-      composerAttachments: [],
-      settingsOpen: false,
-      connectionState: "disconnected",
-      token: "",
-      lastError: null,
-      windowErrors: [],
-      consoleErrors: [],
-    }),
+  reset: () => set(initial()),
 }));

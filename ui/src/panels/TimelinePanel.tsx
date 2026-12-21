@@ -32,6 +32,8 @@ import { t } from "../i18n";
 interface Props {
   runs: RunView[];
   activeRun: RunView | null;
+  loadingRun?: boolean;
+  onLoadEarlier?: () => void;
   modelName: string;
   quickControls?: ReactNode;
   activeHostId: string;
@@ -59,6 +61,16 @@ interface MentionItem {
 
 const BOTTOM_STICKY_THRESHOLD_PX = 48;
 const SMART_PASTE_MIN_LINES = 15;
+const toolCallIndexes = new WeakMap<RunView["tool_calls"], Map<string, RunView["tool_calls"][number]>>();
+
+function indexCalls(calls: RunView["tool_calls"]) {
+  let index = toolCallIndexes.get(calls);
+  if (!index) {
+    index = new Map(calls.map((call) => [call.call_id, call]));
+    toolCallIndexes.set(calls, index);
+  }
+  return index;
+}
 
 async function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -72,6 +84,8 @@ async function fileToBase64(file: File): Promise<string> {
 export function TimelinePanel({
   runs,
   activeRun,
+  loadingRun,
+  onLoadEarlier,
   modelName,
   quickControls,
   activeHostId,
@@ -542,7 +556,13 @@ export function TimelinePanel({
             </div>
           )}
 
-          {runs.length === 0 && (
+          {onLoadEarlier && (
+            <button type="button" onClick={onLoadEarlier} className="rounded-lg border border-line px-3 py-1.5 text-sm text-ink-secondary hover:bg-surface-hover">
+              {t("Load earlier turn")}
+            </button>
+          )}
+          {loadingRun && <p role="status" className="p-4 text-sm text-ink-muted">{t("Loading run details…")}</p>}
+          {runs.length === 0 && !loadingRun && (
             <div className="mx-auto mt-14 max-w-xl rounded-2xl border border-line bg-surface p-7 text-center">
               <Terminal className="mx-auto h-8 w-8 text-accent" />
               <h2 className="mt-3 text-lg font-semibold text-ink">{t("NanoTask V2 Ready")}</h2>
@@ -565,6 +585,7 @@ export function TimelinePanel({
           )}
 
           {runs.map((run) => {
+            const callsById = indexCalls(run.tool_calls);
             const canResume = ["interrupted", "failed", "cancelled"].includes(run.status);
             const liveCalls = run.status === "running" ? run.tool_calls.filter((tc) => tc.status === "running") : [];
             const liveDisplays = liveCalls.map((tc) => ({ tc, display: describeTool(tc.name, tc.arguments) }));
@@ -632,7 +653,7 @@ export function TimelinePanel({
                               key={`${run.run_id}-${entry.seq}`}
                               toolName={entry.tool_name}
                               argumentsObj={entry.arguments}
-                              output={entry.output}
+                              output={callsById.get(entry.call_id)?.output ?? ""}
                               preview={entry.text}
                               durationMs={entry.duration_ms}
                               isError={entry.is_error}
@@ -652,7 +673,7 @@ export function TimelinePanel({
                         key={`${run.run_id}-${entry.seq}`}
                         toolName={entry.tool_name}
                         argumentsObj={entry.arguments}
-                        output={entry.output}
+                        output={callsById.get(entry.call_id)?.output ?? ""}
                         preview={entry.text}
                         durationMs={entry.duration_ms}
                         isError={entry.is_error}

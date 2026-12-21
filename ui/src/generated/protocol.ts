@@ -146,7 +146,6 @@ export interface TimelineEntry {
   tool_name: string;
   call_id: string;
   arguments: Record<string, unknown>;
-  output: string;
   duration_ms: number;
   is_error: boolean;
   pinned: boolean;
@@ -215,7 +214,22 @@ export interface RunView {
   mission: MissionView | null;
 }
 
-export interface UIStateSnapshot {
+export interface RunSummary {
+  run_id: string;
+  thread_id: string;
+  parent_run_id: string | null;
+  role: string;
+  background: boolean;
+  host_id: string;
+  model: string;
+  status: string;
+  turn: number;
+  prompt_preview: string;
+  tool_call_count: number;
+  has_mission: boolean;
+}
+
+export interface WorkspaceSnapshot {
   seq: number;
   active_host_id: string;
   active_thread_id: string;
@@ -224,8 +238,31 @@ export interface UIStateSnapshot {
   last_undo_label: string;
   hosts: HostView[];
   threads: Record<string, ThreadView>;
-  runs: Record<string, RunView>;
+  runs: Record<string, RunSummary>;
   settings: SettingsView;
+}
+
+export interface RunEventView {
+  run_id: string;
+  seq: number;
+  kind: string;
+  payload: Record<string, unknown>;
+  timestamp: string;
+}
+
+export interface StatePatch {
+  seq: number;
+  run_id: string;
+  event: RunEventView;
+  run?: RunView;
+  summary?: RunSummary;
+  thread?: ThreadView;
+  active_run_id?: string;
+  active_thread_id?: string;
+}
+
+export interface RunDetail {
+  run: RunView;
 }
 
 export interface DebugTelemetry {
@@ -245,6 +282,7 @@ export type ClientCommandType =
   | "cmd.run.steer"
   | "cmd.run.fork"
   | "cmd.run.resume"
+  | "cmd.run.detail"
   | "cmd.approval.decide"
   | "cmd.human.respond"
   | "cmd.host.switch"
@@ -276,8 +314,9 @@ export interface ClientCommand {
   payload: Record<string, unknown>;
 }
 
-export interface ServerMessage {
-  type: "state.snapshot" | "state.patch" | "debug.action" | "error";
-  seq: number;
-  payload: Record<string, unknown>;
-}
+export type ServerMessage =
+  | { type: "state.snapshot"; seq: number; payload: WorkspaceSnapshot }
+  | { type: "state.patch"; seq: number; payload: StatePatch }
+  | { type: "state.run_detail"; seq: number; payload: RunDetail }
+  | { type: "debug.action"; seq: number; payload: Record<string, unknown> }
+  | { type: "error"; seq: number; payload: Record<string, unknown> };

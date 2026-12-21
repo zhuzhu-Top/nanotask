@@ -6,7 +6,7 @@
 
 1. [App](../ui/src/App.tsx) 组织会话、文件树、编辑器、终端和聊天；[WS 客户端](../ui/src/transport/wsClient.ts) 发送 `cmd.*`，跟踪连接与序号。
 2. [Hub](../nanotask/server/hub.py) 调度命令；[UIProjection](../nanotask/server/projection.py) 把 RunEvent 映射到 `RunView` 中的流式文本、Timeline、审批、Artifact、Mission 和上下文指标。
-3. 服务器下发 `state.snapshot` 或 `state.patch`；[Zustand Store](../ui/src/store/useAppStore.ts) 接收并更新界面。重连时检查补丁是否能补齐，不满足条件时是否回落到快照。
+3. 首次连接、重连及控制面状态变更下发轻量 `state.snapshot`（会话、设置、Run 摘要，不含历史正文）。[Zustand Store](../ui/src/store/useAppStore.ts) 将 `state.patch` 中的 RunEvent 应用到已加载的详情；注册新 Run 时补丁可包含初始 `RunView`。打开当前 Run、加载更早一轮或检查子 Agent 时，通过 `cmd.run.detail` 获取单条 `state.run_detail`；详情和增量在同一个连接内有序交付。启动认证使用无响应体的 `/api/session`，不读取调试状态。
 4. 文件、Git 审阅、快照和终端另有服务端路由，不要只在 WS 命令表里找这些操作。草稿、面板开关、源码/预览偏好等 UI 交互状态不是 Run 事件。
 
 [protocol.py](../nanotask/server/protocol.py) 定义协议，前端使用 [生成类型](../ui/src/generated/protocol.ts)。修改后运行 `python -m nanotask codegen --out ui/src/generated/protocol.ts`，再用 `--check` 核验；不要手改生成文件。样式读 [语义主题](../ui/src/styles/theme.css)，组件不要写死 Tailwind 调色板颜色。
@@ -21,7 +21,7 @@
 | 文件与审阅 | 文件树、查看编辑、Git Diff、恢复预览 | [FileTreePanel](../ui/src/panels/FileTreePanel.tsx)、[DiffAuditPanel](../ui/src/panels/DiffAuditPanel.tsx)、[RestoreModal](../ui/src/panels/RestoreModal.tsx) |
 | 人工决策 | 处理中断的工具审批和问题答复 | [ApprovalBanner](../ui/src/panels/ApprovalBanner.tsx)，核对当前 Run ID 及审批/回复是两个路径 |
 
-注意：投影对单条 Timeline 工具输出文本设 **32,768 字符**上限并附截断提示。这不是整份快照大小上限；不要据此认定累计历史一定很小。截断在投影层，未改写存储中的相应事件；若输出先被工具或上下文层收敛，还应查看相关 Artifact。
+注意：工具输出只保存在 `ToolCallView`，Timeline 用 `call_id` 找到对应输出。投影对单次输出设 **32,768 字符**上限并附截断提示，不改写存储中的事件。单条长 Run 的详情仍可能较大；若输出先被工具或上下文层收敛，还应查看相关 Artifact。
 
 ## 3. Markdown 文件源码与预览
 

@@ -13,15 +13,18 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
-import { useMemo, useState } from "react";
-import type { RunView } from "../generated/protocol";
+import { useEffect, useMemo, useState } from "react";
+import type { RunSummary, RunView } from "../generated/protocol";
 import { MarkdownView } from "./MarkdownView";
 import { LiveToolCard, ToolCallCard } from "./ToolCallCard";
 import { describeTool } from "./toolDisplay";
 import { t } from "../i18n";
 
 interface Props {
-  runs: Record<string, RunView>;
+  runs: Record<string, RunSummary>;
+  runDetails: Record<string, RunView>;
+  connected: boolean;
+  onRequestRun: (runId: string) => void;
   activeRunId: string;
   onSelectRun: (runId: string) => void;
   onCancelRun: (runId: string) => void;
@@ -46,7 +49,7 @@ function StatusIcon({ status }: { status: string }) {
   return <Bot className="h-3.5 w-3.5 shrink-0 text-ink-muted" />;
 }
 
-export function SubagentPanel({ runs, activeRunId, onSelectRun, onCancelRun, onOpenFile }: Props) {
+export function SubagentPanel({ runs, runDetails, connected, onRequestRun, activeRunId, onSelectRun, onCancelRun, onOpenFile }: Props) {
   const [filter, setFilter] = useState<TreeFilter>("all");
   const [inspectedId, setInspectedId] = useState<string>("");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -63,7 +66,7 @@ export function SubagentPanel({ runs, activeRunId, onSelectRun, onCancelRun, onO
 
   // Build Parent -> Children adjacency map for true hierarchical tree rendering
   const childrenByParent = useMemo(() => {
-    const map: Record<string, RunView[]> = {};
+    const map: Record<string, RunSummary[]> = {};
     for (const r of allRuns) {
       if (r.parent_run_id) {
         if (!map[r.parent_run_id]) map[r.parent_run_id] = [];
@@ -86,7 +89,7 @@ export function SubagentPanel({ runs, activeRunId, onSelectRun, onCancelRun, onO
     return [...topLevel].reverse();
   }, [allRuns, childRuns, filter, runs]);
 
-  const selectedRun: RunView | null = useMemo(() => {
+  const selection: RunSummary | null = useMemo(() => {
     if (inspectedId && runs[inspectedId]) return runs[inspectedId];
     if (childRuns.length > 0) {
       const runningChild = childRuns.find((c) => c.status === "running");
@@ -96,12 +99,18 @@ export function SubagentPanel({ runs, activeRunId, onSelectRun, onCancelRun, onO
     if (activeRunId && runs[activeRunId]) return runs[activeRunId];
     return allRuns[allRuns.length - 1] ?? null;
   }, [inspectedId, runs, childRuns, activeRunId, allRuns]);
+  const selectionId = selection?.run_id;
+  const selectedRun = selectionId ? runDetails[selectionId] : undefined;
+  const loaded = Boolean(selectedRun);
+  useEffect(() => {
+    if (connected && selectionId && !loaded) onRequestRun(selectionId);
+  }, [connected, selectionId, loaded, onRequestRun]);
 
-  const renderTreeNode = (run: RunView, depth: number) => {
+  const renderTreeNode = (run: RunSummary, depth: number) => {
     const kids = filter === "all" ? childrenByParent[run.run_id] ?? [] : [];
     const hasKids = kids.length > 0;
     const isCollapsed = Boolean(collapsed[run.run_id]);
-    const isSelected = selectedRun?.run_id === run.run_id;
+    const isSelected = selectionId === run.run_id;
     const isChild = run.parent_run_id !== null;
     const canCancel = run.status === "running" || run.status === "queued";
 
@@ -153,13 +162,13 @@ export function SubagentPanel({ runs, activeRunId, onSelectRun, onCancelRun, onO
                 )}
               </div>
               <div className="mt-0.5 truncate text-[11px] text-ink-secondary">
-                {run.user_prompt || run.run_id}
+                {run.prompt_preview || run.run_id}
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-ink-muted">
                 <span>{run.host_id}</span>
                 {run.model && <span>· {run.model}</span>}
                 <span>· T{run.turn}</span>
-                <span>· {run.tool_calls.length} tools</span>
+                <span>· {run.tool_call_count} tools</span>
                 {run.status === "queued" && <span>· {t("Queued")}</span>}
               </div>
             </button>
@@ -247,7 +256,9 @@ export function SubagentPanel({ runs, activeRunId, onSelectRun, onCancelRun, onO
 
       {/* Right Pane: Live Subagent Inspector */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
-        {!selectedRun ? (
+        {selection && !selectedRun ? (
+          <p role="status" className="p-4 text-sm text-ink-muted">{t("Loading run details…")}</p>
+        ) : !selectedRun ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-sm text-ink-muted">
             <GitBranch className="h-7 w-7 opacity-40" />
             <div>Select any root or subagent run from the tree to inspect live output &amp; tool calls.</div>

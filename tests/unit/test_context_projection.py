@@ -101,9 +101,10 @@ async def test_ui_bounds_tool_output_without_truncating_stored_events(tmp_path: 
             "call_id": "c", "tool": "read", "output": output,
         })
         run = live.apply_events([started, event]).runs["r"]
-        assert len(run.timeline[-1].output) == 32_768
-        assert run.timeline[-1].output.endswith("... [truncated in live UI state; full output stored in run events]")
-        assert run.tool_calls[-1].output == run.timeline[-1].output
+        assert len(run.tool_calls[-1].output) == 32_768
+        assert run.tool_calls[-1].output.endswith("... [truncated in live UI state; full output stored in run events]")
+        assert run.timeline[-1].call_id == run.tool_calls[-1].call_id
+        assert "output" not in run.timeline[-1].model_dump()
         events = await store.list_events("r")
         assert events[-1].payload["output"] == event.payload["output"] == output
         assert UIProjection().apply_events(events).runs["r"] == run

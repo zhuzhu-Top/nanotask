@@ -48,6 +48,7 @@ def create_web_app(
 
     app.add_routes([
         web.get("/api/health", _make_health_handler(hub)),
+        web.get("/api/session", _session_handler),
         web.post("/api/selfdev/reload", _make_selfdev_reload_handler(hub)),
         web.get("/ws", _make_ws_handler(hub)),
         web.get("/api/fixtures/{run_id}", _make_fixture_handler(hub)),
@@ -69,6 +70,10 @@ def create_web_app(
     app.on_startup.append(_on_startup)
     app.on_shutdown.append(_on_shutdown)
     return app, session_token
+
+
+async def _session_handler(_: web.Request) -> web.Response:
+    return web.Response(status=204)
 
 
 def _make_health_handler(hub: ControlPlaneHub) -> Any:
@@ -98,20 +103,18 @@ def _make_ws_handler(hub: ControlPlaneHub) -> Any:
         ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=32 * 1024 * 1024)
         await ws.prepare(request)
         client_id = new_id("ws")
-        last_seq_raw = request.query.get("last_seq", "0")
-        last_seq = int(last_seq_raw) if last_seq_raw.isdigit() else 0
 
         async def send_json(payload: dict[str, Any]) -> None:
             if not ws.closed:
                 await ws.send_json(payload)
 
-        await hub.attach_client(client_id, send_json, last_seq=last_seq)
         try:
+            await hub.attach_client(client_id, send_json)
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
                     continue
                 try:
-                    await hub.handle_command(json.loads(msg.data))
+                    await hub.handle_command(json.loads(msg.data), client_id=client_id)
                 except Exception as exc:
                     err = ServerMessage(
                         type="error",

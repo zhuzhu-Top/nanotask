@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, Literal
 
 from nanotask.core import EventKind, RunEvent, utc_now_iso
 from nanotask.server.protocol import (
@@ -13,12 +13,16 @@ from nanotask.server.protocol import (
     ContextMeterView,
     HostView,
     MissionView,
+    RunEventView,
+    RunSummary,
     RunView,
     SettingsView,
+    StatePatch,
     ThreadView,
     TimelineEntry,
     ToolCallView,
     UIStateSnapshot,
+    WorkspaceSnapshot,
 )
 
 
@@ -39,6 +43,21 @@ class UIProjection:
     @property
     def snapshot(self) -> UIStateSnapshot:
         return self._state
+
+    def workspace_snapshot(self) -> WorkspaceSnapshot:
+        state = self._state
+        return WorkspaceSnapshot(
+            seq=state.seq,
+            active_host_id=state.active_host_id,
+            active_thread_id=state.active_thread_id,
+            active_run_id=state.active_run_id,
+            last_undo_snapshot_id=state.last_undo_snapshot_id,
+            last_undo_label=state.last_undo_label,
+            hosts=state.hosts,
+            threads=state.threads,
+            settings=state.settings,
+            runs={rid: _summarize_run(run) for rid, run in state.runs.items()},
+        )
 
     def set_hosts(self, hosts: list[HostView]) -> None:
         self._state.hosts = list(hosts)
@@ -239,11 +258,26 @@ class UIProjection:
         return self._state
 
     def apply_event(self, event: RunEvent) -> dict[str, Any]:
+        seq = self._state.seq + 1
+        active_run_id = self._state.active_run_id
+        active_thread_id = self._state.active_thread_id
         run = self._state.runs.get(event.run_id)
+        summary_before = (
+            _summarize_run(run) if run is not None and event.kind != EventKind.MODEL_DELTA else None
+        )
+        thread_id = run.thread_id if run is not None else event.run_id
+        if run is None and event.kind == EventKind.RUN_QUEUED:
+            thread_id = str(event.payload["thread_id"])
+        thread_before = self._state.threads.get(thread_id)
+        if thread_before is not None:
+            # Registration can append a run ID; reducers only edit the title.
+            thread_before = thread_before.model_copy(deep=run is None)
+        registration = None
+        is_new = run is None
         if run is None and event.kind == EventKind.RUN_QUEUED:
             p = event.payload
             run = self.register_run(
-                event.run_id, str(p["thread_id"]), parent_run_id=p.get("parent_run_id"),
+                event.run_id, thread_id, parent_run_id=p.get("parent_run_id"),
                 host_id=str(p.get("host_id", "local")), workspace=str(p.get("workspace", ".")),
                 model=str(p.get("model", "")) or self._state.settings.provider.model,
                 role=str(p.get("role", "")), background=bool(p.get("background", False)),
@@ -257,14 +291,57 @@ class UIProjection:
             if not self._state.active_run_id:
                 self._state.active_run_id = event.run_id
 
-        self._state.seq += 1
+        if is_new:
+            registration = run.model_copy(deep=True)
+        self._state.seq = seq
         _reduce_run_event(run, event, self._state.threads)
-        return {
-            "seq": self._state.seq,
-            "run_id": event.run_id,
-            "event": event.to_dict(),
-            "run": run.model_dump(mode="json"),
-        }
+        summary = _summarize_run(run) if event.kind != EventKind.MODEL_DELTA else None
+        thread = self._state.threads.get(run.thread_id)
+        return StatePatch(
+            seq=seq,
+            run_id=event.run_id,
+            event=_wire_event(event),
+            run=registration,
+            summary=summary if summary != summary_before else None,
+            thread=thread if thread != thread_before else None,
+            active_run_id=self._state.active_run_id if active_run_id != self._state.active_run_id else None,
+            active_thread_id=self._state.active_thread_id if active_thread_id != self._state.active_thread_id else None,
+        ).model_dump(mode="json", exclude_none=False, exclude={
+            key for key, value in (
+                ("run", registration),
+                ("summary", summary if summary != summary_before else None),
+                ("thread", thread if thread != thread_before else None),
+                ("active_run_id", self._state.active_run_id if active_run_id != self._state.active_run_id else None),
+                ("active_thread_id", self._state.active_thread_id if active_thread_id != self._state.active_thread_id else None),
+            ) if value is None
+        })
+
+
+def _summarize_run(run: RunView) -> RunSummary:
+    return RunSummary(
+        run_id=run.run_id,
+        thread_id=run.thread_id,
+        parent_run_id=run.parent_run_id,
+        role=run.role,
+        background=run.background,
+        host_id=run.host_id,
+        model=run.model,
+        status=run.status,
+        turn=run.turn,
+        prompt_preview=run.user_prompt[:160],
+        tool_call_count=len(run.tool_calls),
+        has_mission=run.mission is not None,
+    )
+
+
+def _wire_event(event: RunEvent) -> RunEventView:
+    payload = event.payload
+    if event.kind == EventKind.TOOL_COMPLETED and "output" in payload:
+        payload = {**payload, "output": _bound_ui_output(str(payload["output"]))}
+    return RunEventView(
+        run_id=event.run_id, seq=event.seq, kind=event.kind.value,
+        payload=payload, timestamp=event.timestamp,
+    )
 
 
 def _summarize_title(text: str) -> str:
@@ -510,16 +587,24 @@ def _apply_tool_completed(run: RunView, event: RunEvent, p: dict[str, Any]) -> N
     preview = str(p.get("preview", ""))[:500]
     output = _bound_ui_output(str(p.get("output", preview)))
     duration_ms = int(p.get("duration_ms", 0))
-    args: dict[str, Any] = {}
+    name = str(p.get("tool", ""))
+    status: Literal["error", "completed"] = "error" if is_error else "completed"
+    raw_args = p.get("arguments")
+    args = dict(raw_args) if isinstance(raw_args, dict) else {}
     for tc in reversed(run.tool_calls):
         if tc.call_id == call_id:
-            tc.status = "error" if is_error else "completed"
+            tc.status = status
             tc.is_error = is_error
             tc.preview = preview
             tc.output = output
             tc.duration_ms = duration_ms
             args = tc.arguments
             break
+    else:
+        run.tool_calls.append(ToolCallView(
+            call_id=call_id, name=name, status=status, arguments=args,
+            preview=preview, output=output, duration_ms=duration_ms, is_error=is_error,
+        ))
     run.timeline.append(
         TimelineEntry(
             seq=event.seq,
@@ -527,10 +612,9 @@ def _apply_tool_completed(run: RunView, event: RunEvent, p: dict[str, Any]) -> N
             turn=run.turn,
             role="tool",
             text=preview,
-            tool_name=str(p.get("tool", "")),
+            tool_name=name,
             call_id=call_id,
             arguments=args,
-            output=output,
             duration_ms=duration_ms,
             is_error=is_error,
             timestamp=event.timestamp,

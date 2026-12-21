@@ -4,7 +4,7 @@ import type { RunView, ToolCallView } from "../generated/protocol";
 import { SubagentPanel } from "../panels/SubagentPanel";
 import { TimelinePanel } from "../panels/TimelinePanel";
 import { ToolCallCard } from "../panels/ToolCallCard";
-import { useAppStore } from "../store/useAppStore";
+import { summarizeRun, useAppStore } from "../store/useAppStore";
 
 const defaults = { preview: "", durationMs: 16, isError: false, turn: 1, seq: 2 };
 
@@ -137,7 +137,12 @@ describe("semantic tool cards", () => {
 function runningRun(calls: ToolCallView[]): RunView {
   const store = useAppStore.getState();
   store.applyFixtureJsonl(JSON.stringify({ run_id: "rich_tool_test", seq: 1, kind: "run.started", payload: {} }));
-  return { ...useAppStore.getState().snapshot.runs.rich_tool_test, status: "running", tool_calls: calls };
+  return { ...useAppStore.getState().runDetails.rich_tool_test, status: "running", tool_calls: calls };
+}
+
+function inspector(run: RunView, onCancelRun = vi.fn()) {
+  return <SubagentPanel runs={{ [run.run_id]: summarizeRun(run) }} runDetails={{ [run.run_id]: run }}
+    connected={false} onRequestRun={vi.fn()} activeRunId={run.run_id} onSelectRun={vi.fn()} onCancelRun={onCancelRun} />;
 }
 
 function live(name: string, args: Record<string, unknown>, startedAt: string): ToolCallView {
@@ -167,7 +172,7 @@ it("reuses completed and live semantic cards in the subagent inspector", () => {
     live("exec", { command: "pytest -q" }, ""),
     { ...live("edit", { path: "app.py", old_string: "a", new_string: "b" }, ""), status: "completed", output: "Edited app.py" },
   ]);
-  render(<SubagentPanel runs={{ [run.run_id]: run }} activeRunId={run.run_id} onSelectRun={vi.fn()} onCancelRun={vi.fn()} />);
+  render(inspector(run));
   expect(screen.getByText("Running $ pytest -q (in .)…")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: /Edit app\.py/ }));
   expect(screen.getByText("+b")).toHaveClass("text-ok");
@@ -176,14 +181,12 @@ it("reuses completed and live semantic cards in the subagent inspector", () => {
 it("can cancel a queued subagent and displays its cancellation reason", () => {
   const queued = { ...runningRun([]), status: "queued", parent_run_id: "parent" };
   const onCancelRun = vi.fn();
-  const { rerender } = render(<SubagentPanel runs={{ [queued.run_id]: queued }} activeRunId={queued.run_id}
-    onSelectRun={vi.fn()} onCancelRun={onCancelRun} />);
+  const { rerender } = render(inspector(queued, onCancelRun));
   expect(screen.getByText("· Queued")).toBeInTheDocument();
   fireEvent.click(screen.getByTitle("Stop this subagent"));
   expect(onCancelRun).toHaveBeenCalledWith(queued.run_id);
   const cancelled = { ...queued, status: "cancelled", error: "Cancelled before admission" };
-  rerender(<SubagentPanel runs={{ [queued.run_id]: cancelled }} activeRunId={queued.run_id}
-    onSelectRun={vi.fn()} onCancelRun={onCancelRun} />);
+  rerender(inspector(cancelled, onCancelRun));
   expect(screen.queryByTitle("Stop this subagent")).not.toBeInTheDocument();
   expect(screen.getByText("Cancelled before admission")).toBeInTheDocument();
 });

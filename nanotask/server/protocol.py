@@ -150,7 +150,6 @@ class TimelineEntry(ProtocolModel):
     tool_name: str = ""
     call_id: str = ""
     arguments: dict[str, Any] = Field(default_factory=dict)
-    output: str = ""
     duration_ms: int = 0
     is_error: bool = False
     pinned: bool = False
@@ -219,7 +218,7 @@ class RunView(ProtocolModel):
     mission: MissionView | None = None
 
 
-class UIStateSnapshot(ProtocolModel):
+class WorkspaceMetadata(ProtocolModel):
     seq: int = 0
     active_host_id: str = "local"
     active_thread_id: str = ""
@@ -228,8 +227,53 @@ class UIStateSnapshot(ProtocolModel):
     last_undo_label: str = ""
     hosts: list[HostView] = Field(default_factory=list)
     threads: dict[str, ThreadView] = Field(default_factory=dict)
-    runs: dict[str, RunView] = Field(default_factory=dict)
     settings: SettingsView = Field(default_factory=SettingsView)
+
+
+class UIStateSnapshot(WorkspaceMetadata):
+    runs: dict[str, RunView] = Field(default_factory=dict)
+
+
+class RunSummary(ProtocolModel):
+    run_id: str
+    thread_id: str
+    parent_run_id: str | None
+    role: str
+    background: bool
+    host_id: str
+    model: str
+    status: str
+    turn: int
+    prompt_preview: str = Field(max_length=160)
+    tool_call_count: int
+    has_mission: bool
+
+
+class WorkspaceSnapshot(WorkspaceMetadata):
+    runs: dict[str, RunSummary] = Field(default_factory=dict)
+
+
+class RunEventView(ProtocolModel):
+    run_id: str
+    seq: int
+    kind: str
+    payload: dict[str, Any]
+    timestamp: str
+
+
+class StatePatch(ProtocolModel):
+    seq: int
+    run_id: str
+    event: RunEventView
+    run: RunView | None = None
+    summary: RunSummary | None = None
+    thread: ThreadView | None = None
+    active_run_id: str | None = None
+    active_thread_id: str | None = None
+
+
+class RunDetail(ProtocolModel):
+    run: RunView
 
 
 class DebugTelemetry(ProtocolModel):
@@ -250,6 +294,7 @@ class ClientCommand(ProtocolModel):
         "cmd.run.steer",
         "cmd.run.fork",
         "cmd.run.resume",
+        "cmd.run.detail",
         "cmd.approval.decide",
         "cmd.human.respond",
         "cmd.host.switch",
@@ -280,7 +325,7 @@ class ClientCommand(ProtocolModel):
 
 
 class ServerMessage(ProtocolModel):
-    type: Literal["state.snapshot", "state.patch", "debug.action", "error"]
+    type: Literal["state.snapshot", "state.patch", "state.run_detail", "debug.action", "error"]
     seq: int = 0
     payload: dict[str, Any] = Field(default_factory=dict)
 
@@ -435,7 +480,6 @@ export interface TimelineEntry {
   tool_name: string;
   call_id: string;
   arguments: Record<string, unknown>;
-  output: string;
   duration_ms: number;
   is_error: boolean;
   pinned: boolean;
@@ -504,7 +548,22 @@ export interface RunView {
   mission: MissionView | null;
 }
 
-export interface UIStateSnapshot {
+export interface RunSummary {
+  run_id: string;
+  thread_id: string;
+  parent_run_id: string | null;
+  role: string;
+  background: boolean;
+  host_id: string;
+  model: string;
+  status: string;
+  turn: number;
+  prompt_preview: string;
+  tool_call_count: number;
+  has_mission: boolean;
+}
+
+export interface WorkspaceSnapshot {
   seq: number;
   active_host_id: string;
   active_thread_id: string;
@@ -513,8 +572,31 @@ export interface UIStateSnapshot {
   last_undo_label: string;
   hosts: HostView[];
   threads: Record<string, ThreadView>;
-  runs: Record<string, RunView>;
+  runs: Record<string, RunSummary>;
   settings: SettingsView;
+}
+
+export interface RunEventView {
+  run_id: string;
+  seq: number;
+  kind: string;
+  payload: Record<string, unknown>;
+  timestamp: string;
+}
+
+export interface StatePatch {
+  seq: number;
+  run_id: string;
+  event: RunEventView;
+  run?: RunView;
+  summary?: RunSummary;
+  thread?: ThreadView;
+  active_run_id?: string;
+  active_thread_id?: string;
+}
+
+export interface RunDetail {
+  run: RunView;
 }
 
 export interface DebugTelemetry {
@@ -534,6 +616,7 @@ export type ClientCommandType =
   | "cmd.run.steer"
   | "cmd.run.fork"
   | "cmd.run.resume"
+  | "cmd.run.detail"
   | "cmd.approval.decide"
   | "cmd.human.respond"
   | "cmd.host.switch"
@@ -565,9 +648,10 @@ export interface ClientCommand {
   payload: Record<string, unknown>;
 }
 
-export interface ServerMessage {
-  type: "state.snapshot" | "state.patch" | "debug.action" | "error";
-  seq: number;
-  payload: Record<string, unknown>;
-}
+export type ServerMessage =
+  | { type: "state.snapshot"; seq: number; payload: WorkspaceSnapshot }
+  | { type: "state.patch"; seq: number; payload: StatePatch }
+  | { type: "state.run_detail"; seq: number; payload: RunDetail }
+  | { type: "debug.action"; seq: number; payload: Record<string, unknown> }
+  | { type: "error"; seq: number; payload: Record<string, unknown> };
 """

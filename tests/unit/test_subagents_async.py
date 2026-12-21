@@ -285,7 +285,7 @@ async def test_parent_lifecycle_with_running_and_queued_children(tmp_path: Path,
         expected = ["completed", "cancelled", "completed"] if finish == "completed" else ["cancelled"] * 3
         assert [res.status.value for res in results] == expected
         for child, expected_status in zip(children, expected, strict=True):
-            lifecycle = [p["run"]["status"] for p in patches if p["run_id"] == child.child_run_id
+            lifecycle = [p["summary"]["status"] for p in patches if p["run_id"] == child.child_run_id
                          and p["event"]["kind"] in {"run.queued", "run.started", "run.finished"}]
             assert lifecycle == (["queued", "running", expected_status] if child.running
                                  else ["queued", expected_status])

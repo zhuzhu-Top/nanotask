@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { installDebugBridge } from "./debug/bridge";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { ApprovalBanner } from "./panels/ApprovalBanner";
 import { ArtifactPanel } from "./panels/ArtifactPanel";
 import { AuthGate } from "./panels/AuthGate";
@@ -115,6 +116,9 @@ function readInitialLayout(): "ide" | "chat" {
 export function App() {
   useLocale();
   const snapshot = useAppStore((s) => s.snapshot);
+  const runDetails = useAppStore((s) => s.runDetails);
+  const selectedRunId = useAppStore((s) => s.selectedRunId);
+  const activeRunId = selectedRunId || snapshot.active_run_id;
   const activePanel = useAppStore((s) => s.activePanel);
   const selectedFilePath = useAppStore((s) => s.selectedFilePath);
   const settingsOpen = useAppStore((s) => s.settingsOpen);
@@ -308,7 +312,7 @@ export function App() {
     ? snapshot.runs[snapshot.active_run_id]?.status
     : "";
   const latestArtifactCount = snapshot.active_run_id
-    ? snapshot.runs[snapshot.active_run_id]?.artifacts.length ?? 0
+    ? runDetails[snapshot.active_run_id]?.artifacts.length ?? 0
     : 0;
 
   useEffect(() => {
@@ -330,11 +334,12 @@ export function App() {
     setAppearance((prev) => ({ ...prev, presetId: nextId }));
   };
 
-  const connectWithToken = useCallback(async (candidate: string) => {
+  const connectWithToken = useCallback(async (candidate: string, signal?: AbortSignal) => {
     const headers: Record<string, string> = candidate
       ? { Authorization: `Bearer ${candidate}` }
       : {};
-    const resp = await fetch("/api/debug/ui-state", { headers });
+    const resp = await fetch("/api/session", { headers, signal });
+    if (signal?.aborted) return;
     if (resp.status === 401) {
       throw new Error("Server requires a session token (401 Unauthorized).");
     }
@@ -376,9 +381,10 @@ export function App() {
       return installDebugBridge(null);
     }
 
-    void connectWithToken(initialToken)
+    const controller = new AbortController();
+    void connectWithToken(initialToken, controller.signal)
       .then(() =>
-        fetch("/api/health")
+        fetch("/api/health", { signal: controller.signal })
           .then((r) => (r.ok ? r.json() : null))
           .then((h: { supervised?: boolean } | null) => {
             if (h && typeof h.supervised === "boolean") setIsSupervised(h.supervised);
@@ -386,6 +392,7 @@ export function App() {
           .catch(() => {})
       )
       .catch((err) => {
+      if (controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes("401")) {
         useAppStore.getState().setLastError(msg);
@@ -396,28 +403,31 @@ export function App() {
     });
 
     return () => {
+      controller.abort();
       clientRef.current?.close();
       clientRef.current = null;
     };
   }, [connectWithToken]);
 
+  const activeThread = snapshot.threads[snapshot.active_thread_id];
+  const missionRunId = activeThread?.run_ids.slice().reverse().find((id) => snapshot.runs[id]?.has_mission);
+  const activeDetail = runDetails[activeRunId];
+  const missionDetail = missionRunId ? runDetails[missionRunId] : undefined;
+  const requestRun = useCallback((id: string) => clientRef.current?.requestRun(id), []);
+  useEffect(() => {
+    if (connectionState !== "connected") return;
+    if (activeRunId && !activeDetail) requestRun(activeRunId);
+    if (activePanel === "mission" && missionRunId && !missionDetail) requestRun(missionRunId);
+  }, [activeRunId, activeDetail, activePanel, missionRunId, missionDetail, connectionState, requestRun]);
+
   if (connectionState === "auth_required") {
     return <AuthGate initialToken={token} error={lastError} onConnect={connectWithToken} />;
   }
 
-  const activeThread = snapshot.active_thread_id
-    ? snapshot.threads[snapshot.active_thread_id] ?? null
-    : null;
-  const threadRuns = activeThread
-    ? activeThread.run_ids
-        .map((id) => snapshot.runs[id])
-        .filter((r): r is NonNullable<typeof r> => Boolean(r))
-    : snapshot.active_run_id && snapshot.runs[snapshot.active_run_id]
-    ? [snapshot.runs[snapshot.active_run_id]]
-    : [];
-  const activeRun =
-    (snapshot.active_run_id ? snapshot.runs[snapshot.active_run_id] ?? null : null) ||
-    (threadRuns.length > 0 ? threadRuns[threadRuns.length - 1] : null);
+  const threadRunIds = activeThread?.run_ids ?? (activeRunId ? [activeRunId] : []);
+  const threadRuns = threadRunIds.flatMap((id) => runDetails[id] ? [runDetails[id]] : []);
+  const olderRunId = threadRunIds.slice().reverse().find((id) => id !== activeRunId && snapshot.runs[id] && !runDetails[id]);
+  const activeRun = activeDetail ?? null;
   const threadList = Object.values(snapshot.threads);
   const activeHostObj =
     snapshot.hosts.find((h) => h.id === snapshot.active_host_id) ?? snapshot.hosts[0];
@@ -509,6 +519,8 @@ export function App() {
       <TimelinePanel
         runs={threadRuns}
         activeRun={activeRun}
+        loadingRun={Boolean(activeRunId && snapshot.runs[activeRunId] && !activeRun)}
+        onLoadEarlier={olderRunId && connectionState === "connected" ? () => requestRun(olderRunId) : undefined}
         modelName={providerSettings.model}
         quickControls={quickControls("above")}
         activeHostId={snapshot.active_host_id}
@@ -594,8 +606,7 @@ export function App() {
       );
     }
     if (panel === "mission") {
-      const latestMissionRun =
-        [...threadRuns].reverse().find((r) => r.mission) ?? activeRun;
+      const latestMissionRun = missionDetail ?? activeRun;
       return (
         <MissionPanel
           mission={latestMissionRun?.mission ?? null}
@@ -648,8 +659,15 @@ export function App() {
       <div className="min-h-0 flex-1 overflow-hidden">
         <SubagentPanel
           runs={snapshot.runs}
-          activeRunId={snapshot.active_run_id}
+          runDetails={runDetails}
+          onRequestRun={requestRun}
+          connected={connectionState === "connected"}
+          activeRunId={activeRunId}
           onSelectRun={(rid) => {
+            const threadId = snapshot.runs[rid]?.thread_id;
+            if (threadId && threadId !== snapshot.active_thread_id && connectionState === "connected") {
+              send("cmd.thread.select", { thread_id: threadId, run_id: rid });
+            }
             setActiveRunId(rid);
             if (layoutMode === "chat") setActivePanel("timeline");
           }}
@@ -915,7 +933,7 @@ export function App() {
   const runningSubagentsCount = Object.values(snapshot.runs).filter(
     (r) => r.parent_run_id !== null && r.status === "running"
   ).length;
-  const activeMission = [...threadRuns].reverse().find((r) => r.mission)?.mission ?? null;
+  const activeMission = missionDetail?.mission ?? activeRun?.mission ?? null;
   const missionBadge =
     activeMission && activeMission.phases.length > 0
       ? `${activeMission.phases.filter((p) => p.status === "completed").length}/${activeMission.phases.length}`
@@ -1170,7 +1188,9 @@ export function App() {
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
             <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-              {renderWorkbenchBody(effectiveIdeSplit ? workbenchPanel : activePanel)}
+              <ErrorBoundary key={effectiveIdeSplit ? workbenchPanel : activePanel} label="Workbench panel">
+                {renderWorkbenchBody(effectiveIdeSplit ? workbenchPanel : activePanel)}
+              </ErrorBoundary>
             </main>
 
             {bottomTerminalOpen &&
@@ -1259,7 +1279,9 @@ export function App() {
                     </span>
                   )}
                 </div>
-                <div className="min-h-0 flex-1">{renderChatColumn()}</div>
+                <div className="min-h-0 flex-1">
+                  <ErrorBoundary key={snapshot.active_thread_id} label="Timeline">{renderChatColumn()}</ErrorBoundary>
+                </div>
               </section>
             </>
           )}

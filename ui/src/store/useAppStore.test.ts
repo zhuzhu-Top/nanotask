@@ -1,0 +1,104 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { RunEventView, ServerMessage, StatePatch } from "../generated/protocol";
+import { useAppStore } from "./useAppStore";
+
+const store = useAppStore.getState;
+const event = (seq: number, kind: string, payload: Record<string, unknown> = {}): RunEventView =>
+  ({ run_id: "r", seq, kind, payload, timestamp: "2026-01-01T00:00:00Z" });
+const patch = (seq: number, ev: RunEventView, fields: Partial<StatePatch> = {}): ServerMessage =>
+  ({ type: "state.patch", seq, payload: { seq, run_id: ev.run_id, event: ev, ...fields } });
+const fixture = (...events: RunEventView[]) => store().applyFixtureJsonl(events.map((row) => JSON.stringify(row)).join("\n"));
+
+beforeEach(() => store().reset());
+
+describe("workspace event projection", () => {
+  it("hydrates only the targeted run, applies newer patches in order and publishes once per batch", () => {
+    fixture(event(1, "run.started", { prompt: "A session" }));
+    const { snapshot, runDetails: { r: base } } = store();
+    store().setActiveRunId("other");
+    store().applyServerMessage({ type: "state.snapshot", seq: snapshot.seq, payload: snapshot });
+    expect(store().selectedRunId).toBe("");
+    expect(store().runDetails).toEqual({});
+
+    const status = { ...snapshot.runs.r, status: "need_human" };
+    const thread = { ...snapshot.threads.r, title: "Server title" };
+    store().applyServerMessage(patch(2, event(10, "human.requested"), { summary: status, thread }));
+    expect(store().runDetails).toEqual({});
+    expect(store().snapshot.runs.r).toBe(status);
+    expect(store().snapshot.threads.r).toBe(thread);
+    const hydrated = { ...base, status: "need_human", streaming_text: "before " };
+    const subscriber = vi.fn();
+    const unsubscribe = useAppStore.subscribe(subscriber);
+    try {
+      store().applyServerMessages([
+        { type: "state.run_detail", seq: 2, payload: { run: hydrated } },
+        patch(3, event(15, "model.delta", { text: "one" })),
+        patch(3, event(15, "model.delta", { text: "duplicate" })),
+        patch(2, event(22, "model.delta", { text: "stale" })),
+        patch(4, event(16, "model.delta", { text: " two" })),
+      ]);
+      expect(subscriber).toHaveBeenCalledTimes(1);
+      expect(store().snapshot.seq).toBe(4);
+      expect(store().snapshot.runs.r).toBe(status);
+      expect(store().snapshot.threads.r).toBe(thread);
+      expect(store().runDetails.r.streaming_text).toBe("before one two");
+      expect(store().runDetails.r.timeline).toBe(hydrated.timeline);
+      expect(store().runDetails.r.tool_calls).toBe(hydrated.tool_calls);
+      expect(store().runDetails.r.artifacts).toBe(hydrated.artifacts);
+      expect(store().runDetails.r.context).toBe(hydrated.context);
+      expect(hydrated.streaming_text).toBe("before ");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("projects the same run from fixture and live events, including attachment-only messages and missing tool starts", () => {
+    const prompt = `  ${"😀".repeat(42)}\nABC   `;
+    const events = [
+      event(1, "run.started", { prompt, pinned_facts: [" fact ", "fact"] }),
+      event(1, "user.message", { attachments: [{ kind: "range", start_line: 2 }, { kind: "invalid" }] }),
+      event(3, "turn.started", { turn: 2 }),
+      event(4, "context.built", { estimated_tokens: 10, context_window_tokens: 40, l2_cleared: 1 }),
+      event(5, "model.delta", { text: "answer" }),
+      event(6, "model.completed", { text: "", usage: { input: 20, cached: 5, output: 3 } }),
+      event(7, "tool.completed", { call_id: "c", tool: "example", arguments: { x: 1 }, preview: "done", output: "full output" }),
+      event(8, "artifact.created", { kind: "context.compacted" }),
+      event(9, "artifact.created", { kind: "mission", data: { goal: "test", phases: [{ id: "p", title: "Phase" }] } }),
+      event(10, "artifact.created", { artifact_id: "a", kind: "text" }),
+      event(11, "approval.requested", { approval_id: "approval" }),
+      event(12, "human.requested", { reason: "verify" }),
+      event(13, "error.raised", { message: "transient" }),
+      event(14, "run.finished", { status: "failed", outcome: "failure", error: "failed" }),
+      event(15, "run.started"),
+    ];
+    fixture(event(1, "hook.decision"));
+    const seed = store().runDetails.r;
+    fixture(...events);
+    const expected = store().runDetails.r;
+    expect(store().snapshot.threads.r.title).toBe(`${"😀".repeat(42)} A...`);
+    expect(store().snapshot.runs.r).toMatchObject({ has_mission: true, tool_call_count: 1 });
+    expect(expected).toMatchObject({ final_text: "answer", streaming_text: "", status: "running", outcome: null,
+      error: "", pending_approval: null, human_request_reason: "", mission: { goal: "test", phases: [{ status: "planned" }] },
+      context: { compactions: 2, total_tokens: 23, occupancy_pct: 50, cache_hit_pct: 25, pinned_facts: ["fact"] },
+      artifacts: [{ id: "a" }], tool_calls: [{ call_id: "c", arguments: { x: 1 }, output: "full output" }],
+    });
+    expect(expected.timeline[0]).toMatchObject({ seq: 1, attachments: [{ kind: "range", start_line: 2 }] });
+    expect(expected.timeline[2]).not.toHaveProperty("output");
+    store().reset();
+    store().applyServerMessages(events.map((ev, i) => patch(i + 1, ev, i === 0 ? { run: seed } : {})));
+    expect(store().runDetails.r).toEqual(expected);
+  });
+
+  it("retains local debug selection and resets errors, attachments, and projection state", () => {
+    fixture(event(1, "run.started"));
+    expect(store().executeDebugAction({ type: "select_run", run_id: "other" }).active_run_id).toBe("other");
+    expect(store().snapshot.active_run_id).toBe("r");
+    store().addComposerAttachment({ kind: "file", label: "Example", path: "example.txt" });
+    store().addComposerAttachment({ kind: "file", label: "Example", path: "example.txt" });
+    expect(store().composerAttachments).toHaveLength(1);
+    store().applyServerMessage({ type: "error", seq: 0, payload: { message: "server failed" } });
+    expect(store().lastError).toBe("server failed");
+    store().reset();
+    expect(store()).toMatchObject({ selectedRunId: "", runDetails: {}, composerAttachments: [], lastError: null });
+  });
+});
