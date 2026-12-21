@@ -368,6 +368,7 @@ def codegen(
 def db(
     db_path: Annotated[Path | None, typer.Option("--db")] = None,
     prune_deltas: Annotated[bool, typer.Option("--prune-deltas")] = False,
+    prune_checkpoints: Annotated[bool, typer.Option("--prune-checkpoints")] = False,
     checkpoint: Annotated[bool, typer.Option("--checkpoint")] = False,
     vacuum: Annotated[bool, typer.Option("--vacuum")] = False,
 ) -> None:
@@ -381,6 +382,8 @@ def db(
         try:
             if prune_deltas:
                 typer.echo(f"pruned_deltas: {await store.prune_stream_deltas()}")
+            if prune_checkpoints:
+                typer.echo(f"pruned_checkpoints: {await store.prune_old_checkpoints()}")
             if checkpoint:
                 typer.echo(f"wal_checkpoint: {await store.wal_checkpoint()}")
             if vacuum:

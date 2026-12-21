@@ -63,7 +63,7 @@ def _glob_patterns(pattern: str) -> set[tuple[str, ...]]:
             cuts = [start, *commas, end]
             pending.extend(
                 branch[:start] + branch[a + 1:b] + branch[end + 1:]
-                for a, b in zip(cuts, cuts[1:], strict=False)
+                for a, b in zip(cuts, cuts[1:])  # noqa: B905 - shipped to remote Python 3.8+/3.9 hosts
             )
             continue
         if branch.startswith(("/", "\\")) or re.match(r"^[a-zA-Z]:", branch) or ".." in branch.split("/"):

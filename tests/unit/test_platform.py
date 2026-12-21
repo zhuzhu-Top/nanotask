@@ -343,6 +343,31 @@ async def test_ssh_glob_fails_without_fallback(
     assert shlex.split(transport.call_args.args[0])[0] == "python3"
 
 
+async def test_ssh_remote_scripts_are_python38_compatible(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remote SSH python3 payloads (glob & grep) must work on macOS system Python 3.9."""
+    import ast
+
+    from nanotask.platform import grep as grep_mod
+
+    target = SSHTarget("mac", "/Users/dev/repo")
+    captured: list[str] = []
+
+    async def fake_exec(cmd: str, **_: object) -> CommandResult:
+        captured.append(cmd)
+        return CommandResult(0, "[]", "")
+
+    monkeypatch.setattr(target, "_ssh_exec", fake_exec)
+    assert await target.glob("{a,b}/*.py") == []
+    assert captured
+    argv = shlex.split(captured[0])
+    glob_source = argv[3]
+    tree = ast.parse(glob_source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "zip":
+            assert not any(kw.arg == "strict" for kw in node.keywords), "zip(strict=...) breaks Python 3.9"
+    assert ".removesuffix(" not in grep_mod._REMOTE_SEARCH
+
+
 def _pid_is_alive(pid: int) -> bool:
     if os.name == "nt":
         import ctypes

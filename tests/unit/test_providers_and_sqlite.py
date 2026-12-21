@@ -408,12 +408,52 @@ async def test_sqlite_store_six_tables_durability_and_maintenance(tmp_path: Path
         with pytest.raises(OptimisticLockError):
             await db.set_pack_state("run", "run_sql_1", "context", "pins", {"facts": []}, expected_version=0)
 
-        # Maintenance: prune deltas + stats + checkpoint + vacuum
+        # Maintenance: checkpoint retention + prune deltas + stats + checkpoint + vacuum
+        from nanotask.core import Checkpoint
+
+        for t in range(1, 9):
+            await db.save_checkpoint(Checkpoint("run_active", t, t, RunStatus.RUNNING, {"turn": t}, {}))
+        # Active run retains at most max_active_checkpoints (default 5)
+        active_cnt = db._conn.execute("SELECT COUNT(*) FROM checkpoints WHERE run_id='run_active'").fetchone()[0]
+        assert active_cnt == 5
+        assert (await db.load_latest_checkpoint("run_active")).turn == 8  # type: ignore[union-attr]
+
+        # Terminal save_run_summary automatically compacts that run's checkpoints to latest 1
+        await db.save_run_summary(RunState(run_id="run_active", thread_id="th_1", status=RunStatus.COMPLETED, turn=8))
+        done_cnt = db._conn.execute("SELECT COUNT(*) FROM checkpoints WHERE run_id='run_active'").fetchone()[0]
+        assert done_cnt == 1
+        assert (await db.load_latest_checkpoint("run_active")).turn == 8  # type: ignore[union-attr]
+
+        # Explicit prune_old_checkpoints cleans legacy multi-row finished runs
+        for t in range(1, 4):
+            db._conn.execute(
+                "INSERT INTO checkpoints VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("run_sql_1", t + 10, t + 10, "completed", "{}", "{}", "2026-01-01T00:00:00Z"),
+            )
+        db._conn.commit()
+        pruned_cps = await db.prune_old_checkpoints(keep_per_run=1)
+        assert pruned_cps == 3
+
         pruned = await db.prune_stream_deltas()
         assert pruned >= 3
         stats = await db.stats()
-        assert stats["workspaces"] == 1 and stats["runs"] == 3 and stats["pack_state"] == 1
+        assert stats["workspaces"] == 1 and stats["runs"] == 4 and stats["pack_state"] == 1
         await db.wal_checkpoint()
         await db.vacuum()
     finally:
         db.close()
+
+
+async def test_invalid_json_tool_arguments_return_clean_error_instead_of_type_error() -> None:
+    from nanotask.core import CancellationToken, ToolContext, tool
+
+    @tool(name="demo_tool")
+    def demo_tool(x: int) -> str:
+        return str(x)
+
+    state = RunState()
+    ctx = ToolContext(state.run_id, 1, "c_bad", CancellationToken(), state)
+    res = await demo_tool.execute({"_raw_invalid_json": '{"x": '}, ctx)
+    assert res.is_error
+    assert "Invalid JSON" in res.plain_text()
+    assert "unexpected keyword argument" not in res.plain_text()

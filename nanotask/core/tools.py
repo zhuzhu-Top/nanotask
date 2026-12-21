@@ -119,6 +119,11 @@ class FunctionTool:
 
     async def execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         raw_args = dict(arguments)
+        if "_raw_invalid_json" in raw_args:
+            return ToolResult.error(
+                f"Invalid JSON in tool arguments for '{self._spec.name}'; resend a valid JSON object.",
+                call_id=ctx.call_id, name=self._spec.name,
+            )
         if self._model_cls is not None:
             parsed = self._model_cls.model_validate(raw_args)
             call_outcome = self._fn(parsed, ctx) if self._has_ctx else self._fn(parsed)

@@ -13,7 +13,9 @@ from typing import Any
 from nanotask.core import (
     BaseHook,
     CancellationToken,
+    HookDecision,
     PackRegistrar,
+    PromptContext,
     RunCancelledError,
     RunOutcome,
     RunResult,
@@ -43,6 +45,34 @@ class ChildRunRequest:
     host: str = ""
     model: str = ""
     background: bool = False
+    max_turns: int = 0
+
+
+class BudgetWrapUpHook(BaseHook):
+    """Guides bounded child runs to synthesize cleanly before hitting max_turns."""
+
+    name = "subagent_budget_wrapup"
+    priority = 90
+
+    def __init__(self, max_turns: int) -> None:
+        self.max_turns = max(0, max_turns)
+
+    async def before_model(self, state: RunState, ctx: PromptContext) -> HookDecision:
+        if self.max_turns <= 0:
+            return HookDecision.allow()
+        remaining = self.max_turns - state.turn
+        if remaining <= 0:
+            ctx.tool_specs.clear()
+            ctx.ephemeral_tail.append(
+                f"[Final Turn {state.turn}/{self.max_turns}: tools are disabled for this turn. "
+                "Deliver a concise, complete final report of all verified findings, edits, and remaining blockers now.]"
+            )
+        elif remaining <= 2:
+            ctx.ephemeral_tail.append(
+                f"[Turn Budget Notice: {remaining} turn(s) remaining (turn {state.turn}/{self.max_turns}). "
+                "Stop new exploration and prepare your final synthesis.]"
+            )
+        return HookDecision.allow()
 
 
 ChildRunner = Callable[[ChildRunRequest, contextlib.AbstractAsyncContextManager[None]], Awaitable[RunResult]]
@@ -231,6 +261,7 @@ class SubagentPack:
         host: str,
         model: str,
         background: bool,
+        max_turns: int,
         ctx: ToolContext | None,
     ) -> ToolResult:
         if ctx is None:
@@ -275,6 +306,7 @@ class SubagentPack:
             host=host.strip(),
             model=model.strip(),
             background=background,
+            max_turns=max(0, min(int(max_turns), 60)),
         )
         rec = await self._launch_child(req, locked_scope=locked_scope)
 
@@ -387,6 +419,7 @@ class SubagentPack:
             host: str = "",
             model: str = "",
             background: bool = False,
+            max_turns: int = 0,
             ctx: ToolContext | None = None,
         ) -> ToolResult:
             return await pack._handle_spawn(
@@ -396,6 +429,7 @@ class SubagentPack:
                 host=host,
                 model=model,
                 background=background,
+                max_turns=max_turns,
                 ctx=ctx,
             )
 

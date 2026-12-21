@@ -373,6 +373,79 @@ async def test_audit_fixes_isolated_cache_key_bounded_child_turns_scope_validati
     assert len(child_keys) == 1
     child_key = next(iter(child_keys))
     assert child_key is not None and child_key.startswith("th_shared:sub_")
-    # Child must have stopped at 20 turns (NOT 0/unlimited!)
+    # Child must have stopped at explore role's bounded cap (24 turns, NOT 0/unlimited!)
     child_turn_calls = sum(1 for is_child, _ in seen_cache_keys if is_child)
-    assert child_turn_calls == 20
+    assert child_turn_calls == 24
+
+
+async def test_subagent_graceful_wrapup_and_partial_findings_recovery(tmp_path: Path) -> None:
+    # 1. With BudgetWrapUpHook, a child nearing max_turns gets a notice and has tools stripped on its final turn
+    wrap_tails: list[tuple[int, int, str]] = []
+
+    class _WrapUpProvider(ReplayProvider):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.parent_done = False
+            self.child_turn = 0
+
+        async def complete(self, system_prompt: str, messages: Any, tools: Any, **kwargs: Any) -> ProviderResponse:
+            tail = "\n".join(kwargs.get("ephemeral_tail") or ())
+            if not self.parent_done and "spawn_subagent" in [t.name for t in tools]:
+                self.parent_done = True
+                return ProviderResponse(tool_calls=(
+                    ToolCall(id="sp_w", name="spawn_subagent", arguments={
+                        "prompt": "inspect", "role": "explore", "max_turns": 4,
+                    }),
+                ))
+            if "spawn_subagent" in [t.name for t in tools]:
+                return ProviderResponse(text=f"parent saw: {messages[-1].plain_text()}")
+            self.child_turn += 1
+            wrap_tails.append((self.child_turn, len(tools), tail))
+            if not tools:
+                return ProviderResponse(text="graceful final synthesis on turn 4")
+            return ProviderResponse(tool_calls=(
+                ToolCall(id=f"g_{self.child_turn}", name="glob", arguments={"pattern": f"*.x{self.child_turn}"}),
+            ))
+
+    h1 = coding_harness(tmp_path, provider=_WrapUpProvider())
+    res1 = await h1.run("delegate wrapup", run_id="r_wrap", thread_id="th_wrap")
+    assert res1.status.value == "completed"
+    assert "graceful final synthesis on turn 4" in res1.final_text
+    # Turn 2 & 3 had wrap-up notice; turn 4 had 0 tools and Final Turn notice
+    assert any("Turn Budget Notice" in t for turn, _, t in wrap_tails if turn in (2, 3))
+    assert wrap_tails[-1][0] == 4 and wrap_tails[-1][1] == 0 and "Final Turn 4/4" in wrap_tails[-1][2]
+
+    # 2. If a child STILL fails without final_text, verified mission discoveries are preserved in partial output
+    class _FailingChildProvider(ReplayProvider):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.parent_done = False
+            self.child_turn = 0
+
+        async def complete(self, system_prompt: str, messages: Any, tools: Any, **kwargs: Any) -> ProviderResponse:
+            if not self.parent_done and "spawn_subagent" in [t.name for t in tools]:
+                self.parent_done = True
+                return ProviderResponse(tool_calls=(
+                    ToolCall(id="sp_f", name="spawn_subagent", arguments={
+                        "prompt": "record then fail", "role": "explore", "max_turns": 2,
+                    }),
+                ))
+            if "spawn_subagent" in [t.name for t in tools]:
+                return ProviderResponse(text=f"parent received: {messages[-1].plain_text()}")
+            self.child_turn += 1
+            if self.child_turn == 1:
+                return ProviderResponse(tool_calls=(
+                    ToolCall(id="m1", name="mission_update", arguments={
+                        "add_discoveries": ["RunningBoard requires flags=0x2"],
+                    }),
+                ))
+            # Stubbornly emit a tool call even on turn 2 -> hits turn budget exceeded on turn 3
+            return ProviderResponse(tool_calls=(
+                ToolCall(id="g_stubborn", name="glob", arguments={"pattern": "*.c"}),
+            ))
+
+    h2 = coding_harness(tmp_path, provider=_FailingChildProvider())
+    res2 = await h2.run("delegate failing", run_id="r_fail_child", thread_id="th_fail_child")
+    assert res2.status.value == "completed"
+    assert "RunningBoard requires flags=0x2" in res2.final_text
+    assert '"status": "failed"' in res2.final_text

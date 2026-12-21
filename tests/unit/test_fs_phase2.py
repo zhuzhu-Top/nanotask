@@ -298,3 +298,47 @@ async def test_empty_file_add_and_delete_still_emit_diffs(tmp_path: Path) -> Non
     assert [a.data["diff"] for a in result.artifacts] == [
         "--- /dev/null\n+++ b/new\n", "--- a/old\n+++ /dev/null\n",
     ]
+
+
+async def test_apply_patch_normalizes_in_workspace_absolute_paths_and_rejects_escapes(tmp_path: Path) -> None:
+    # 1. Pure parser normalization for POSIX (SSH Mac) and Windows workspaces
+    mac_ops = parse_codex_patch(
+        _patch(
+            "*** Update File: /Users/dev/cloud_phone/internal/runner.go",
+            "*** Move to: /Users/dev/cloud_phone/internal/runner_v2.go",
+            "@@",
+            "-old",
+            "+new",
+        ),
+        workspace_root="/Users/dev/cloud_phone",
+    )
+    assert (mac_ops[0].path, mac_ops[0].destination) == ("internal/runner.go", "internal/runner_v2.go")
+
+    win_ops = parse_codex_patch(
+        _patch("*** Add File: C:\\Users\\dev\\repo\\src\\a.py", "+x = 1"),
+        workspace_root="C:\\Users\\dev\\repo",
+    )
+    assert win_ops[0].path == "src/a.py"
+
+    # Prefix attack, outside workspace, traversal, and .git MUST still fail
+    for bad in (
+        "/Users/dev/cloud_phone_evil/a.go",
+        "/etc/passwd",
+        "/Users/dev/cloud_phone/../secret.txt",
+        "/Users/dev/cloud_phone/.git/HEAD",
+    ):
+        with pytest.raises(PatchApplyError):
+            parse_codex_patch(_patch(f"*** Add File: {bad}", "+no"), workspace_root="/Users/dev/cloud_phone")
+
+    # 2. End-to-end LocalTarget apply_patch accepts absolute path inside workspace
+    (tmp_path / "sub").mkdir()
+    target_file = tmp_path / "sub" / "hello.txt"
+    target_file.write_text("before\n", encoding="utf-8")
+    target = LocalTarget(tmp_path)
+    res = await apply_patch(
+        target,
+        _patch(f"*** Update File: {target_file}", "@@", "-before", "+after"),
+        None,
+    )
+    assert not res.is_error
+    assert target_file.read_text(encoding="utf-8") == "after\n"

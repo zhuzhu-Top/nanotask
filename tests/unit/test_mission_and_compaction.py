@@ -322,3 +322,12 @@ async def test_richer_context_defaults_keep_working_memory_and_multi_turn_tail(t
     kept_turns = sorted({m.turn for m in state.messages if m.role == "assistant"})
     assert kept_turns == [4, 5, 6, 7, 8, 9]
 
+    search_tool = reg.get("search_run_archive")
+    assert search_tool is not None
+    sres = await search_tool.execute(
+        {"query": "step", "limit": 2},
+        ToolContext(run_id="r_rich", turn=10, call_id="c_search", cancel=CancellationToken(), state=state),
+    )
+    assert not sres.is_error
+    assert len(json.loads(sres.plain_text())["hits"]) == 2
+

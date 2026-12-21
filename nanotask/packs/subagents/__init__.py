@@ -1,6 +1,7 @@
 """SubagentPack: isolated child runs with roles and non-overlapping write scopes."""
 
 from nanotask.packs.subagents.pack import (
+    BudgetWrapUpHook,
     ChildRunner,
     ChildRunRequest,
     ManagedSubagent,
@@ -15,6 +16,7 @@ from nanotask.packs.subagents.roles import (
 )
 
 __all__ = [
+    "BudgetWrapUpHook",
     "ChildRunRequest",
     "ChildRunner",
     "DEFAULT_ROLES",

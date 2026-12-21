@@ -11,6 +11,7 @@ class SubagentRole:
     name: str
     description: str
     can_write: bool
+    default_max_turns: int = 24
     allowed_tool_tags: frozenset[str] = frozenset()
 
 
@@ -19,21 +20,25 @@ DEFAULT_ROLES: dict[str, SubagentRole] = {
         name="worker",
         description="Reads, edits files, and runs commands inside its assigned write scope.",
         can_write=True,
+        default_max_turns=32,
     ),
     "explore": SubagentRole(
         name="explore",
         description="Read-only codebase exploration and information gathering.",
         can_write=False,
+        default_max_turns=24,
     ),
     "reviewer": SubagentRole(
         name="reviewer",
         description="Read-only code review, audit, and defect finding.",
         can_write=False,
+        default_max_turns=20,
     ),
     "test_runner": SubagentRole(
         name="test_runner",
         description="Read-only inspection and test execution without mutating source files.",
         can_write=False,
+        default_max_turns=24,
     ),
 }
 
@@ -46,7 +51,7 @@ def normalize_write_scope(scope: str) -> str:
     if any(ch in cleaned for ch in (";", ",", "\n", "\r", "\x00")) or len(cleaned.split()) > 2:
         raise RuntimeError(
             f"Invalid write scope '{scope}': pass a single relative directory or file path "
-            "(e.g. 'ui/src' or 'nanotask/server'), not a prose description."
+            "(e.g. 'ui/src' or 'nanotask/server'), or spawn separate subagents for disjoint paths."
         )
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
@@ -76,8 +81,10 @@ class WriteScopeRegistry:
         active = self._held.setdefault(root_run_id, {})
         for other_id, other_scope in active.items():
             if scopes_overlap(norm, other_scope):
+                held_summary = ", ".join(f"{cid}='{sc}'" for cid, sc in active.items())
                 raise RuntimeError(
-                    f"write scope '{norm}' overlaps active worker {other_id} holding '{other_scope}'"
+                    f"write scope '{norm}' overlaps active worker {other_id} holding '{other_scope}' "
+                    f"(active write locks: {held_summary}; wait for completion or choose a disjoint path)"
                 )
         active[child_run_id] = norm
 

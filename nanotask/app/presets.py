@@ -11,7 +11,16 @@ from typing import Any
 from nanotask.app.builder import Harness, HarnessBuilder
 from nanotask.app.handle import RunHandle
 from nanotask.app.rules import discover_workspace_rules, discover_workspace_skill_dirs
-from nanotask.core import ExecutionTarget, Provider, RunBudget, RunEvent, RunResult, Store
+from nanotask.core import (
+    ExecutionTarget,
+    Provider,
+    RunBudget,
+    RunEvent,
+    RunResult,
+    RunState,
+    RunStatus,
+    Store,
+)
 from nanotask.packs import (
     BackgroundProcessManager,
     ChildRunRequest,
@@ -34,6 +43,7 @@ from nanotask.packs import (
     SubagentRegistry,
 )
 from nanotask.packs.shell import ExecRecorder
+from nanotask.packs.subagents import BudgetWrapUpHook
 from nanotask.packs.web import WebPack
 from nanotask.platform import LocalTarget, SSHTarget, local_shell_info, resolve_app_paths
 from nanotask.storage import InMemoryStore
@@ -139,6 +149,28 @@ def _clone_provider_for_model(provider: Provider, requested_model: str) -> tuple
     return provider, False
 
 
+def _partial_child_summary(state: RunState, status: RunStatus) -> str:
+    """Recover verified mission discoveries and last assistant text when a child terminates without final_text."""
+    sections: list[str] = []
+    mission = state.pack_data.get("mission")
+    if isinstance(mission, dict):
+        discoveries = [str(d).strip() for d in mission.get("discoveries") or () if str(d).strip()]
+        dead_ends = [str(d).strip() for d in mission.get("dead_ends") or () if str(d).strip()]
+        if discoveries:
+            sections.append("Verified discoveries:\n" + "\n".join(f"- {d}" for d in discoveries[-12:]))
+        if dead_ends:
+            sections.append("Dead ends:\n" + "\n".join(f"- {d}" for d in dead_ends[-6:]))
+    for msg in reversed(state.messages):
+        if msg.role == "assistant":
+            text = msg.plain_text().strip()
+            if text:
+                sections.append(f"Last assistant note (turn {msg.turn}):\n{text[:1200]}")
+                break
+    if not sections:
+        return ""
+    return f"[Partial child output before {status.value}]\n" + "\n\n".join(sections)
+
+
 def _make_subagent_pack(
     *,
     exec_target: ExecutionTarget,
@@ -163,8 +195,9 @@ def _make_subagent_pack(
     on_child_handle: Callable[[RunHandle], None] | None,
 ) -> SubagentPack:
     async def _spawn_child(req: ChildRunRequest, admission: AbstractAsyncContextManager[None]) -> RunResult:
+        requested = req.max_turns if req.max_turns > 0 else req.role.default_max_turns
         parent_cap = budget.max_turns if budget is not None else 0
-        child_max_turns = parent_cap if 0 < parent_cap < 20 else 20
+        child_max_turns = min(parent_cap, requested) if parent_cap > 0 else requested
         child_budget = RunBudget(
             max_turns=child_max_turns,
             context_window_tokens=context_window,
@@ -201,6 +234,7 @@ def _make_subagent_pack(
         )
         if child_event_listener is not None:
             child.event_bus.add_listener(child_event_listener)
+        child.engine.hooks.add(BudgetWrapUpHook(child_max_turns))
         handle = child.start(
             f"[Role: {req.role.name} | Scope: {req.scope}]\n{req.prompt}",
             user_metadata={"display_prompt": req.prompt},
@@ -219,7 +253,16 @@ def _make_subagent_pack(
         try:
             if on_child_handle is not None:
                 on_child_handle(handle)
-            return await asyncio.shield(handle.wait())
+            res = await asyncio.shield(handle.wait())
+            if not res.final_text and res.status != RunStatus.COMPLETED:
+                partial = _partial_child_summary(handle.state, res.status)
+                if partial:
+                    res = RunResult(
+                        run_id=res.run_id, status=res.status, outcome=res.outcome,
+                        final_text=partial, error=res.error, turns=res.turns,
+                        usage=res.usage, artifacts=res.artifacts,
+                    )
+            return res
         finally:
             if not handle.done:
                 handle.cancel("child runner stopped")

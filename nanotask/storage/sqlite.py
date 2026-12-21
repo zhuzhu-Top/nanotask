@@ -94,8 +94,9 @@ def _canonical_json(value: Any) -> str:
 class SQLiteStore:
     """Thread-safe, non-blocking (via asyncio.to_thread) 6-table SQLite durability store."""
 
-    def __init__(self, path: str | Path = ":memory:") -> None:
+    def __init__(self, path: str | Path = ":memory:", *, max_active_checkpoints: int = 5) -> None:
         self.path = str(path)
+        self._max_active_checkpoints = max(1, max_active_checkpoints)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -320,6 +321,15 @@ class SQLiteStore:
                         checkpoint.created_at,
                     ),
                 )
+                self._conn.execute(
+                    """
+                    DELETE FROM checkpoints
+                    WHERE run_id = ? AND turn NOT IN (
+                        SELECT turn FROM checkpoints WHERE run_id = ? ORDER BY turn DESC LIMIT ?
+                    )
+                    """,
+                    (checkpoint.run_id, checkpoint.run_id, self._max_active_checkpoints),
+                )
 
         await asyncio.to_thread(_op)
 
@@ -378,6 +388,16 @@ class SQLiteStore:
                         now,
                     ),
                 )
+                if state.is_terminal:
+                    self._conn.execute(
+                        """
+                        DELETE FROM checkpoints
+                        WHERE run_id = ? AND turn < (
+                            SELECT COALESCE(MAX(turn), -1) FROM checkpoints WHERE run_id = ?
+                        )
+                        """,
+                        (state.run_id, state.run_id),
+                    )
 
         await asyncio.to_thread(_op)
 
@@ -486,6 +506,31 @@ class SQLiteStore:
                     row = self._conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()
                     counts[tbl] = int(row["c"])
                 return counts
+
+        return await asyncio.to_thread(_op)
+
+    async def prune_old_checkpoints(self, *, keep_per_run: int = 1) -> int:
+        """Delete superseded checkpoint snapshots for finished runs, keeping the latest `keep_per_run`."""
+        keep = max(1, keep_per_run)
+
+        def _op() -> int:
+            with self._lock, self._conn:
+                cur = self._conn.execute(
+                    """
+                    DELETE FROM checkpoints
+                    WHERE run_id IN (
+                        SELECT id FROM runs WHERE status IN ('completed', 'failed', 'cancelled', 'interrupted')
+                    ) AND rowid NOT IN (
+                        SELECT c.rowid FROM checkpoints c
+                        WHERE (
+                            SELECT COUNT(*) FROM checkpoints c2
+                            WHERE c2.run_id = c.run_id AND c2.turn > c.turn
+                        ) < ?
+                    )
+                    """,
+                    (keep,),
+                )
+                return int(cur.rowcount)
 
         return await asyncio.to_thread(_op)
 

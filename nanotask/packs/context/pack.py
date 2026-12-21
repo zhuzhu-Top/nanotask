@@ -216,8 +216,11 @@ class ContextPack:
             description="Search raw earlier-phase transcripts that were archived during phase folding or semantic compaction.",
             read_only=True,
         )
-        async def search_run_archive(query: str, ctx: ToolContext) -> str:
-            hits = search_archived_messages(artifacts_dir, ctx.run_id, query)
+        async def search_run_archive(query: str, limit: int = 12, ctx: ToolContext | None = None) -> str:
+            if ctx is None:
+                return json.dumps({"query": query, "hits": []}, ensure_ascii=False)
+            bounded = max(1, min(int(limit), 50))
+            hits = search_archived_messages(artifacts_dir, ctx.run_id, query, max_hits=bounded)
             return json.dumps({"query": query, "hits": hits}, ensure_ascii=False, indent=2)
 
         registrar.add_tool(mission_update)

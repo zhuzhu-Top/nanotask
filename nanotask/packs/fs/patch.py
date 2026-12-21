@@ -30,8 +30,29 @@ class FilePatch:
     hunks: tuple[PatchHunk, ...] = ()
 
 
-def _workspace_path(value: str) -> str:
-    path = value.replace("\\", "/")
+def _strip_workspace_prefix(path: str, workspace_root: str | None) -> str:
+    if not workspace_root:
+        return path
+    root = workspace_root.replace("\\", "/").rstrip("/")
+    if not root:
+        return path
+    root_drive = PureWindowsPath(root).drive
+    path_drive = PureWindowsPath(path).drive
+    if root_drive:
+        if path_drive.casefold() != root_drive.casefold():
+            return path
+        root_rest = root[len(root_drive):]
+        path_rest = path[len(path_drive):]
+        if path_rest.casefold().startswith(root_rest.casefold() + "/"):
+            return path_rest[len(root_rest) + 1:]
+        return path
+    if path.startswith(root + "/"):
+        return path[len(root) + 1:]
+    return path
+
+
+def _workspace_path(value: str, *, workspace_root: str | None = None) -> str:
+    path = _strip_workspace_prefix(value.replace("\\", "/"), workspace_root)
     parts = [part for part in path.split("/") if part not in {"", "."}]
     if (
         not parts or path.startswith("/") or PureWindowsPath(path).drive
@@ -73,7 +94,7 @@ def _parse_update(lines: list[str]) -> tuple[PatchHunk, ...]:
     return tuple(hunks)
 
 
-def parse_codex_patch(patch_text: str) -> list[FilePatch]:
+def parse_codex_patch(patch_text: str, *, workspace_root: str | None = None) -> list[FilePatch]:
     """Parse a complete Codex patch before any filesystem access."""
     lines = patch_text.strip("\r\n").replace("\r\n", "\n").split("\n")
     if len(lines) < 3 or lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch":
@@ -84,7 +105,7 @@ def parse_codex_patch(patch_text: str) -> list[FilePatch]:
         header = re.fullmatch(r"\*\*\* (Add|Delete|Update) File: (.+)", lines[i])
         if header is None:
             raise PatchApplyError(f"expected a file operation, got {lines[i]!r}")
-        path = _workspace_path(header[2])
+        path = _workspace_path(header[2], workspace_root=workspace_root)
         i += 1
         start = i
         while i < len(lines) - 1 and not lines[i].startswith(
@@ -103,7 +124,7 @@ def parse_codex_patch(patch_text: str) -> list[FilePatch]:
         else:
             destination = None
             if body and body[0].startswith("*** Move to: "):
-                destination = _workspace_path(body[0].removeprefix("*** Move to: "))
+                destination = _workspace_path(body[0].removeprefix("*** Move to: "), workspace_root=workspace_root)
                 body = body[1:]
             if not body and destination is None:
                 raise PatchApplyError(f"{path}: Update File needs a hunk or Move to")

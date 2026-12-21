@@ -69,8 +69,12 @@ for path in sorted(paths, key=lambda p: p.as_posix()):
         raw = stream.read(limit + 1)
     if not raw or len(raw) > limit or b'\0' in raw:
         continue
-    for number, line in enumerate(raw.decode('utf-8', 'replace').removesuffix('\n').split('\n'), 1):
-        line = line.removesuffix('\r')
+    text = raw.decode('utf-8', 'replace')
+    if text.endswith('\n'):
+        text = text[:-1]
+    for number, line in enumerate(text.split('\n'), 1):
+        if line.endswith('\r'):
+            line = line[:-1]
         if regex.search(line):
             hits.append(f'{path.as_posix()}:{number}:{line}')
             if len(hits) >= cap:

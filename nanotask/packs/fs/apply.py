@@ -96,7 +96,7 @@ async def apply_patch(target: ExecutionTarget, patch: str, ctx: ToolContext | No
     name = "apply_patch"
     call_id = ctx.call_id if ctx else ""
     try:
-        changes = await _preflight(target, parse_codex_patch(patch))
+        changes = await _preflight(target, parse_codex_patch(patch, workspace_root=target.workspace))
         # Validate UTF-8 encodability and prepare diffs before the first write.
         artifacts = []
         for change in changes:
