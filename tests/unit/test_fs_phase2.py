@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+import re
+import shlex
 import shutil
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 
-from nanotask.core import CancellationToken, RunState, ToolContext, ToolRegistry
+from nanotask.core import CancellationToken, RunCancelledError, RunState, ToolContext, ToolRegistry
 from nanotask.core.protocols import CommandResult
 from nanotask.packs.fs import FsPack, PatchApplyError
 from nanotask.packs.fs.apply import apply_patch
@@ -183,27 +186,71 @@ async def test_grep_does_not_search_outside_workspace(tmp_path: Path, monkeypatc
     assert await grep_target(target, "not in workspace") == "(no matches)"
 
 
-async def test_ssh_grep_argv_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_ssh_grep_uses_one_remote_command(monkeypatch: pytest.MonkeyPatch) -> None:
     target = SSHTarget("test", "/workspace")
-    ssh = AsyncMock(side_effect=[
-        CommandResult(0, "", ""),  # root validation
-        CommandResult(0, "D 0\n", ""),
-        CommandResult(127, "", "rg not found"),
-        CommandResult(0, "./a.txt\0./ignored.py\0", ""),
-        CommandResult(0, "F 8\n", ""),
-        CommandResult(0, "LS1ncmVwIQo=\n", ""),
-    ])
+    ssh = AsyncMock(return_value=CommandResult(0, '["sub with space/a.txt:1:--grep!"]', ""))
     monkeypatch.setattr(target, "_ssh_exec", ssh)
     assert await grep_target(target, "--grep!", "*.txt", root="sub with space") == "sub with space/a.txt:1:--grep!"
-    command = ssh.await_args_list[2].args[0]
-    assert command.startswith("cd '/workspace/sub with space' && rg ")
-    assert " --no-config --no-follow " in command and " -e '--grep!' -- ." in command
-    assert " -type f -print0" in ssh.await_args_list[3].args[0]
-    assert "--iglob=!node_modules" in command
-    assert "-iname node_modules" in ssh.await_args_list[3].args[0]
+    assert ssh.await_args is not None
+    command = shlex.split(ssh.await_args.args[0])
+    assert command[:5] == ["cd", "/workspace", "&&", "python3", "-c"]
+    assert '"sub with space", "--grep!", "*.txt"' in command[-1]
     with pytest.raises(SandboxViolationError):
         await grep_target(target, "anything", root="../outside")
-    assert ssh.await_count == 6
+    with pytest.raises(SandboxViolationError):
+        await grep_target(target, "anything", root=".git/config")
+    with pytest.raises(re.error):
+        await grep_target(target, "[")
+    assert ssh.await_count == 1
+
+
+@pytest.mark.parametrize(("result", "error"), [
+    (CommandResult(3, "", "symlink"), SandboxViolationError),
+    (CommandResult(-1, "", "", timed_out=True), TimeoutError),
+    (CommandResult(127, "", ""), FileNotFoundError),
+    (CommandResult(2, "", "IO error"), OSError),
+])
+async def test_ssh_grep_is_fail_fast(
+    monkeypatch: pytest.MonkeyPatch, result: CommandResult, error: type[Exception],
+) -> None:
+    target = SSHTarget("test", "/workspace")
+    ssh = AsyncMock(return_value=result)
+    monkeypatch.setattr(target, "_ssh_exec", ssh)
+    with pytest.raises(error):
+        await grep_target(target, "needle")
+    assert ssh.await_count == 1
+
+
+async def test_ssh_targets_share_endpoint_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = asyncio.Event()
+    saturated = asyncio.Event()
+    launched = 0
+
+    async def run(*args: object, **kwargs: object) -> CommandResult:
+        nonlocal launched
+        launched += 1
+        if launched == 3:
+            saturated.set()
+        await release.wait()
+        return CommandResult(0, "", "")
+
+    monkeypatch.setattr("nanotask.platform.target.run_command", run)
+    targets = [SSHTarget("test", f"/workspace/{i}") for i in range(5)]
+    tasks = [asyncio.create_task(t.exec_command("true")) for t in targets[:3]]
+    try:
+        await asyncio.wait_for(saturated.wait(), 2)
+        cancel = CancellationToken()
+        queued = asyncio.create_task(targets[3].exec_command("true", cancel=cancel))
+        tasks.append(asyncio.create_task(targets[4].exec_command("true")))
+        await asyncio.sleep(0)
+        cancel.cancel()
+        with pytest.raises(RunCancelledError):
+            await asyncio.wait_for(queued, 2)
+        assert launched == 3
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+    assert launched == 4
 
 
 @pytest.mark.parametrize("python_fallback", [False, True])

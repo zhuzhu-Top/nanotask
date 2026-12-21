@@ -25,8 +25,10 @@ from nanotask.core import (
 )
 from nanotask.providers import (
     AnthropicProvider,
+    HTTPTransport,
     OpenAIProvider,
     ProviderAuthError,
+    ProviderError,
     ProviderStallError,
     lookup_model_limits,
 )
@@ -95,12 +97,45 @@ async def test_openai_responses_streaming_multimodal_and_usage(tmp_path: Path) -
     raw_input = captured_body["input"]
     assert isinstance(raw_input, list)
     assert raw_input[0] == {"type": "message", "role": "developer", "content": "sys prompt"}
+    assert [item.get("role") for item in raw_input] == ["developer", "user"]
+    assert raw_input[1]["content"][-1]["text"] == "[Meter: 10%]"
     assert any(
         isinstance(c, dict) and c.get("type") == "input_image"
         for item in raw_input
         if isinstance(item, dict) and isinstance(item.get("content"), list)
         for c in item["content"]
     )
+
+
+@pytest.mark.parametrize(("error_type", "code", "message", "retry"), [
+    ("upstream_error", 11133, "The model cannot handle this request. Please retry", True),
+    ("upstream_error", None, "Service temporarily unavailable", True),
+    ("upstream_error", None, "Unknown upstream error", False),
+    ("invalid_request_error", None, "Please retry", False),
+    ("upstream_error", "context_length_exceeded", "Please retry", False),
+    ("upstream_error", "model_not_found", "Please retry", False),
+    ("upstream_error", "content_policy", "Please retry", False),
+])
+async def test_http_400_retry_is_selective_and_bounded(
+    error_type: str, code: int | str | None, message: str, retry: bool,
+) -> None:
+    attempts = 0
+    retries = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        assert request.url.path == "/responses"
+        return httpx.Response(400, json={"error": {"type": error_type, "code": code, "message": message}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        transport = HTTPTransport(base_url="https://mock.local", headers={}, max_retries=2, backoff_base=0, client=client)
+        with pytest.raises(ProviderError) as caught:
+            async for _ in transport.stream_sse("/responses", {}, on_retry=lambda: retries.append(attempts)):
+                pytest.fail("unexpected SSE response")
+    assert caught.value.retryable is retry
+    assert retries == ([1, 2] if retry else [])
+    assert attempts == (3 if retry else 1)
 
 
 @pytest.mark.parametrize("status", [404, 405, 501, 401])

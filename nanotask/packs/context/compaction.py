@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -144,19 +145,32 @@ def build_structured_handoff(
     """L3: Fold old transcript into a structured anti-amnesia handoff while keeping verbatim tail, pins & Mission Ledger."""
     if not messages:
         return []
-    first_user = next((m.plain_text() for m in messages if m.role == "user"), "")
     max_turn = max(m.turn for m in messages)
-    tail_cutoff = max(0, max_turn - tail_turns + 1)
+    tail_cutoff = max(0, max_turn - max(1, tail_turns) + 1)
+    # Normally a tool batch shares one turn. If a batch straddles the cutoff,
+    # retain the entire batch rather than emitting an output without its call.
+    call_turns = {call.id: m.turn for m in messages for call in m.tool_calls}
+    for m in reversed(messages):
+        if m.turn >= tail_cutoff and m.tool_call_id in call_turns:
+            tail_cutoff = min(tail_cutoff, call_turns[m.tool_call_id])
 
-    pinned_msgs = [m for m in messages if m.pinned and m.turn < tail_cutoff]
     older_msgs = [m for m in messages if not m.pinned and m.turn < tail_cutoff]
-    tail_msgs = [m for m in messages if m.turn >= tail_cutoff]
 
     if not older_msgs and not custom_summary:
         return list(messages)
 
     if run_id and older_msgs:
         archive_messages_to_disk(artifacts_dir, run_id, current_turn or max_turn, older_msgs)
+
+    users = [m for m in messages if m.role == "user"]
+    pinned_users = [m for m in users if m.pinned]
+    goal = pinned_users[-1] if pinned_users else next(iter(users), None)
+    goal_parts = goal.parts if goal is not None else ()
+    if goal is not None and "goal_part_count" in goal.metadata:
+        # Refolding reuses the verbatim goal, not the previous handoff around it.
+        goal_parts = goal_parts[1:1 + int(goal.metadata["goal_part_count"])]
+    pinned_msgs = [m for m in messages if m.pinned and m.turn < tail_cutoff and m is not goal]
+    tail_msgs = [m for m in messages if m.turn >= tail_cutoff and m is not goal]
 
     dead_ends: list[str] = list(mission.dead_ends) if mission else []
     recent_actions: list[str] = []
@@ -169,10 +183,7 @@ def build_structured_handoff(
             names = ", ".join(c.name for c in msg.tool_calls)
             recent_actions.append(f"- Turn {msg.turn}: called {names}")
 
-    sections: list[str] = [
-        "[Structured Context Handoff — folded raw turns archived; use search_run_archive to recall exact logs]",
-        f"## {DEFAULT_HANDOFF_SLOTS[0]}\n{first_user or '(none)'}",
-    ]
+    sections: list[str] = []
     if mission is not None and not mission.is_empty():
         sections.append(render_mission_summary(mission))
     sections.extend([
@@ -186,14 +197,25 @@ def build_structured_handoff(
     for slot in extra_slots:
         sections.append(f"## {slot}\n- (preserve verified domain facts via mission_update)")
 
+    header = "[Structured Context Handoff — folded raw turns archived; use search_run_archive to recall exact logs]"
     handoff_msg = Message(
         role="user",
-        parts=(TextPart("\n\n".join(sections)),),
+        parts=(TextPart(f"{header}\n\n## {DEFAULT_HANDOFF_SLOTS[0]}"),
+               *goal_parts, TextPart("\n\n".join(sections))),
         turn=tail_cutoff,
-        pinned=False,
-        metadata={"structured_handoff": True, "folded_messages": len(older_msgs)},
+        pinned=True,
+        metadata={"structured_handoff": True, "folded_messages": len(older_msgs),
+                  "goal_part_count": len(goal_parts)},
     )
-    return [handoff_msg, *pinned_msgs, *tail_msgs]
+    folded = [handoff_msg]
+    for msg in (*pinned_msgs, *tail_msgs):
+        previous = folded[-1]
+        if previous.role == msg.role == "user":
+            folded[-1] = replace(previous, parts=(*previous.parts, *msg.parts),
+                                 pinned=previous.pinned or msg.pinned)
+        else:
+            folded.append(replace(msg, turn=max(previous.turn, msg.turn)))
+    return folded
 
 
 async def semantic_compact_with_provider(

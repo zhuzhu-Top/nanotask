@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -59,6 +60,23 @@ def _extract_readable_error(body: str) -> str:
                 continue
         break
     return text[:600]
+
+
+def _is_transient_upstream_error(body: str) -> bool:
+    try:
+        envelope = json.loads(body)
+    except ValueError:
+        return False
+    if not isinstance(envelope, dict):
+        return False
+    error = envelope.get("error", envelope)
+    if not isinstance(error, dict) or error.get("type") != "upstream_error":
+        return False
+    message = error.get("message")
+    return isinstance(message, str) and bool(re.search(
+        r"\b(?:please retry|temporarily unavailable|upstream (?:request )?timed out)\b",
+        message, re.IGNORECASE,
+    ))
 
 
 class HTTPTransport:
@@ -261,7 +279,9 @@ class HTTPTransport:
             raise ProviderError(
                 f"HTTP {status_code}: {readable}", status_code=status_code, retryable=False
             )
-        if status_code >= 500 and status_code != 501:
+        if (status_code >= 500 and status_code != 501) or (
+            status_code == 400 and _is_transient_upstream_error(body)
+        ):
             raise ProviderTransportError(
                 f"HTTP {status_code}: {readable}", status_code=status_code, retryable=True
             )

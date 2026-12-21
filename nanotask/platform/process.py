@@ -255,11 +255,7 @@ async def run_command(
             return_when=asyncio.FIRST_COMPLETED,
         )
         if cancel_task is not None and cancel_task in done:
-            await managed.terminate_tree()
-            comm_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await comm_task
-            raise RunCancelledError(cancel.reason if cancel else "cancelled")
+            raise RunCancelledError(cancel_task.result())
 
         if comm_task not in done:
             await managed.terminate_tree()
@@ -282,6 +278,11 @@ async def run_command(
             timed_out=False,
             duration_seconds=round(time.monotonic() - started, 3),
         )
+    except (RunCancelledError, asyncio.CancelledError):
+        await managed.terminate_tree()
+        comm_task.cancel()
+        await asyncio.gather(comm_task, return_exceptions=True)
+        raise
     finally:
         if cancel_task is not None and not cancel_task.done():
             cancel_task.cancel()

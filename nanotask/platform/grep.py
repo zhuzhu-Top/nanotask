@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import json
 import os
 import re
 from collections.abc import AsyncIterator
@@ -18,6 +19,90 @@ from nanotask.platform.target import LocalTarget, SSHTarget
 _MAX_FILE_BYTES = 2_000_000
 _NOISE = (".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
           ".pytest_cache", ".ruff_cache", "ui_dist")
+
+# The worker has no NanoTask dependency. JSON keeps paths and matched text intact over SSH.
+_REMOTE_SEARCH = r"""
+import fnmatch, json, os, re, stat, sys
+from pathlib import Path
+
+root, pattern, glob, exclusions, cap, limit = json.loads(sys.argv[1])
+regex = re.compile(pattern)
+base = Path(root)
+for candidate in reversed((base, *base.parents)):
+    if candidate != Path('.') and candidate.is_symlink():
+        print('grep root traverses a symlink: ' + str(candidate), file=sys.stderr)
+        sys.exit(3)
+
+def excluded(path):
+    parts = path.as_posix().casefold().split('/')
+    return any(p in exclusions for p in parts) or any(
+        a + '/' + b in exclusions for a, b in zip(parts, parts[1:])
+    )
+
+def fail(error):
+    raise error
+
+mode = base.stat().st_mode
+if stat.S_ISREG(mode):
+    paths = [base]
+elif stat.S_ISDIR(mode):
+    paths = []
+    for current, dirs, files in os.walk(base, onerror=fail):
+        directory = Path(current)
+        dirs[:] = [d for d in dirs if not excluded((directory / d).relative_to(base))]
+        paths.extend(directory / f for f in files if not excluded((directory / f).relative_to(base)))
+else:
+    raise ValueError('grep root is not a regular file or directory: ' + root)
+
+hits = []
+for path in sorted(paths, key=lambda p: p.as_posix()):
+    name = path.relative_to(base).as_posix() if path != base else path.name
+    if not (fnmatch.fnmatchcase(name, glob) or fnmatch.fnmatchcase(path.name, glob)):
+        continue
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        continue
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            continue
+        raw = stream.read(limit + 1)
+    if not raw or len(raw) > limit or b'\0' in raw:
+        continue
+    for number, line in enumerate(raw.decode('utf-8', 'replace').removesuffix('\n').split('\n'), 1):
+        line = line.removesuffix('\r')
+        if regex.search(line):
+            hits.append(f'{path.as_posix()}:{number}:{line}')
+            if len(hits) >= cap:
+                break
+    if len(hits) >= cap:
+        break
+print(json.dumps(hits))
+"""
+
+
+async def _remote_grep(
+    target: SSHTarget, pattern: str, glob_pattern: str, cap: int, root: str, cancel: CancellationToken | None,
+) -> list[str]:
+    workspace = PurePosixPath(target.workspace)
+    requested = PurePosixPath(target.resolve_remote_path(root))
+    if not requested.is_relative_to(workspace):
+        raise SandboxViolationError(f"grep root escapes workspace: {root}")
+    root = requested.relative_to(workspace).as_posix()
+    if _excluded(root, (".git",)):
+        raise SandboxViolationError("grep inside .git is forbidden")
+    arguments = json.dumps([root, pattern, glob_pattern, _exclusions(root), cap, _MAX_FILE_BYTES])
+    result = await target.exec_command(["python3", "-c", _REMOTE_SEARCH, arguments], timeout=15.0, cancel=cancel)
+    if result.timed_out:
+        raise TimeoutError("remote grep search timed out")
+    if result.exit_code == 3:
+        raise SandboxViolationError(result.stderr.strip())
+    if result.exit_code == 127:
+        raise FileNotFoundError("remote grep requires python3 on the SSH command PATH")
+    if result.exit_code != 0:
+        raise OSError(result.stderr.strip() or f"remote grep failed (exit {result.exit_code})")
+    hits: list[str] = json.loads(result.stdout)
+    return hits
 
 
 def _exclusions(root: str) -> tuple[str, ...]:
@@ -48,11 +133,6 @@ async def _grep_root(target: ExecutionTarget, root: str) -> tuple[str, bool]:
             raise SandboxViolationError(f"grep root escapes workspace: {root}")
         root = resolved.relative_to(target.sandbox.root).as_posix()
         is_file, is_dir = resolved.is_file(), resolved.is_dir()
-    elif isinstance(target, SSHTarget):
-        remote = PurePosixPath(await target.validate_workspace_path(root))
-        root = remote.relative_to(target.workspace).as_posix()
-        st = await target.stat(root)
-        is_file, is_dir = st.is_file, st.is_dir
     else:
         st = await target.stat(root)
         is_file, is_dir = st.is_file, st.is_dir
@@ -68,7 +148,7 @@ async def _ripgrep(
     cancel: CancellationToken | None,
 ) -> list[str] | None:
     # Custom targets do not necessarily enforce the same sandbox/cwd semantics.
-    if not isinstance(target, (LocalTarget, SSHTarget)):
+    if not isinstance(target, LocalTarget):
         return None
     if glob_pattern.startswith("!"):
         # In the tool this is a filename pattern, not an rg override/exclusion.
@@ -125,25 +205,6 @@ async def _fallback_paths(
             if resolved == target.sandbox.root / path:
                 yield path
         return
-    if isinstance(target, SSHTarget):
-        # find does not follow symlinks; emit only regular files, with NUL separators.
-        prune: list[str] = []
-        for name in exclusions:
-            if prune:
-                prune.append("-o")
-            prune.extend(["-ipath", f"*/{name}"] if "/" in name else ["-iname", name])
-        result = await target.exec_command(
-            ["find", ".", "(", *prune, ")", "-prune", "-o", "-type", "f", "-print0"],
-            cwd=root, timeout=15.0, cancel=cancel,
-        )
-        if result.exit_code != 0:
-            raise OSError(result.stderr.strip() or "cannot enumerate remote search files")
-        for item in sorted(result.stdout.split("\0")):
-            if item.startswith("./"):
-                rel = item[2:]
-                if _matches_glob(rel, glob_pattern):
-                    yield (PurePosixPath(root) / rel).as_posix()
-        return
     for path in await target.glob(glob_pattern, root=root):
         candidate = PurePosixPath(path)
         if _excluded(candidate.relative_to(root).as_posix() if candidate.is_relative_to(root) else path, exclusions):
@@ -193,10 +254,13 @@ async def grep_target(
         raise ValueError("grep arguments must not contain NUL")
     if cancel is not None:
         cancel.raise_if_cancelled()
+    regex = re.compile(pattern)
+    if isinstance(target, SSHTarget):
+        return _render(await _remote_grep(target, pattern, glob_pattern, max_matches, root, cancel), max_matches)
     root, single_file = await _grep_root(target, root)
     hits = None if single_file else await _ripgrep(target, pattern, glob_pattern, max_matches, root, cancel)
     if hits is None:
         hits = await _python_grep(
-            target, re.compile(pattern), glob_pattern, max_matches, root, cancel, single_file=single_file,
+            target, regex, glob_pattern, max_matches, root, cancel, single_file=single_file,
         )
     return _render(hits, max_matches)

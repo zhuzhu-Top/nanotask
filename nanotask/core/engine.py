@@ -139,6 +139,10 @@ class RunEngine:
             await self._loop(state, tracker, token)
         except RunCancelledError as exc:
             state.finish(RunOutcome.CANCELLED, error=exc.reason)
+        except asyncio.CancelledError:
+            token.cancel("run task interrupted")
+            state.finish(RunOutcome.INTERRUPTED, error=token.reason)
+            raise
         except BudgetExceededError as exc:
             state.finish(RunOutcome.FAILURE, error=str(exc))
             await self._emit(state, EventKind.ERROR_RAISED, {"kind": "budget", "message": str(exc)})

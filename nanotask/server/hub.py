@@ -366,6 +366,8 @@ class ControlPlaneHub:
             run_id = str(p.get("run_id", ""))
             reason = str(p.get("reason", "user cancelled"))
             if self.supervisor.cancel(run_id, reason=reason):
+                # In-place resumes may replace the parent's original cancellation token.
+                self.subagents.cancel_children(run_id, reason)
                 return {"ok": True}
             if run_id in self.subagents.children:
                 await self.subagents.cancel_one(run_id)
@@ -1396,8 +1398,8 @@ class ControlPlaneHub:
         if self._reload_task is not None:
             self._reload_task.cancel()
         self.harness.event_bus.remove_listener(self._on_run_event)
-        await self.subagents.close_all()
         await self.supervisor.close()
+        await self.subagents.close_all()
         await self.processes.close()
         await self.mcp_gateway.close()
         await self.hosts.close()

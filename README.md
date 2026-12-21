@@ -16,7 +16,7 @@ NanoTask V2 combines a tiny pure-stdlib execution kernel with composable capabil
 
 ### 1. Session-Agnostic Multi-Device SSH Collaboration / 跨设备协同
 - **One session, all devices**: Conversations are never locked to a single host. The AI can inspect, connect, edit files, run commands, and transfer binary/text files directly between **Local**, **macOS**, **Linux**, **Android (Toybox)**, and **iOS** in one continuous session (`host_list`, `host_connect`, `host` on file tools and `exec`, and SHA-256-verified `host_transfer`).
-- **Zero remote Python required**: Agentless SSH mode works out-of-the-box on macOS BSD, Linux GNU, and Android/iOS minimal shells.
+- **Agentless SSH**: Basic remote operations use standard shell utilities. Remote `grep` requires `python3` (3.9+) on the SSH command PATH and searches entirely on the remote host without per-file round trips.
 - **Full WebUI SSH Manager**: Add, edit, test, browse remote directories, and delete SSH targets directly from the sidebar, supporting both key/passwordless auth and native OpenSSH `SSH_ASKPASS` password auth (persisted in SQLite, never echoed back in plaintext).
 
 ### 2. Async Multi-Model Subagents & Live Split Inspector / 异步子 Agent 监控台

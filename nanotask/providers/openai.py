@@ -429,6 +429,13 @@ def _encode_responses_input(
     messages: Sequence[Message], ephemeral_tail: Sequence[str]
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
+
+    def append_message(role: str, content: list[dict[str, Any]]) -> None:
+        if role == "user" and items and items[-1].get("role") == "user":
+            items[-1]["content"].extend(content)
+        else:
+            items.append({"role": role, "content": content})
+
     for msg in messages:
         if msg.role == "tool":
             items.append({
@@ -449,12 +456,12 @@ def _encode_responses_input(
                     "arguments": json.dumps(call.arguments, ensure_ascii=False),
                 })
             continue
-        items.append({"role": msg.role, "content": _encode_responses_parts(msg)})
+        append_message(msg.role, _encode_responses_parts(msg))
 
     if ephemeral_tail:
         tail_text = "\n".join(t for t in ephemeral_tail if t)
         if tail_text:
-            items.append({"role": "user", "content": [{"type": "input_text", "text": tail_text}]})
+            append_message("user", [{"type": "input_text", "text": tail_text}])
     return items
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -208,11 +209,14 @@ def _make_subagent_pack(
         handle.state.parent_run_id = req.parent_run_id
         handle.state.pack_data["subagent_depth"] = req.depth
         handle.state.pack_data["root_run_id"] = req.root_run_id
-        if on_child_started is not None:
-            on_child_started(handle, req, child_host_id, child_model_name)
         try:
+            if on_child_started is not None:
+                on_child_started(handle, req, child_host_id, child_model_name)
             return await handle.wait()
         finally:
+            if not handle.done:
+                handle.cancel("child runner stopped")
+                await asyncio.gather(handle.wait(), return_exceptions=True)
             if owns_provider:
                 close_fn = getattr(child_provider, "close", None)
                 if callable(close_fn):

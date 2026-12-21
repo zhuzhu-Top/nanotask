@@ -9,13 +9,18 @@ import os
 import shlex
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
+from weakref import WeakValueDictionary
 
 from nanotask.core import ExecutionTarget, ToolContext
-from nanotask.core.cancellation import CancellationToken
+from nanotask.core.cancellation import CancellationToken, cancellation_slot
 from nanotask.core.protocols import CommandResult, FileStat
 from nanotask.platform.process import run_command
 from nanotask.platform.sandbox import PathSandbox, SandboxViolationError
 from nanotask.platform.ssh import build_ssh_auth_env, build_ssh_base_args
+
+_SSH_CONCURRENCY = 3
+_SSH_SLOTS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str, int | None], asyncio.Semaphore]
+_SSH_SLOTS = WeakValueDictionary()
 
 
 class LocalTarget:
@@ -188,7 +193,7 @@ def workspace_path(target: ExecutionTarget, path: str) -> str:
 
 
 class SSHTarget:
-    """Mode B agentless ExecutionTarget over OpenSSH (zero remote Python requirement)."""
+    """Mode B agentless ExecutionTarget over OpenSSH."""
 
     def __init__(
         self,
@@ -270,13 +275,19 @@ class SSHTarget:
             ),
             remote_cmd,
         ]
-        return await run_command(
-            argv,
-            cwd=Path.cwd(),
-            timeout=timeout,
-            env=build_ssh_auth_env(self.password),
-            cancel=cancel,
-        )
+        # Workspace-specific targets still share one connection budget per SSH endpoint.
+        key = (asyncio.get_running_loop(), self.host.rsplit("@", 1)[-1].casefold(), self.port)
+        slots = _SSH_SLOTS.get(key)
+        if slots is None:
+            slots = _SSH_SLOTS[key] = asyncio.Semaphore(_SSH_CONCURRENCY)
+        async with cancellation_slot(slots, cancel):
+            return await run_command(
+                argv,
+                cwd=Path.cwd(),
+                timeout=timeout,
+                env=build_ssh_auth_env(self.password),
+                cancel=cancel,
+            )
 
     async def probe(self, *, timeout: float = 10.0) -> tuple[bool, str, str, str]:
         """Verify SSH reachability and detect remote home directory + OS string."""

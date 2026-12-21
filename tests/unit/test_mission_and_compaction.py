@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
+
 from nanotask.app import HostConfig, HostRegistry, RunSupervisor, coding_harness
 from nanotask.core import (
     BudgetTracker,
+    ImagePart,
     Message,
     PromptContext,
     ProviderResponse,
@@ -15,10 +18,16 @@ from nanotask.core import (
     RunBudget,
     RunState,
     ToolCall,
+    ToolResult,
 )
-from nanotask.packs.context import MissionLedger, semantic_compact_with_provider
+from nanotask.packs.context import (
+    MissionLedger,
+    build_structured_handoff,
+    semantic_compact_with_provider,
+)
 from nanotask.packs.context.mission import apply_mission_update
 from nanotask.packs.guardrails import AntiThrashHook
+from nanotask.providers import OpenAIProvider
 from nanotask.server import ControlPlaneHub
 from nanotask.storage import SQLiteStore
 
@@ -35,7 +44,7 @@ async def test_mission_update_phase_fold_and_archive_recall(tmp_path: Path) -> N
     provider = ReplayProvider([
         ProviderResponse(
             text="",
-            tool_calls=[
+            tool_calls=(
                 ToolCall(
                     id="c1",
                     name="mission_update",
@@ -55,14 +64,14 @@ async def test_mission_update_phase_fold_and_archive_recall(tmp_path: Path) -> N
                         "fold_completed_phase": True,
                         "fold_summary": "Phase 1 finished cleanly; moving to Phase 2.",
                     },
-                )
-            ],
+                ),
+            ),
         ),
         ProviderResponse(
             text="",
-            tool_calls=[
+            tool_calls=(
                 ToolCall(id="c2", name="search_run_archive", arguments={"query": "UNIQUE_EXPLORE_MARKER_77"}),
-            ],
+            ),
         ),
         ProviderResponse(text="Mission updated, phase folded, and archive searched."),
     ])
@@ -105,6 +114,41 @@ async def test_mission_update_phase_fold_and_archive_recall(tmp_path: Path) -> N
     search_out = json.loads(search_tc.output)
     assert len(search_out["hits"]) >= 1
     assert "UNIQUE_EXPLORE_MARKER_77" in search_out["hits"][0]["snippet"]
+
+
+async def test_phase_fold_preserves_goal_and_responses_call_batch() -> None:
+    image = ImagePart(path="screen.png", data_b64="AA==")
+    calls = (ToolCall(id="c1", name="mission_update"), ToolCall(id="c2", name="read"))
+    history = [
+        Message.user("Previous run goal"), Message.assistant("Previous answer"),
+        Message.user("Current goal", parts=(image,), pinned=True),
+        Message.assistant(tool_calls=calls, turn=3),
+    ]
+    folded = build_structured_handoff(history, tail_turns=1)
+    folded.extend(Message.tool(ToolResult.ok("ok", call_id=c.id, name=c.name), turn=3) for c in calls)
+    assert [m.role for m in folded] == ["user", "assistant", "tool", "tool"]
+    assert [m.turn for m in folded] == [3, 3, 3, 3]
+    assert folded[0].plain_text().count("Current goal") == 1
+    assert "Previous run goal" not in folded[0].plain_text()
+    assert image in folded[0].parts
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        items = json.loads(request.content)["input"]
+        assert [i.get("role") or i["type"] for i in items] == [
+            "user", "function_call", "function_call", "function_call_output", "function_call_output", "user",
+        ]
+        assert [i["call_id"] for i in items[1:5]] == ["c1", "c2", "c1", "c2"]
+        return httpx.Response(200, content=b'data: {"type":"response.output_text.delta","delta":"ok"}\n\n')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        provider = OpenAIProvider(base_url="https://mock.local/v1", api_surface="responses", client=client)
+        assert (await provider.complete("", folded, [], ephemeral_tail=["meter"])).text == "ok"
+
+    folded.append(Message.assistant("Next phase", turn=4))
+    again = build_structured_handoff(folded, tail_turns=1)
+    assert again[0].plain_text().count("Current goal") == 1
+    assert image in again[0].parts
+    assert [m.turn for m in again] == [4, 4]
 
 
 def test_mission_shorthand_phase_state_labels() -> None:

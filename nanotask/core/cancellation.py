@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 
 class RunCancelledError(Exception):
@@ -55,3 +57,27 @@ class CancellationToken:
     async def wait(self) -> str:
         await self._event.wait()
         return self._reason
+
+
+@asynccontextmanager
+async def cancellation_slot(
+    semaphore: asyncio.Semaphore, cancel: CancellationToken | None,
+) -> AsyncIterator[None]:
+    """Wait for capacity without leaving a cancelled waiter or losing a permit."""
+    if cancel is None:
+        async with semaphore:
+            yield
+        return
+    cancel.raise_if_cancelled()
+    acquire = asyncio.create_task(semaphore.acquire())
+    stopped = asyncio.create_task(cancel.wait())
+    try:
+        await asyncio.wait((acquire, stopped), return_when=asyncio.FIRST_COMPLETED)
+        cancel.raise_if_cancelled()
+        yield
+    finally:
+        stopped.cancel()
+        acquire.cancel()
+        await asyncio.gather(acquire, stopped, return_exceptions=True)
+        if not acquire.cancelled() and acquire.result():
+            semaphore.release()

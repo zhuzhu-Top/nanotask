@@ -7,11 +7,14 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from nanotask.app import HostConfig, HostRegistry, RunSupervisor, coding_harness
 from nanotask.core import (
     ExecutionTarget,
     ProviderResponse,
     ReplayProvider,
+    RunStatus,
     ToolCall,
 )
 from nanotask.packs import SubagentRegistry
@@ -111,9 +114,9 @@ async def test_async_subagent_inherits_ssh_and_streams_to_hub_projection(tmp_pat
                     await asyncio.sleep(0.05)
                     return ProviderResponse(
                         text="",
-                        tool_calls=[
-                            ToolCall(id="child_tc1", name="read", arguments={"host": "mac", "path": "hello.txt"})
-                        ],
+                        tool_calls=(
+                            ToolCall(id="child_tc1", name="read", arguments={"host": "mac", "path": "hello.txt"}),
+                        ),
                     )
                 return ProviderResponse(text="Child inspected mac: hello.txt says from-mac-device.")
 
@@ -121,7 +124,7 @@ async def test_async_subagent_inherits_ssh_and_streams_to_hub_projection(tmp_pat
             if self.parent_step == 1:
                 return ProviderResponse(
                     text="",
-                    tool_calls=[
+                    tool_calls=(
                         ToolCall(
                             id="p_tc1",
                             name="spawn_subagent",
@@ -132,13 +135,13 @@ async def test_async_subagent_inherits_ssh_and_streams_to_hub_projection(tmp_pat
                                 "model": "zhuzhu-gpt-6.1-sol",
                                 "background": True,
                             },
-                        )
-                    ],
+                        ),
+                    ),
                 )
             if self.parent_step == 2:
                 return ProviderResponse(
                     text="",
-                    tool_calls=[ToolCall(id="p_tc2", name="subagent", arguments={"action": "wait", "timeout": 10})],
+                    tool_calls=(ToolCall(id="p_tc2", name="subagent", arguments={"action": "wait", "timeout": 10}),),
                 )
             return ProviderResponse(text="Async subagent completed on mac.")
 
@@ -196,6 +199,75 @@ async def test_async_subagent_inherits_ssh_and_streams_to_hub_projection(tmp_pat
     assert json.loads(json.dumps(listed[0].snapshot()))["status"] == "completed"
 
 
+@pytest.mark.parametrize("finish", ["failed", "cancelled", "interrupted", "completed"])
+async def test_parent_lifecycle_with_running_and_queued_children(tmp_path: Path, finish: str) -> None:
+    registry = SubagentRegistry(max_concurrency=1)
+    child_started = asyncio.Event()
+    release_child = asyncio.Event()
+
+    class Provider(ReplayProvider):
+        async def complete(self, system_prompt: str, messages: Any, tools: Any, **kwargs: Any) -> ProviderResponse:
+            cancel = kwargs["cancel"]
+            if "spawn_subagent" not in {t.name for t in tools}:
+                child_started.set()
+                async with asyncio.TaskGroup() as group:
+                    release = group.create_task(release_child.wait())
+                    stop = group.create_task(cancel.wait())
+                    await asyncio.wait((release, stop), return_when=asyncio.FIRST_COMPLETED)
+                    release.cancel()
+                    stop.cancel()
+                cancel.raise_if_cancelled()
+                return ProviderResponse(text="done")
+            if not registry.children:
+                return ProviderResponse(tool_calls=tuple(
+                    ToolCall(id=scope, name="spawn_subagent", arguments={
+                        "prompt": scope, "scope": scope, "role": "worker", "background": True,
+                    })
+                    for scope in ("a", "b", "c")
+                ))
+            await child_started.wait()
+            running, queued, pending = registry.list_for_thread("thread")
+            assert [running.status, queued.status, pending.status] == ["running", "queued", "queued"]
+            # An individually cancelled waiter exits while the only permit is still held.
+            assert (await asyncio.wait_for(registry.cancel_one(queued.child_run_id), 1))["status"] == "cancelled"
+            assert running.status == "running"
+            if finish == "failed":
+                raise RuntimeError("parent provider failed")
+            if finish == "cancelled":
+                cancel.cancel("parent cancelled")
+                cancel.raise_if_cancelled()
+            if finish == "interrupted":
+                raise asyncio.CancelledError
+            return ProviderResponse(text="parent done")
+
+    harness = coding_harness(tmp_path, provider=Provider([]), subagent_registry=registry)
+    handle = harness.start("parent", thread_id="thread")
+    try:
+        if finish == "failed":
+            with pytest.raises(RuntimeError, match="parent provider failed"):
+                await asyncio.wait_for(handle.wait(), 2)
+        elif finish == "interrupted":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(handle.wait(), 2)
+            assert handle.status == RunStatus.INTERRUPTED
+        else:
+            assert (await asyncio.wait_for(handle.wait(), 2)).status == RunStatus(finish)
+        children = registry.list_for_thread("thread")
+        if finish == "completed":
+            assert [child.status for child in children] == ["running", "cancelled", "queued"]
+            release_child.set()
+        results = await asyncio.wait_for(asyncio.gather(*(c.task for c in children if c.task)), 2)
+        expected = ["completed", "cancelled", "completed"] if finish == "completed" else ["cancelled"] * 3
+        assert [res.status.value for res in results] == expected
+        await asyncio.wait_for(registry.sem.acquire(), 1)
+        registry.sem.release()
+        registry.scopes.acquire(handle.run_id, "replacement", ".")
+        registry.scopes.release(handle.run_id, "replacement")
+    finally:
+        await registry.close_all()
+        await harness.close()
+
+
 async def test_audit_fixes_isolated_cache_key_bounded_child_turns_scope_validation_and_shell_info(
     tmp_path: Path,
 ) -> None:
@@ -229,19 +301,19 @@ async def test_audit_fixes_isolated_cache_key_bounded_child_turns_scope_validati
                 # Vary arguments so AntiThrashHook doesn't stop at 4 repeats, testing the 20-turn cap directly!
                 return ProviderResponse(
                     text="",
-                    tool_calls=[ToolCall(id=f"loop_{self.child_turn}", name="glob", arguments={"pattern": f"*.py{self.child_turn}"})],
+                    tool_calls=(ToolCall(id=f"loop_{self.child_turn}", name="glob", arguments={"pattern": f"*.py{self.child_turn}"}),),
                 )
             if not self.root_done:
                 self.root_done = True
                 return ProviderResponse(
                     text="",
-                    tool_calls=[
+                    tool_calls=(
                         ToolCall(
                             id="sp1",
                             name="spawn_subagent",
                             arguments={"prompt": "loop forever", "role": "explore", "scope": "."},
-                        )
-                    ],
+                        ),
+                    ),
                 )
             return ProviderResponse(text="done")
 

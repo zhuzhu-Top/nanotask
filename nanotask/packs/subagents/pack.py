@@ -11,14 +11,21 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from nanotask.core import (
+    BaseHook,
     CancellationToken,
     PackRegistrar,
+    RunCancelledError,
+    RunOutcome,
     RunResult,
+    RunState,
+    RunStatus,
+    TokenUsage,
     ToolContext,
     ToolResult,
     new_id,
     tool,
 )
+from nanotask.core.cancellation import cancellation_slot
 from nanotask.packs.subagents.roles import DEFAULT_ROLES, SubagentRole, WriteScopeRegistry
 
 
@@ -57,6 +64,7 @@ class ManagedSubagent:
     task: asyncio.Task[RunResult] | None = None
     result: RunResult | None = None
     error: str | None = None
+    running: bool = False
     started_at: float = field(default_factory=time.monotonic)
     finished_at: float | None = None
 
@@ -66,11 +74,7 @@ class ManagedSubagent:
             return self.result.status.value
         if self.error is not None:
             return "failed"
-        if self.cancel.is_cancelled:
-            return "cancelled"
-        if self.task is not None and self.task.done():
-            return "completed"
-        return "running"
+        return "cancelling" if self.cancel.is_cancelled else "running" if self.running else "queued"
 
     def snapshot(self, *, include_full_text: bool = False) -> dict[str, Any]:
         end = self.finished_at if self.finished_at is not None else time.monotonic()
@@ -110,21 +114,36 @@ class SubagentRegistry:
         rec = self.children.get(child_run_id)
         if rec is None:
             raise KeyError(f"unknown child_run_id: {child_run_id}")
-        rec.cancel.cancel("cancelled via subagent")
         if rec.task is not None and not rec.task.done():
-            with contextlib.suppress(asyncio.CancelledError, Exception):
+            rec.cancel.cancel("cancelled via subagent")
+            with contextlib.suppress(Exception):
                 await asyncio.wait_for(asyncio.shield(rec.task), timeout=3.0)
         return rec.snapshot(include_full_text=False)
 
+    def cancel_children(self, parent_run_id: str, reason: str) -> None:
+        for rec in self.children.values():
+            if rec.parent_run_id == parent_run_id and rec.task is not None and not rec.task.done():
+                rec.cancel.cancel(reason)
+
     async def close_all(self) -> None:
-        for rec in list(self.children.values()):
+        tasks = []
+        for rec in self.children.values():
             if rec.task is not None and not rec.task.done():
                 rec.cancel.cancel("registry closed")
-                rec.task.cancel()
-        for rec in list(self.children.values()):
-            if rec.task is not None and not rec.task.done():
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await rec.task
+                tasks.append(rec.task)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class _SubagentLifecycle(BaseHook):
+    name = "subagent_lifecycle"
+    priority = 0
+
+    def __init__(self, registry: SubagentRegistry) -> None:
+        self.registry = registry
+
+    async def after_run(self, state: RunState) -> None:
+        if state.status in {RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.INTERRUPTED}:
+            self.registry.cancel_children(state.run_id, f"parent run {state.status.value}")
 
 
 class SubagentPack:
@@ -170,19 +189,29 @@ class SubagentPack:
 
         async def _execute() -> RunResult:
             try:
-                async with self.registry.sem:
-                    res = await self.child_runner(req)
-                rec.result = res
-                return res
-            except BaseException as exc:
+                async with cancellation_slot(self.registry.sem, req.cancel):
+                    rec.running = True
+                    rec.result = await self.child_runner(req)
+            except RunCancelledError as exc:
+                rec.result = RunResult(req.child_run_id, RunStatus.CANCELLED, RunOutcome.CANCELLED,
+                                       "", exc.reason, 0, TokenUsage())
+            except asyncio.CancelledError:
+                req.cancel.cancel("subagent task cancelled")
+                rec.result = RunResult(req.child_run_id, RunStatus.CANCELLED, RunOutcome.CANCELLED,
+                                       "", req.cancel.reason, 0, TokenUsage())
+                raise
+            except Exception as exc:
                 rec.error = str(exc)
                 raise
             finally:
                 rec.finished_at = time.monotonic()
                 if locked_scope:
                     self.registry.scopes.release(req.root_run_id, req.child_run_id)
+            return rec.result
 
         rec.task = asyncio.create_task(_execute(), name=f"subagent-{req.child_run_id}")
+        if req.background:
+            rec.task.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
         return rec
 
     async def _handle_spawn(
@@ -212,6 +241,7 @@ class SubagentPack:
                 name="spawn_subagent",
             )
 
+        ctx.cancel.raise_if_cancelled()
         root_id = str(ctx.state.pack_data.get("root_run_id") or ctx.state.run_id)
         child_id = new_id("sub")
         locked_scope = False
@@ -222,8 +252,8 @@ class SubagentPack:
             except RuntimeError as exc:
                 return ToolResult.error(str(exc), call_id=ctx.call_id, name="spawn_subagent")
 
-        # Background subagents get an independent CancellationToken so they survive after the parent's turn ends.
-        child_cancel = CancellationToken() if background else ctx.cancel.child()
+        # A successful parent does not cancel its token; background work may outlive it.
+        child_cancel = ctx.cancel.child()
         req = ChildRunRequest(
             child_run_id=child_id,
             parent_run_id=ctx.state.run_id,
@@ -248,7 +278,7 @@ class SubagentPack:
             )
 
         assert rec.task is not None
-        res = await rec.task
+        res = await asyncio.shield(rec.task)
         payload = {
             "child_run_id": res.run_id,
             "role": role_spec.name,
@@ -305,7 +335,16 @@ class SubagentPack:
         pending = [r.task for r in targets if r.task is not None and not r.task.done()]
         if pending:
             bounded = max(1.0, min(float(timeout), 600.0))
-            await asyncio.wait(pending, timeout=bounded)
+            if ctx is None:
+                await asyncio.wait(pending, timeout=bounded)
+            else:
+                async with asyncio.TaskGroup() as group:
+                    stopped = group.create_task(ctx.cancel.wait())
+                    joined = group.create_task(asyncio.wait(pending, timeout=bounded))
+                    await asyncio.wait((stopped, joined), return_when=asyncio.FIRST_COMPLETED)
+                    stopped.cancel()
+                    joined.cancel()
+                ctx.cancel.raise_if_cancelled()
 
         return ToolResult.ok(
             json.dumps(
@@ -381,5 +420,6 @@ class SubagentPack:
 
         registrar.add_tool(spawn_subagent)
         registrar.add_tool(subagent)
+        registrar.add_hook(_SubagentLifecycle(self.registry))
         if self._owns_registry:
             registrar.on_close(pack.registry.close_all)
