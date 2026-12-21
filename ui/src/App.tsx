@@ -45,7 +45,7 @@ import {
   type AppearanceConfig,
 } from "./theme/presets";
 import { NanoTaskWSClient } from "./transport/wsClient";
-import { t } from "./i18n";
+import { t, useLocale } from "./i18n";
 
 const STORAGE_TOKEN_KEY = "nanotask_v2_token";
 const STORAGE_LAYOUT_KEY = "nanotask_v2_layout_mode";
@@ -113,6 +113,7 @@ function readInitialLayout(): "ide" | "chat" {
 }
 
 export function App() {
+  useLocale();
   const snapshot = useAppStore((s) => s.snapshot);
   const activePanel = useAppStore((s) => s.activePanel);
   const selectedFilePath = useAppStore((s) => s.selectedFilePath);
@@ -609,7 +610,7 @@ export function App() {
         <div className="min-h-0 flex-1 overflow-y-auto p-5">
           <div className="mx-auto w-full" style={{ maxWidth: "var(--nt-read-width)" }}>
             <h2 className="mb-3 text-base font-semibold text-ink">
-              Artifacts ({activeRun?.artifacts.length ?? 0})
+              {t("Artifacts ({n})", { n: activeRun?.artifacts.length ?? 0 })}
             </h2>
             <ArtifactPanel
               runId={activeRun?.run_id ?? ""}
@@ -674,7 +675,7 @@ export function App() {
                 : "bg-warn/15 text-warn"
             }`}
           >
-            {connectionState}
+            {t(connectionState)}
           </span>
           <button
             type="button"
@@ -846,8 +847,8 @@ export function App() {
                         >
                           <div className="truncate font-medium">{th.title || th.thread_id}</div>
                           <div className="truncate font-mono text-[11px] text-ink-muted">
-                            {th.run_ids.length} {th.run_ids.length === 1 ? "turn" : "turns"} ·{" "}
-                            {latestRun ? latestRun.status : "idle"}
+                            {t(th.run_ids.length === 1 ? "{n} turn" : "{n} turns", { n: th.run_ids.length })} ·{" "}
+                            {t(latestRun ? latestRun.status : "idle")}
                           </div>
                         </button>
                         <div className="ml-1 flex items-center gap-0.5 opacity-0 group-hover:opacity-100">
@@ -972,7 +973,7 @@ export function App() {
             </button>
             <button
               type="button"
-              title={leftOpen ? "Collapse sidebar" : "Expand sidebar"}
+              title={leftOpen ? t("Collapse sidebar") : t("Expand sidebar")}
               onClick={() => setLeftOpen((v) => !v)}
               className="hidden rounded-lg p-1.5 text-ink-secondary hover:bg-surface-hover hover:text-ink md:inline-flex"
             >
@@ -992,7 +993,7 @@ export function App() {
               className="truncate rounded-md border border-line bg-surface px-2 py-0.5 font-mono text-xs text-ink-secondary hover:bg-surface-hover hover:text-ink"
             >
               {snapshot.active_host_id}
-              {snapshot.hosts.length > 1 ? ` · ${snapshot.hosts.length} devices` : ""}
+              {snapshot.hosts.length > 1 ? ` · ${t("{n} devices", { n: snapshot.hosts.length })}` : ""}
             </button>
             <span className="hidden text-ink-muted sm:inline">·</span>
             {quickControls("below")}
@@ -1056,7 +1057,7 @@ export function App() {
 
             <button
               type="button"
-              title={layoutMode === "ide" ? "Switch to Chat Focus mode" : "Switch to IDE Split mode"}
+              title={layoutMode === "ide" ? t("Switch to Chat Focus mode") : t("Switch to IDE Split mode")}
               onClick={() => setLayoutMode((m) => (m === "ide" ? "chat" : "ide"))}
               className="ml-1 hidden items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-xs font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink xl:inline-flex"
             >
@@ -1094,13 +1095,13 @@ export function App() {
                 className="inline-flex items-center gap-1 rounded-lg border border-ok/40 bg-ok/10 px-2.5 py-1 text-xs font-medium text-ok hover:bg-ok/20 disabled:opacity-50"
               >
                 <RotateCcw className={`h-3.5 w-3.5 ${reloadingSelf ? "animate-spin" : ""}`} />
-                <span className="hidden sm:inline">{reloadingSelf ? "Reloading…" : "Reload"}</span>
+                <span className="hidden sm:inline">{reloadingSelf ? t("Reloading…") : t("Reload")}</span>
               </button>
             )}
 
             <button
               type="button"
-              title={isDarkTheme ? "Switch to Light Theme" : "Switch to Dark Theme"}
+              title={isDarkTheme ? t("Switch to Light Theme") : t("Switch to Dark Theme")}
               onClick={toggleQuickLightDark}
               className="rounded-lg border border-line p-1.5 text-ink-secondary hover:bg-surface-hover hover:text-ink"
             >
@@ -1120,7 +1121,7 @@ export function App() {
 
         {connectionState !== "connected" && connectionState !== "fixture" && (
           <div className="border-b border-warn/40 bg-warn/15 px-4 py-1.5 text-xs font-medium text-warn">
-            Server connection is {connectionState} — reconnecting automatically…
+            {t("Server connection is {state} — reconnecting automatically…", { state: t(connectionState) })}
           </div>
         )}
 
@@ -1134,7 +1135,7 @@ export function App() {
           <div className="flex items-center justify-between gap-2 border-b border-accent/35 bg-accent-soft px-4 py-2 text-xs text-ink">
             <span className="flex items-center gap-2 truncate">
               <RotateCcw className="h-3.5 w-3.5 shrink-0 text-accent" />
-              <span className="truncate">{snapshot.last_undo_label || "Workspace restored"}</span>
+              <span className="truncate">{snapshot.last_undo_label || t("Workspace restored")}</span>
             </span>
             <button
               type="button"
@@ -1160,7 +1161,7 @@ export function App() {
               }}
               className="shrink-0 rounded-md bg-accent px-2.5 py-1 font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-50"
             >
-              {undoing ? "Undoing..." : "Undo Restore"}
+              {undoing ? t("Undoing...") : t("Undo Restore")}
             </button>
           </div>
         )}

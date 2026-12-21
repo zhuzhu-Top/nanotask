@@ -52,15 +52,15 @@ export function QuickModelBar({ provider, windowTokens, occupancy, placement, on
   return <div ref={root} className="relative flex min-w-0 items-center gap-1" onKeyDown={(e) => {
     if (e.key === "Escape" && open) { e.stopPropagation(); close(); }
   }}>
-    <button ref={modelButton} type="button" aria-label={`Switch model: ${provider.model}`} aria-expanded={open === "model"} aria-controls={open === "model" ? id : undefined}
+    <button ref={modelButton} type="button" aria-label={t("Switch model: {model}", { model: provider.model })} aria-expanded={open === "model"} aria-controls={open === "model" ? id : undefined}
       className={`${chip} max-w-36 truncate font-mono sm:max-w-56`} onClick={() => { setQuery(""); setOpen(open === "model" ? null : "model"); }}>
       {provider.model}
     </button>
-    <button ref={windowButton} type="button" aria-label={`Context window: ${compact(windowTokens)}`} aria-expanded={open === "window"} aria-controls={open === "window" ? id : undefined}
+    <button ref={windowButton} type="button" aria-label={t("Context window: {size}", { size: compact(windowTokens) })} aria-expanded={open === "window"} aria-controls={open === "window" ? id : undefined}
       className={`${chip} shrink-0 font-mono`} onClick={() => { setCustom(String(windowTokens)); setOpen(open === "window" ? null : "window"); }}>
       Ctx {compact(windowTokens)}{occupancy === undefined ? "" : ` · ${occupancy.toFixed(0)}%`}
     </button>
-    {open && <div key={open} id={id} role="group" aria-label={open === "model" ? "Model and reasoning" : "Context window"}
+    {open && <div key={open} id={id} role="group" aria-label={open === "model" ? t("Model and reasoning") : t("Context window")}
       className={`absolute left-0 z-40 w-72 max-w-[80vw] space-y-2 rounded-lg border border-line bg-surface p-3 text-xs shadow-lg ${placement === "above" ? "bottom-full mb-1" : "top-full mt-1"}`}>
       {open === "model" ? <>
         <div className="flex gap-1">

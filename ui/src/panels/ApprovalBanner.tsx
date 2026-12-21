@@ -30,7 +30,7 @@ export function ApprovalBanner({
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
           <div>
             <div className="font-semibold text-ink">
-              {t("Approval Required:")} <code className="font-mono text-accent">{approval.tool}</code> ({approval.risk} risk)
+              {t("Approval Required:")} <code className="font-mono text-accent">{approval.tool}</code> ({t("{risk} risk", { risk: approval.risk })})
             </div>
             <div className="mt-0.5 text-xs text-ink-secondary">{approval.reason}</div>
           </div>

@@ -192,7 +192,7 @@ export function SubagentPanel({ runs, activeRunId, onSelectRun, onCancelRun, onO
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-ink">
               <GitBranch className="h-3.5 w-3.5 text-accent" />
-              Run &amp; Subagent Tree
+              {t("Run & Subagent Tree")}
             </span>
             <div className="flex items-center gap-1.5 font-mono text-[11px]">
               {runningChildCount > 0 && (

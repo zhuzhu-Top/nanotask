@@ -653,7 +653,7 @@ export function TerminalPanel({
                     ? "bg-ink-muted"
                     : "bg-bad"
               }`}
-              title={`Status: ${activeEntry.status}`}
+              title={tr("Status: {status}", { status: tr(activeEntry.status) })}
             />
           )}
         </div>
@@ -677,7 +677,7 @@ export function TerminalPanel({
               type="button"
               disabled={creating}
               onClick={() => void createNewTerminal(spawnHostId)}
-              title={`Open interactive terminal on ${spawnHostId}`}
+              title={tr("Open interactive terminal on {host}", { host: spawnHostId })}
               className="inline-flex items-center gap-1 border-l border-line px-2 py-1 font-medium text-ink hover:bg-surface-hover disabled:opacity-50"
             >
               <Plus className="h-3.5 w-3.5 text-accent" />
@@ -717,10 +717,10 @@ export function TerminalPanel({
               onClick={() => void killOrDelete(activeEntry.terminal_id)}
               title={
                 activeEntry.kind === "pty"
-                  ? "Kill & close terminal"
+                  ? tr("Kill & close terminal")
                   : activeEntry.status === "running"
-                    ? "Stop running task"
-                    : "Dismiss finished task"
+                    ? tr("Stop running task")
+                    : tr("Dismiss finished task")
               }
               className="rounded-md p-1 text-ink-muted hover:bg-surface-hover hover:text-bad"
             >
@@ -731,7 +731,7 @@ export function TerminalPanel({
             <button
               type="button"
               onClick={onToggleMaximize}
-              title={maximized ? "Restore panel height" : "Maximize terminal"}
+              title={maximized ? tr("Restore panel height") : tr("Maximize terminal")}
               className="rounded-md p-1 text-ink-muted hover:bg-surface-hover hover:text-ink"
             >
               {maximized ? (
@@ -773,7 +773,7 @@ export function TerminalPanel({
           {!activeEntry && (
             <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-xs text-ink-muted">
               <Terminal className="h-5 w-5 opacity-50" />
-              <span>Pick Local or any SSH device above and click &quot;+ New&quot;</span>
+              <span>{tr("Pick Local or any SSH device above and click + New")}</span>
             </div>
           )}
 
@@ -825,8 +825,8 @@ export function TerminalPanel({
           {activeEntry?.read_only && (
             <div className="flex shrink-0 items-center justify-between border-t border-line bg-sidebar px-3 py-1 text-[11px] text-ink-muted">
               <span>
-                Agent task output (read-only)
-                {activeEntry.exit_code !== null && ` · exit ${activeEntry.exit_code}`}
+                {tr("Agent task output (read-only)")}
+                {activeEntry.exit_code !== null && ` · ${tr("exit {code}", { code: activeEntry.exit_code })}`}
               </span>
               <div className="flex items-center gap-1.5">
                 {activeEntry.status === "running" && activeEntry.kind === "agent_bg" ? (
@@ -857,7 +857,7 @@ export function TerminalPanel({
             {/* 1. Interactive Local & SSH Shells */}
             <div>
               <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                Shells ({ptyEntries.length})
+                {tr("Shells ({n})", { n: ptyEntries.length })}
               </div>
               {ptyEntries.length === 0 ? (
                 <div className="px-2 py-1 text-[11px] text-ink-muted">{tr("No open shells")}</div>
@@ -912,7 +912,7 @@ export function TerminalPanel({
             {/* 2. Currently Running Background / Agent Tasks ONLY */}
             <div>
               <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                Running Tasks ({runningTasks.length})
+                {tr("Running Tasks ({n})", { n: runningTasks.length })}
               </div>
               {runningTasks.length === 0 ? (
                 <div className="px-2 py-1 text-[11px] text-ink-muted">{tr("No active background jobs")}</div>
@@ -972,7 +972,7 @@ export function TerminalPanel({
                     ) : (
                       <ChevronRight className="h-3 w-3" />
                     )}
-                    History ({finishedTasks.length})
+                    {tr("History ({n})", { n: finishedTasks.length })}
                   </button>
                   <button
                     type="button"

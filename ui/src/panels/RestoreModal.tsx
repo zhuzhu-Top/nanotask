@@ -121,7 +121,7 @@ export function RestoreModal({
               <span>{t("Target Checkpoint (before this prompt)")}</span>
               {backend && (
                 <span className="rounded bg-codebg px-2 py-0.5 font-mono text-[11px] text-accent">
-                  {backend === "git" ? "Git Shadow Index" : "Non-Git CAS Snapshot"}
+                  {backend === "git" ? t("Git Shadow Index") : t("Non-Git CAS Snapshot")}
                 </span>
               )}
             </div>
@@ -131,7 +131,7 @@ export function RestoreModal({
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-ink-muted">
               <span className="flex items-center gap-1.5">
-                <FileDiff className="h-3.5 w-3.5" /> Workspace File Impact ({files.length})
+                <FileDiff className="h-3.5 w-3.5" /> {t("Workspace File Impact ({n})", { n: files.length })}
               </span>
               <span className="font-normal normal-case text-ink-muted">
                 {t("Auto safety snapshot taken before restore (Undoable)")}
@@ -221,8 +221,8 @@ export function RestoreModal({
                   )}
                 </span>
                 <div>
-                  <div className="font-semibold text-ink">{opt.title}</div>
-                  <div className="mt-0.5 text-xs text-ink-muted">{opt.desc}</div>
+                  <div className="font-semibold text-ink">{t(opt.title)}</div>
+                  <div className="mt-0.5 text-xs text-ink-muted">{t(opt.desc)}</div>
                 </div>
               </button>
             ))}
@@ -251,7 +251,7 @@ export function RestoreModal({
             className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-50"
           >
             <RotateCcw className="h-4 w-4" />
-            {applying ? "Restoring..." : "Confirm Restore"}
+            {applying ? t("Restoring...") : t("Confirm Restore")}
           </button>
         </div>
       </div>

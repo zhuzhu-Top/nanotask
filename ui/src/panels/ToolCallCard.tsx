@@ -68,11 +68,11 @@ function CopyButton({ label, text }: { label: string; text: string }) {
       <button type="button" className="inline-flex items-center gap-1 rounded-md border border-line px-2 py-1 text-xs text-accent hover:bg-accent-soft" onClick={async () => {
         try {
           await navigator.clipboard.writeText(text);
-          setMessage("Copied");
+          setMessage(t("Copied"));
         } catch {
-          setMessage("Copy unavailable");
+          setMessage(t("Copy unavailable"));
         }
-      }}><Copy className="h-3 w-3" />{label}</button>
+      }}><Copy className="h-3 w-3" />{t(label)}</button>
       <span role="status" className="text-xs text-ink-muted">{message}</span>
     </span>
   );

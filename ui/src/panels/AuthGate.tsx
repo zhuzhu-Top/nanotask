@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { KeyRound, Sparkles } from "lucide-react";
-import { t } from "../i18n";
+import { t, useLocale } from "../i18n";
 
 interface Props {
   initialToken: string;
@@ -9,6 +9,7 @@ interface Props {
 }
 
 export function AuthGate({ initialToken, error, onConnect }: Props) {
+  useLocale();
   const [draft, setDraft] = useState(initialToken);
   const [checking, setChecking] = useState(false);
   const [localError, setLocalError] = useState<string | null>(error);
@@ -16,7 +17,7 @@ export function AuthGate({ initialToken, error, onConnect }: Props) {
   const submit = async () => {
     const cleaned = draft.trim();
     if (!cleaned) {
-      setLocalError("Please paste the Bearer token printed by `nanotask ui`.");
+      setLocalError(t("Please paste the Bearer token printed by `nanotask ui`."));
       return;
     }
     setChecking(true);
@@ -70,7 +71,7 @@ export function AuthGate({ initialToken, error, onConnect }: Props) {
           onClick={() => void submit()}
           className="w-full rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-accent-ink transition hover:bg-accent-hover disabled:opacity-50"
         >
-          {checking ? "Verifying token..." : "Connect"}
+          {checking ? t("Verifying token...") : t("Connect")}
         </button>
       </div>
     </div>

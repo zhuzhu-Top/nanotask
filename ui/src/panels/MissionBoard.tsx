@@ -303,7 +303,7 @@ export function MissionPanel({ mission, runId, turn, status }: PanelProps) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Compass className="h-5 w-5 text-accent" />
-              <h2 className="text-base font-semibold text-ink">Mission Control &amp; Dynamic Plan</h2>
+              <h2 className="text-base font-semibold text-ink">{t("Mission Control & Dynamic Plan")}</h2>
             </div>
             <div className="flex items-center gap-2 font-mono text-xs text-ink-muted">
               {runId && <span>{runId}</span>}

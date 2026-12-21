@@ -103,7 +103,7 @@ export function HostSwitcher({
       <div className="flex items-center justify-between px-2">
         <div>
           <div className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
-            Devices &amp; Workspaces
+            {t("Devices & Workspaces")}
           </div>
           <div className="text-[10px] text-ink-muted">
             {t("AI can use all devices in any session")}
@@ -119,7 +119,7 @@ export function HostSwitcher({
           className="inline-flex items-center gap-1 rounded-md bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink"
         >
           {addingSSH ? <X className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
-          {addingSSH ? "Close" : "SSH"}
+          {addingSSH ? t("Close") : "SSH"}
         </button>
       </div>
 
@@ -179,7 +179,7 @@ export function HostSwitcher({
               onClick={submitAddSSH}
               className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-40"
             >
-              <Plug className="h-3 w-3" /> Add &amp; Connect
+              <Plug className="h-3 w-3" /> {t("Add & Connect")}
             </button>
           </div>
         </div>
@@ -239,7 +239,7 @@ export function HostSwitcher({
                 )}
                 <button
                   type="button"
-                  title={isSSH ? "Edit SSH connection & workspace" : "Edit workspace path"}
+                  title={isSSH ? t("Edit SSH connection & workspace") : t("Edit workspace path")}
                   onClick={() => startEdit(h)}
                   className="rounded-md p-1 text-ink-muted hover:bg-surface hover:text-ink"
                 >
@@ -296,8 +296,8 @@ export function HostSwitcher({
                       }}
                       placeholder={
                         h.has_password
-                          ? "New password (leave blank to keep saved)"
-                          : "Password (blank = passwordless / key)"
+                          ? t("New password (leave blank to keep saved)")
+                          : t("Password (blank = passwordless / key)")
                       }
                       className="w-full rounded-lg border border-line bg-canvas px-2 py-1 text-[11px] text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
                     />
@@ -364,7 +364,7 @@ export function HostSwitcher({
                       }}
                       className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-accent-ink hover:bg-accent-hover"
                     >
-                      <Check className="h-3.5 w-3.5" /> {isSSH ? "Save & Test" : "Apply"}
+                      <Check className="h-3.5 w-3.5" /> {isSSH ? t("Save & Test") : t("Apply")}
                     </button>
                   </div>
                 </div>

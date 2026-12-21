@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { ensureLanguageLoaded, highlightCodeSync } from "../theme/highlighter";
 import { MarkdownView } from "./MarkdownView";
-import { t } from "../i18n";
+import { t, useLocale } from "../i18n";
 
 type ViewMode = "source" | "preview";
 const MARKDOWN_MODE_KEY = "nanotask.markdownFileMode";
@@ -70,6 +70,7 @@ export function FileViewerPanel({
   onFileSaved,
   onOpenChanges,
 }: Props) {
+  useLocale();
   const [file, setFile] = useState<FilePayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -173,7 +174,7 @@ export function FileViewerPanel({
       }
       setFile({ ...file, content: draft });
       setEditing(false);
-      setSaveToast("Saved");
+      setSaveToast(t("Saved"));
       window.setTimeout(() => setSaveToast(""), 1800);
       onFileSaved();
     } catch (err) {
@@ -252,8 +253,7 @@ export function FileViewerPanel({
           <FileCode className="mx-auto h-8 w-8 text-accent" />
           <div className="text-base font-semibold text-ink">{t("Workspace File Viewer & Editor")}</div>
           <p className="text-sm text-ink-muted">
-            Select any file from the left tree (Local or SSH) to view with Shiki highlighting, quote
-            line ranges to AI, or quick-edit and save.
+            {t("Select any file from the left tree (Local or SSH) to view with Shiki highlighting, quote line ranges to AI, or quick-edit and save.")}
           </p>
         </div>
       </div>
@@ -290,7 +290,7 @@ export function FileViewerPanel({
                   onClick={() => switchMode(option)}
                   className={`rounded-md px-2 py-1 font-medium ${mode === option ? "bg-accent-soft text-accent" : "text-ink-secondary hover:bg-surface-hover"}`}
                 >
-                  {option === "source" ? "Source" : "Preview"}
+                  {option === "source" ? t("Source") : t("Preview")}
                 </button>
               ))}
             </div>
@@ -303,8 +303,10 @@ export function FileViewerPanel({
             >
               <MessageSquareQuote className="h-3.5 w-3.5" />
               {rangeMin !== null
-                ? `Ask AI (@L${rangeMin}${rangeMax && rangeMax !== rangeMin ? `-L${rangeMax}` : ""})`
-                : "Quote to AI"}
+                ? t("Ask AI (@L{range})", {
+                    range: `${rangeMin}${rangeMax && rangeMax !== rangeMin ? `-L${rangeMax}` : ""}`,
+                  })
+                : t("Quote to AI")}
             </button>
           )}
           {!loading && !editing && file && !file.is_binary && (
@@ -351,7 +353,7 @@ export function FileViewerPanel({
                 onClick={() => void saveEdit()}
                 className="inline-flex items-center gap-1 rounded-lg bg-accent px-3 py-1.5 font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-50"
               >
-                <Save className="h-3.5 w-3.5" /> {saving ? "Saving..." : preview ? "Save" : "Save (Ctrl+S)"}
+                <Save className="h-3.5 w-3.5" /> {saving ? t("Saving...") : preview ? t("Save") : t("Save (Ctrl+S)")}
               </button>
               <button
                 type="button"
@@ -378,7 +380,9 @@ export function FileViewerPanel({
 
       {!loading && file?.is_binary && (
         <div className="p-6 text-sm text-ink-muted">
-          Binary file ({file.size.toLocaleString()} bytes) cannot be rendered as UTF-8 text.
+          {t("Binary file ({size} bytes) cannot be rendered as UTF-8 text.", {
+            size: file.size.toLocaleString(),
+          })}
         </div>
       )}
 
@@ -425,8 +429,9 @@ export function FileViewerPanel({
                 className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-accent/50 bg-surface/95 px-3.5 py-1.5 text-xs font-semibold text-accent shadow-lg backdrop-blur-xs transition hover:bg-accent hover:text-accent-ink"
               >
                 <MessageSquareQuote className="h-3.5 w-3.5" />
-                Add to Chat (@L{rangeMin}
-                {rangeMax !== rangeMin ? `-L${rangeMax}` : ""} · Ctrl+L)
+                {t("Add to Chat (@L{range} · Ctrl+L)", {
+                  range: `${rangeMin}${rangeMax !== rangeMin ? `-L${rangeMax}` : ""}`,
+                })}
               </button>
             </div>
           )}

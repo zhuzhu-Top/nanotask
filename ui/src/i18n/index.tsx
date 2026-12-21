@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import {
   DEFAULT_LOCALE,
   LOCALES,
@@ -9,6 +10,7 @@ export { LOCALES };
 export type { LocaleId };
 
 const STORAGE_KEY = "nanotask_v2_locale";
+const listeners = new Set<() => void>();
 
 function loadLocale(): LocaleId {
   try {
@@ -26,8 +28,19 @@ export function getLocale(): LocaleId {
   return currentLocale;
 }
 
-/** Apply locale to document + persistence, then reload so all UI text re-renders. */
+export function subscribeLocale(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/** Subscribe a React component to locale changes so switching languages re-renders in-place. */
+export function useLocale(): LocaleId {
+  return useSyncExternalStore(subscribeLocale, getLocale, getLocale);
+}
+
+/** Apply locale to document + persistence and notify subscribers without reloading the page. */
 export function setLocale(locale: LocaleId): void {
+  if (currentLocale === locale) return;
   currentLocale = locale;
   try {
     window.localStorage.setItem(STORAGE_KEY, locale);
@@ -35,11 +48,14 @@ export function setLocale(locale: LocaleId): void {
     // ignore storage errors
   }
   document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
-  window.location.reload();
+  for (const listener of listeners) {
+    listener();
+  }
 }
 
 /** Initialize document.lang from stored locale (called once at startup). */
 export function initLocale(): void {
+  currentLocale = loadLocale();
   document.documentElement.lang = currentLocale === "zh" ? "zh-CN" : "en";
 }
 

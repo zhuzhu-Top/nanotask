@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { LOCALES, getLocale, setLocale, t } from "../i18n";
+import { LOCALES, setLocale, t, useLocale } from "../i18n";
 import { ContextWindowPresets } from "./QuickModelBar";
 import {
   BookOpen,
@@ -79,7 +79,7 @@ export function SettingsModal({
   onToggleSkill,
   onUpdatePolicy,
 }: Props) {
-  const locale = getLocale();
+  const locale = useLocale();
   const [tab, setTab] = useState<SettingsTab>("provider");
   const p = settings.provider;
 
@@ -236,12 +236,12 @@ export function SettingsModal({
                   {p.healthy ? (
                     <span className="flex items-center gap-1 text-ok">
                       <CheckCircle2 className="h-3.5 w-3.5" />
-                      Online ({p.available_models.length} models advertised)
+                      {t("Online ({n} models advertised)", { n: p.available_models.length })}
                     </span>
                   ) : (
                     <span className="flex items-center gap-1 text-warn">
                       <XCircle className="h-3.5 w-3.5" />
-                      {p.last_error || "Not verified yet — click Test / Models"}
+                      {p.last_error || t("Not verified yet — click Test / Models")}
                     </span>
                   )}
                 </div>
@@ -302,7 +302,7 @@ export function SettingsModal({
 
               <div className="space-y-1.5">
                 <label className="font-medium text-ink-secondary">
-                  {t("API Key")} <span className="text-ink-muted">(optional for local CodeBuddy proxy)</span>
+                  {t("API Key")} <span className="text-ink-muted">{t("(optional for local CodeBuddy proxy)")}</span>
                 </label>
                 <input
                   type="password"
@@ -315,7 +315,7 @@ export function SettingsModal({
 
               <div className="space-y-1.5">
                 <label className="font-medium text-ink-secondary">
-                  {t("Global Custom System Instructions")} <span className="text-ink-muted">(injected into Block 0)</span>
+                  {t("Global Custom System Instructions")} <span className="text-ink-muted">{t("(injected into Block 0)")}</span>
                 </label>
                 <textarea
                   rows={3}
@@ -361,8 +361,7 @@ export function SettingsModal({
           <div className="mt-4 space-y-4 text-sm">
             <div className="flex items-center justify-between">
               <p className="text-xs text-ink-muted">
-                MCP tools use lazy discovery (`discover_dynamic_tools` -&gt; `call_dynamic_tool`) so
-                initial prompt context stays tiny.
+                {t("MCP tools use lazy discovery (`discover_dynamic_tools` -> `call_dynamic_tool`) so initial prompt context stays tiny.")}
               </p>
               <button
                 type="button"
@@ -436,7 +435,7 @@ export function SettingsModal({
                               : "bg-codebg text-ink-muted"
                           }`}
                         >
-                          {srv.health} ({srv.tool_count} tools)
+                          {t(srv.health)} ({t("{n} tools", { n: srv.tool_count })})
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5">
@@ -452,7 +451,7 @@ export function SettingsModal({
                           onClick={() => onUpsertMcp({ ...srv, enabled: !srv.enabled })}
                           className="rounded-md border border-line px-2 py-1 text-ink-secondary hover:bg-surface-hover hover:text-ink"
                         >
-                          {srv.enabled ? "Disable" : "Enable"}
+                          {srv.enabled ? t("Disable") : t("Enable")}
                         </button>
                         <button
                           type="button"
@@ -481,7 +480,7 @@ export function SettingsModal({
                         ))}
                         {srv.tools.length > 12 && (
                           <span className="text-[10px] text-ink-muted">
-                            +{srv.tools.length - 12} more
+                            {t("+{n} more", { n: srv.tools.length - 12 })}
                           </span>
                         )}
                       </div>
@@ -551,9 +550,7 @@ export function SettingsModal({
         {tab === "skills" && (
           <div className="mt-4 space-y-4 text-sm">
             <p className="text-xs text-ink-muted">
-              Point to any directory containing `SKILL.md` files (e.g. `C:\Users\...\skills`).
-              Enabled skills are searchable via `search_skills`/`load_skill`; Preloaded skills are
-              pinned directly into Block 0.
+              {t("Point to any directory containing `SKILL.md` files (e.g. `C:\\Users\\...\\skills`). Enabled skills are searchable via `search_skills`/`load_skill`; Preloaded skills are pinned directly into Block 0.")}
             </p>
 
             <div className="flex gap-2">
@@ -585,7 +582,7 @@ export function SettingsModal({
             {settings.skill_paths.length > 0 && (
               <div className="space-y-1">
                 <div className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
-                  Registered Directories ({settings.skill_paths.length})
+                  {t("Registered Directories ({n})", { n: settings.skill_paths.length })}
                 </div>
                 {settings.skill_paths.map((sp) => (
                   <div
@@ -607,7 +604,7 @@ export function SettingsModal({
 
             <div className="space-y-2">
               <div className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
-                Discovered Skills ({settings.skills.length})
+                {t("Discovered Skills ({n})", { n: settings.skills.length })}
               </div>
               {settings.skills.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-line-strong p-5 text-center text-xs text-ink-muted">
@@ -783,9 +780,8 @@ export function SettingsModal({
                 <span>
                   <span className="font-medium">{t("Enable NanoTask Self-Dev Tools")}</span>
                   <span className="block text-xs text-ink-muted">
-                    Off by default. Turn on when developing NanoTask itself to load Canary boot
-                    verification, cross-platform mypy/codegen gates, and{" "}
-                    <code className="font-mono">selfdev_reload</code>. Universal{" "}
+                    {t("Off by default. Turn on when developing NanoTask itself to load Canary boot verification, cross-platform mypy/codegen gates, and")}{" "}
+                    <code className="font-mono">selfdev_reload</code>. {t("Universal")}{" "}
                     <code className="font-mono">{t("worktree")}</code> {t("remains available in any Git repo.")}
                   </span>
                 </span>
@@ -931,7 +927,7 @@ export function SettingsModal({
                 >
                   {(Object.keys(DENSITY_SCALE) as FontDensity[]).map((k) => (
                     <option key={k} value={k}>
-                      {DENSITY_SCALE[k].label}
+                      {t(DENSITY_SCALE[k].label)}
                     </option>
                   ))}
                 </select>
@@ -951,7 +947,7 @@ export function SettingsModal({
                 >
                   {(Object.keys(READ_WIDTH_MAP) as ReadWidthPreset[]).map((k) => (
                     <option key={k} value={k}>
-                      {READ_WIDTH_MAP[k].label}
+                      {t(READ_WIDTH_MAP[k].label)}
                     </option>
                   ))}
                 </select>

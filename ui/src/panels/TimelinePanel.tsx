@@ -189,7 +189,7 @@ export function TimelinePanel({
         id: "builtin_changes",
         kind: "changes",
         label: "@GitChanges",
-        subtitle: "Attach current workspace Git diff",
+        subtitle: t("Attach current workspace Git diff"),
       });
     }
     setMentionItems(builtins);
@@ -517,7 +517,7 @@ export function TimelinePanel({
                       : "border-line bg-canvas text-ink-muted hover:text-ink"
                   }`}
                 >
-                  {compactTools ? "View: Phase Focus" : "View: Detailed"}
+                  {compactTools ? t("View: Phase Focus") : t("View: Detailed")}
                 </button>
               </div>
               {showSystemPrompt && (
@@ -547,19 +547,19 @@ export function TimelinePanel({
               <Terminal className="mx-auto h-8 w-8 text-accent" />
               <h2 className="mt-3 text-lg font-semibold text-ink">{t("NanoTask V2 Ready")}</h2>
               <p className="mt-2 text-sm leading-relaxed text-ink-secondary">
-                Target:{" "}
+                {t("Target:")}{" "}
                 <code className="rounded bg-codebg px-1.5 py-0.5 font-mono text-accent">
                   {activeHostId}
                 </code>{" "}
-                · Model:{" "}
+                · {t("Model:")}{" "}
                 <code className="rounded bg-codebg px-1.5 py-0.5 font-mono text-ok">
                   {modelName}
                 </code>
               </p>
               <p className="mt-2 text-xs text-ink-muted">
-                {t("Drag files/folders here, type")} <code className="font-mono text-accent">@</code> to
-                reference files, select code + <code className="font-mono">Ctrl+L</code>, or{" "}
-                <code className="font-mono">Ctrl+V</code> {t("paste screenshots directly.")}
+                {t("Drag files/folders here, type")} <code className="font-mono text-accent">@</code>{" "}
+                {t("to reference files, select code +")} <code className="font-mono">Ctrl+L</code>
+                {t(", or")} <code className="font-mono">Ctrl+V</code> {t("paste screenshots directly.")}
               </p>
             </div>
           )}
@@ -569,7 +569,9 @@ export function TimelinePanel({
             const liveCalls = run.status === "running" ? run.tool_calls.filter((tc) => tc.status === "running") : [];
             const liveDisplays = liveCalls.map((tc) => ({ tc, display: describeTool(tc.name, tc.arguments) }));
             const currentActivity = liveDisplays[0]?.display.activity;
-            const executionLabel = currentActivity && `Executing · ${currentActivity}…${liveDisplays.length > 1 ? ` (+${liveDisplays.length - 1} more)` : ""}`;
+            const executionLabel = currentActivity
+              ? `${t("Executing · {activity}…", { activity: currentActivity })}${liveDisplays.length > 1 ? t(" (+{n} more)", { n: liveDisplays.length - 1 }) : ""}`
+              : "";
             return <div key={run.run_id} className="space-y-4">
               {(() => {
                 const blocks: Array<
@@ -612,14 +614,16 @@ export function TimelinePanel({
                               <ChevronRight className="h-3.5 w-3.5 shrink-0" />
                             )}
                             <span className="font-medium text-ink">
-                              {blk.entries.length} tool {blk.entries.length === 1 ? "step" : "steps"}
+                              {t(blk.entries.length === 1 ? "{n} tool step" : "{n} tool steps", {
+                                n: blk.entries.length,
+                              })}
                             </span>
                             <span className="truncate font-mono text-[11px] text-ink-muted">
                               ({names})
                             </span>
                           </span>
                           <span className="font-mono text-[11px] text-ink-muted">
-                            {isOpen ? "Hide" : "Expand"}
+                            {isOpen ? t("Hide") : t("Expand")}
                           </span>
                         </button>
                         {isOpen &&
@@ -676,7 +680,7 @@ export function TimelinePanel({
                         ) : (
                           <Bot className="h-4 w-4 text-ok" />
                         )}
-                        {entry.kind === "steer.received" ? "Live Steer" : isUser ? "You" : "Assistant"}
+                        {entry.kind === "steer.received" ? t("Live Steer") : isUser ? t("You") : t("Assistant")}
                       </span>
                       <span className="flex items-center gap-2 font-mono text-[11px]">
                         {isUser &&
@@ -700,7 +704,7 @@ export function TimelinePanel({
                             </button>
                           )}
                         <span>
-                          turn {entry.turn} · #{entry.seq}
+                          {t("turn {n}", { n: entry.turn })} · #{entry.seq}
                         </span>
                       </span>
                     </div>
@@ -749,7 +753,7 @@ export function TimelinePanel({
                   <div className="mb-2 flex items-center justify-between text-xs text-accent">
                     <span className="flex items-center gap-2">
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      Streaming response… {elapsedSec > 0 ? `(${elapsedSec}s)` : ""}
+                      {t("Streaming response…")} {elapsedSec > 0 ? `(${elapsedSec}s)` : ""}
                     </span>
                   </div>
                   <MarkdownView content={run.streaming_text} />
@@ -766,10 +770,17 @@ export function TimelinePanel({
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-accent" />
                     <div className="min-w-0">
                       <div title={executionLabel} className="truncate font-medium text-ink">
-                        {executionLabel || `Thinking (${run.model || modelName} · turn ${Math.max(1, run.turn)})…`}
+                        {executionLabel || t("Thinking ({model} · turn {turn})…", {
+                          model: run.model || modelName,
+                          turn: Math.max(1, run.turn),
+                        })}
                       </div>
                       <div className="font-mono text-[11px] text-ink-muted">
-                        {currentActivity ? `${liveDisplays.length} ${liveDisplays.length === 1 ? "tool" : "tools"} running` : `Waiting for model response · ${elapsedSec}s elapsed`}
+                        {currentActivity
+                          ? t(liveDisplays.length === 1 ? "{n} tool running" : "{n} tools running", {
+                              n: liveDisplays.length,
+                            })
+                          : t("Waiting for model response · {s}s elapsed", { s: elapsedSec })}
                       </div>
                     </div>
                   </div>
@@ -819,7 +830,7 @@ export function TimelinePanel({
           {submitting && !isRunning && (
             <div className="flex items-center gap-2.5 rounded-2xl border border-accent/30 bg-surface/80 px-4 py-3 text-xs text-ink-secondary">
               <Loader2 className="h-4 w-4 shrink-0 animate-spin text-accent" />
-              <span>Sending request to {modelName}… ({elapsedSec}s)</span>
+              <span>{t("Sending request to {model}… ({s}s)", { model: modelName, s: elapsedSec })}</span>
             </div>
           )}
         </div>
@@ -833,7 +844,7 @@ export function TimelinePanel({
             className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-accent/40 bg-surface px-4 py-2 text-xs font-medium text-ink shadow-lg transition hover:bg-accent hover:text-accent-ink"
           >
             <ArrowDown className="h-3.5 w-3.5" />
-            {isRunning ? "Follow live output" : "Jump to latest"}
+            {isRunning ? t("Follow live output") : t("Jump to latest")}
           </button>
         </div>
       )}
@@ -844,7 +855,7 @@ export function TimelinePanel({
           {mentionQuery !== null && mentionItems.length > 0 && (
             <div className="absolute bottom-full left-0 right-0 z-20 mb-2 max-h-60 overflow-y-auto rounded-xl border border-line-strong bg-surface p-1.5 shadow-2xl">
               <div className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
-                Attach Context (@{mentionQuery})
+                {t("Attach Context (@{query})", { query: mentionQuery })}
               </div>
               {mentionItems.map((item, idx) => (
                 <button
@@ -896,8 +907,8 @@ export function TimelinePanel({
                 type="button"
                 title={
                   readOnlyMode
-                    ? "Read-Only / Plan mode (no file edits or shell writes)"
-                    : "Full Agent mode (read, edit, shell enabled)"
+                    ? t("Read-Only / Plan mode (no file edits or shell writes)")
+                    : t("Full Agent mode (read, edit, shell enabled)")
                 }
                 onClick={onToggleReadOnly}
                 className={`rounded-md border px-2 py-0.5 font-medium transition ${
@@ -906,7 +917,7 @@ export function TimelinePanel({
                     : "border-line bg-surface text-ink-secondary hover:text-ink"
                 }`}
               >
-                {readOnlyMode ? "Read-Only" : "Agent"}
+                {readOnlyMode ? t("Read-Only") : t("Agent")}
               </button>
               <button
                 type="button"
