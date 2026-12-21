@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import sys
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -48,6 +49,16 @@ NON_CONCRETE_BASE_NAMES = frozenset({
 })
 
 
+@dataclass(frozen=True, slots=True)
+class _ModuleInfo:
+    code_lines: int
+    classes: tuple[tuple[str, tuple[str, ...]], ...]
+    imports: tuple[tuple[str, tuple[str, ...]], ...]
+    private_imports: tuple[tuple[str, str], ...]
+    platform_attrs: tuple[tuple[str, str], ...]
+    init_forbidden: tuple[str, ...]
+
+
 @lru_cache(maxsize=4)
 def _python_files(directory: Path = ROOT) -> tuple[Path, ...]:
     if not directory.exists():
@@ -55,9 +66,97 @@ def _python_files(directory: Path = ROOT) -> tuple[Path, ...]:
     return tuple(sorted(p for p in directory.rglob("*.py") if "__pycache__" not in p.parts))
 
 
+def _base_name(base: ast.expr) -> str:
+    if isinstance(base, ast.Name):
+        return base.id
+    if isinstance(base, ast.Attribute):
+        return base.attr
+    if isinstance(base, ast.Subscript):
+        if isinstance(base.value, ast.Name):
+            return base.value.id
+        if isinstance(base.value, ast.Attribute):
+            return base.value.attr
+    return ""
+
+
+def _child_stmts(node: ast.stmt) -> list[ast.stmt]:
+    out: list[ast.stmt] = []
+    for attr in ("body", "orelse", "finalbody"):
+        child = getattr(node, attr, None)
+        if isinstance(child, list):
+            out.extend(child)
+    for attr in ("handlers", "cases"):
+        group = getattr(node, attr, None)
+        if isinstance(group, list):
+            for entry in group:
+                out.extend(entry.body)
+    return out
+
+
+def _collect_platform_attrs(tree: ast.AST, source: str) -> tuple[tuple[str, str], ...]:
+    if not ("os.name" in source or "sys.platform" in source or "windll" in source):
+        return ()
+    attrs: list[tuple[str, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            pair = (node.value.id, node.attr)
+            if pair in FORBIDDEN_PLATFORM_ATTRS:
+                attrs.append(pair)
+    return tuple(attrs)
+
+
+def _collect_init_forbidden(path: Path, tree: ast.Module) -> tuple[str, ...]:
+    if path.name != "__init__.py":
+        return ()
+    for node in tree.body:
+        is_doc = isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+        allowed = isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign))
+        if not (allowed or is_doc):
+            return (type(node).__name__,)
+    return ()
+
+
 @lru_cache(maxsize=256)
-def _parse_ast(path: Path) -> ast.Module:
-    return ast.parse(path.read_text(encoding="utf-8"))
+def _inspect_module(path: Path) -> _ModuleInfo:
+    source = path.read_text(encoding="utf-8")
+    code_lines = sum(
+        1 for line in source.splitlines()
+        if (stripped := line.strip()) and not stripped.startswith("#")
+    )
+    tree = ast.parse(source)
+    classes: list[tuple[str, tuple[str, ...]]] = []
+    imports: list[tuple[str, tuple[str, ...]]] = []
+    private_imports: list[tuple[str, str]] = []
+    stack: list[ast.stmt] = list(tree.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.ClassDef):
+            concrete = tuple(
+                name for base in node.bases
+                if (name := _base_name(base)) and name not in NON_CONCRETE_BASE_NAMES
+            )
+            classes.append((node.name, concrete))
+            stack.extend(node.body)
+        elif isinstance(node, ast.Import):
+            imports.extend((alias.name, ()) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = tuple(a.name for a in node.names)
+            imports.append((node.module, names))
+            if node.module.startswith("nanotask"):
+                private_imports.extend(
+                    (node.module, n) for n in names if n.startswith("_") and not n.startswith("__")
+                )
+        else:
+            stack.extend(_child_stmts(node))
+
+    return _ModuleInfo(
+        code_lines=code_lines,
+        classes=tuple(classes),
+        imports=tuple(imports),
+        private_imports=tuple(private_imports),
+        platform_attrs=_collect_platform_attrs(tree, source),
+        init_forbidden=_collect_init_forbidden(path, tree),
+    )
 
 
 def _layer_of(path: Path) -> str | None:
@@ -72,56 +171,16 @@ def _pack_name_of(path: Path) -> str | None:
     return None
 
 
-def _imported_modules(tree: ast.AST) -> list[tuple[str, list[str]]]:
-    results: list[tuple[str, list[str]]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                results.append((alias.name, []))
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            results.append((node.module, [a.name for a in node.names]))
-    return results
-
-
-def _non_empty_code_lines(path: Path) -> int:
-    count = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#"):
-            count += 1
-    return count
-
-
 def test_rule_1_zero_mixins() -> None:
     """Forbid Mixin classes and multi-concrete-base inheritance."""
     offenders: list[str] = []
     for path in _python_files():
-        tree = _parse_ast(path)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ClassDef):
-                continue
-            if "mixin" in node.name.casefold():
-                offenders.append(f"{path.relative_to(ROOT)}: forbidden Mixin class {node.name}")
-            concrete_bases: list[str] = []
-            for base in node.bases:
-                if isinstance(base, ast.Name):
-                    base_name = base.id
-                elif isinstance(base, ast.Attribute):
-                    base_name = base.attr
-                elif isinstance(base, ast.Subscript):
-                    if isinstance(base.value, ast.Name):
-                        base_name = base.value.id
-                    elif isinstance(base.value, ast.Attribute):
-                        base_name = base.value.attr
-                    else:
-                        base_name = ""
-                else:
-                    base_name = ""
-                if base_name and base_name not in NON_CONCRETE_BASE_NAMES:
-                    concrete_bases.append(base_name)
+        for name, concrete_bases in _inspect_module(path).classes:
+            if "mixin" in name.casefold():
+                offenders.append(f"{path.relative_to(ROOT)}: forbidden Mixin class {name}")
             if len(concrete_bases) > 1:
                 offenders.append(
-                    f"{path.relative_to(ROOT)}: class {node.name} inherits multiple concrete bases {concrete_bases}"
+                    f"{path.relative_to(ROOT)}: class {name} inherits multiple concrete bases {list(concrete_bases)}"
                 )
     assert not offenders, "\n".join(offenders)
 
@@ -132,7 +191,7 @@ def test_rule_2_microkernel_budget_and_stdlib_only() -> None:
     assert len(core_files) <= MAX_CORE_FILES, (
         f"nanotask/core/ has {len(core_files)} files (limit {MAX_CORE_FILES})"
     )
-    total_lines = sum(_non_empty_code_lines(p) for p in core_files)
+    total_lines = sum(_inspect_module(p).code_lines for p in core_files)
     assert total_lines <= MAX_CORE_CODE_LINES, (
         f"nanotask/core/ has {total_lines} code lines (limit {MAX_CORE_CODE_LINES})"
     )
@@ -140,8 +199,7 @@ def test_rule_2_microkernel_budget_and_stdlib_only() -> None:
     stdlib = sys.stdlib_module_names
     forbidden: list[str] = []
     for path in core_files:
-        tree = _parse_ast(path)
-        for mod, _ in _imported_modules(tree):
+        for mod, _ in _inspect_module(path).imports:
             top = mod.split(".")[0]
             if top == "nanotask":
                 parts = mod.split(".")
@@ -158,16 +216,12 @@ def test_rule_3_single_platform_boundary() -> None:
     for path in _python_files():
         if _layer_of(path) == "platform":
             continue
-        tree = _parse_ast(path)
-        for mod, _ in _imported_modules(tree):
+        info = _inspect_module(path)
+        for mod, _ in info.imports:
             if mod.split(".")[0] in FORBIDDEN_PLATFORM_MODULES:
                 offenders.append(f"{path.relative_to(ROOT)} imports OS-specific module {mod}")
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-                if (node.value.id, node.attr) in FORBIDDEN_PLATFORM_ATTRS:
-                    offenders.append(
-                        f"{path.relative_to(ROOT)} accesses {node.value.id}.{node.attr} outside platform/"
-                    )
+        for obj, attr in info.platform_attrs:
+            offenders.append(f"{path.relative_to(ROOT)} accesses {obj}.{attr} outside platform/")
     assert not offenders, "\n".join(offenders)
 
 
@@ -180,8 +234,7 @@ def test_rule_4_strict_dag_and_zero_cross_pack_imports() -> None:
             continue
         allowed = ALLOWED_LAYER_IMPORTS.get(src_layer, set())
         src_pack = _pack_name_of(path)
-        tree = _parse_ast(path)
-        for mod, names in _imported_modules(tree):
+        for mod, names in _inspect_module(path).imports:
             if not mod.startswith("nanotask."):
                 continue
             parts = mod.split(".")
@@ -211,13 +264,8 @@ def test_rule_5_init_files_declarative_only() -> None:
     for path in _python_files():
         if path.name != "__init__.py":
             continue
-        tree = _parse_ast(path)
-        for node in tree.body:
-            is_doc = isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
-            allowed = isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign))
-            if not (allowed or is_doc):
-                offenders.append(f"{path.relative_to(ROOT)} contains {type(node).__name__}")
-                break
+        for kind in _inspect_module(path).init_forbidden:
+            offenders.append(f"{path.relative_to(ROOT)} contains {kind}")
     assert not offenders, "\n".join(offenders)
 
 
@@ -225,12 +273,6 @@ def test_rule_6_no_private_cross_module_imports() -> None:
     """Never import private (_name) symbols across nanotask modules."""
     offenders: list[str] = []
     for path in _python_files():
-        tree = _parse_ast(path)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("nanotask"):
-                for alias in node.names:
-                    if alias.name.startswith("_") and not alias.name.startswith("__"):
-                        offenders.append(
-                            f"{path.relative_to(ROOT)} imports private {node.module}.{alias.name}"
-                        )
+        for mod, name in _inspect_module(path).private_imports:
+            offenders.append(f"{path.relative_to(ROOT)} imports private {mod}.{name}")
     assert not offenders, "\n".join(offenders)

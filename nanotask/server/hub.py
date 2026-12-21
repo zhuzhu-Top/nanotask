@@ -114,6 +114,7 @@ class ControlPlaneHub:
         debug_bridge: DebugBridge | None = None,
         harness_factory: HostHarnessFactory | None = None,
         snapshots: WorkspaceSnapshotManager | None = None,
+        reload_grace_seconds: float = 0.35,
     ) -> None:
         self.harness = harness
         self.supervisor = supervisor or RunSupervisor()
@@ -127,6 +128,7 @@ class ControlPlaneHub:
         self.reload_requested: bool = False
         self._reload_trigger: Callable[[], None] | None = None
         self._reload_task: asyncio.Task[None] | None = None
+        self._reload_grace_seconds = max(0.0, reload_grace_seconds)
         self._fork_contexts: dict[str, dict[str, Any]] = {}
         self._harness_factory = harness_factory
         self._host_harnesses: dict[tuple[str, str, bool], Harness] = {}
@@ -1381,7 +1383,7 @@ class ControlPlaneHub:
 
         async def _delayed_shutdown() -> None:
             try:
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(self._reload_grace_seconds)
                 if not self._has_live_runs() and self._reload_trigger is not None:
                     self._reload_trigger()
             finally:

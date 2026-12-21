@@ -108,8 +108,8 @@ async def test_shell_pack_foreground_and_background(tmp_path: Path) -> None:
     pid = started["process_id"]
     assert pid in (await process.execute({"action": "list"}, ctx)).plain_text()
     paged = {"output": ""}
-    for _ in range(25):
-        await asyncio.sleep(0.1)
+    for _ in range(100):
+        await asyncio.sleep(0.02)
         paged = json.loads((await process.execute({"action": "output", "process_id": pid}, ctx)).plain_text())
         if "bg_hi" in paged["output"]:
             break
@@ -290,7 +290,26 @@ async def test_skills_and_mcp_and_subagents_and_git_and_guardrails(tmp_path: Pat
     sub_denied = await sub_reg.tools.get("spawn_subagent").execute({"prompt": "deep", "role": "explore"}, ctx)  # type: ignore[union-attr]
     assert sub_denied.is_error and "depth limit" in sub_denied.plain_text()
 
-    # 4. GitIsoPack (read-only inspection of a real git repo)
+    # 4. GuardrailPack anti-thrash triggers NEED_HUMAN after repeating identical call
+    g_reg = _TestRegistrar()
+    GuardrailPack(max_repeat_actions=3).register(g_reg)
+    g_reg.add_tool(tool(lambda x: f"same:{x}", name="poke"))
+    thrash_provider = ReplayProvider([
+        ProviderResponse(tool_calls=(ToolCall("t1", "poke", {"x": 1}),)),
+        ProviderResponse(tool_calls=(ToolCall("t2", "poke", {"x": 1}),)),
+        ProviderResponse(tool_calls=(ToolCall("t3", "poke", {"x": 1}),)),
+        ProviderResponse(tool_calls=(ToolCall("t4", "poke", {"x": 1}),)),
+    ])
+    g_engine = RunEngine(provider=thrash_provider, tools=g_reg.tools, store=InMemoryStore(), hooks=g_reg.hooks)
+    g_res = await g_engine.run(RunState(messages=[Message.user("keep poking")]))
+    assert g_res.status == RunStatus.NEED_HUMAN
+    assert g_res.outcome == RunOutcome.NEED_HUMAN
+
+
+async def test_git_iso_pack_reads_status_and_diff(tmp_path: Path) -> None:
+    """GitIsoPack read-only inspection of a real git repo."""
+    state = RunState()
+    ctx = ToolContext(run_id=state.run_id, turn=1, call_id="git1", cancel=__import__("nanotask.core").core.CancellationToken(), state=state)
     repo = tmp_path / "repo"
     repo.mkdir()
     lt = LocalTarget(repo)
@@ -308,18 +327,3 @@ async def test_skills_and_mcp_and_subagents_and_git_and_guardrails(tmp_path: Pat
     assert "-v1" in diff_res.plain_text() and "+v2" in diff_res.plain_text()
     assert set(greg.tools.names()) == {"git_status", "git_diff"}
     assert (repo / "f.txt").read_text(encoding="utf-8") == "v2\n"
-
-    # 5. GuardrailPack anti-thrash triggers NEED_HUMAN after repeating identical call
-    g_reg = _TestRegistrar()
-    GuardrailPack(max_repeat_actions=3).register(g_reg)
-    g_reg.add_tool(tool(lambda x: f"same:{x}", name="poke"))
-    thrash_provider = ReplayProvider([
-        ProviderResponse(tool_calls=(ToolCall("t1", "poke", {"x": 1}),)),
-        ProviderResponse(tool_calls=(ToolCall("t2", "poke", {"x": 1}),)),
-        ProviderResponse(tool_calls=(ToolCall("t3", "poke", {"x": 1}),)),
-        ProviderResponse(tool_calls=(ToolCall("t4", "poke", {"x": 1}),)),
-    ])
-    g_engine = RunEngine(provider=thrash_provider, tools=g_reg.tools, store=InMemoryStore(), hooks=g_reg.hooks)
-    g_res = await g_engine.run(RunState(messages=[Message.user("keep poking")]))
-    assert g_res.status == RunStatus.NEED_HUMAN
-    assert g_res.outcome == RunOutcome.NEED_HUMAN

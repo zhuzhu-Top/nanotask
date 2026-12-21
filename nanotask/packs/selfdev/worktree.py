@@ -64,7 +64,7 @@ class SelfDevManager:
 
     def _recover_existing_worktrees(self) -> None:
         """Scan `git worktree list --porcelain` on startup so unmerged `.nanotask/worktrees/*` survive restarts."""
-        if not (self.repo_root / ".git").exists():
+        if not (self.repo_root / ".git").exists() or not self.worktrees_root.is_dir():
             return
         try:
             res = subprocess.run(

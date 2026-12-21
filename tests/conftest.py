@@ -29,7 +29,11 @@ _INTEGRATION_TESTS: set[str] = {
     "test_workspace_tree_file_edit_changes_and_revert",
     "test_process_tree_kill_leaves_no_grandchild_orphan",
     "test_run_command_timeout_and_cancel",
+    "test_local_target_exec_command",
     "test_target_glob_pathnames_and_braces",
+    "test_target_glob_skips_symlinks",
+    "test_shell_pack_foreground_and_background",
+    "test_git_iso_pack_reads_status_and_diff",
 }
 
 

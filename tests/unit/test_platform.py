@@ -199,10 +199,6 @@ async def test_local_target_crud_and_ssh_parsing(tmp_path: Path) -> None:
     await target.delete_path("dir/renamed.txt")
     assert not (await target.stat("dir/renamed.txt")).exists
 
-    cmd_res = await target.exec_command([sys.executable, "-c", "print('ok')"])
-    assert cmd_res.exit_code == 0
-    assert cmd_res.stdout.strip() == "ok"
-
     # SSH config parsing + SSHTarget path guards + daemon launch command
     ssh_cfg = tmp_path / "ssh_config"
     ssh_cfg.write_text(
@@ -240,6 +236,13 @@ Host *
     paths = resolve_app_paths(tmp_path / "custom_home")
     paths.ensure_dirs()
     assert paths.data_dir.is_dir()
+
+
+async def test_local_target_exec_command(tmp_path: Path) -> None:
+    target = LocalTarget(tmp_path)
+    cmd_res = await target.exec_command([sys.executable, "-c", "print('ok')"])
+    assert cmd_res.exit_code == 0
+    assert cmd_res.stdout.strip() == "ok"
 
 
 def _glob_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[LocalTarget, SSHTarget, AsyncMock]:

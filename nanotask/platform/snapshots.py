@@ -172,6 +172,10 @@ class WorkspaceSnapshotManager:
     # -- Git Shadow Index Backend -------------------------------------------
 
     async def _is_git_repo(self, target: ExecutionTarget) -> bool:
+        if isinstance(target, LocalTarget) and not os.environ.get("GIT_DIR"):
+            root = target.sandbox.root
+            if not any((parent / ".git").exists() for parent in (root, *root.parents)):
+                return False
         res = await target.exec_command(["git", "rev-parse", "--is-inside-work-tree"], timeout=8.0)
         return res.exit_code == 0 and res.stdout.strip().lower() == "true"
 

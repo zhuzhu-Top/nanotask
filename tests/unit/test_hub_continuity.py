@@ -307,12 +307,16 @@ async def test_reload_drains_through_durable_finish(tmp_path: Path) -> None:
         ProviderResponse(tool_calls=(ToolCall("reload", "ask_reload"),)),
         ProviderResponse(text="complete summary"),
     ])).build()
-    hub = ControlPlaneHub(harness=harness, harness_factory=lambda _host, _workspace, _read_only: harness)
+    hub = ControlPlaneHub(
+        harness=harness,
+        harness_factory=lambda _host, _workspace, _read_only: harness,
+        reload_grace_seconds=0.05,
+    )
     hub.set_reload_trigger(reloaded.set)
     try:
         started = await hub.handle_command(cmd("cmd.run.start", prompt="upgrade"))
         await asyncio.wait_for(requested.wait(), timeout=3)
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.08)
         assert not reloaded.is_set()
         proceed.set()
         await asyncio.wait_for(reloaded.wait(), timeout=3)

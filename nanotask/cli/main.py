@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import json
 import os
 import sys
@@ -310,13 +311,10 @@ def doctor(
     """Diagnose platform paths, optional extras, SSH config discovery, database, and provider health."""
     paths = resolve_app_paths()
     hosts = HostRegistry()
-    extras: dict[str, bool] = {}
-    for mod in ("aiohttp", "mcp", "keyring"):
-        try:
-            __import__(mod)
-            extras[mod] = True
-        except ImportError:
-            extras[mod] = False
+    extras: dict[str, bool] = {
+        mod: importlib.util.find_spec(mod) is not None
+        for mod in ("aiohttp", "mcp", "keyring")
+    }
 
     provider_probe: dict[str, Any] | None = None
     if probe:

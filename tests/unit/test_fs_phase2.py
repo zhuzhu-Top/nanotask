@@ -122,7 +122,7 @@ async def test_preflight_rejects_symlink_escape(tmp_path: Path) -> None:
     assert not (workspace / "created.txt").exists()
 
 
-@pytest.mark.parametrize("force_fallback", [False, True])
+@pytest.mark.parametrize("force_fallback", [pytest.param(False, marks=pytest.mark.integration), True])
 async def test_grep_root_glob_and_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force_fallback: bool) -> None:
     if not force_fallback and not shutil.which("rg"):
         pytest.skip("ripgrep is not installed")
@@ -171,7 +171,10 @@ async def test_search_tools_accept_path_and_grep_accepts_single_file(tmp_path: P
     assert (await glob.execute({"pattern": "*.txt", "root": "missing", "path": "sub"}, ctx)).plain_text() == "sub/a.txt"
 
 
-async def test_grep_does_not_search_outside_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("python_fallback", [pytest.param(False, marks=pytest.mark.integration), True])
+async def test_grep_does_not_search_outside_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, python_fallback: bool,
+) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     outside = tmp_path / "outside.txt"
@@ -179,10 +182,10 @@ async def test_grep_does_not_search_outside_workspace(tmp_path: Path, monkeypatc
     _symlink(workspace / "outside.txt", outside)
     _symlink(workspace / "outside-dir", tmp_path)
     target = LocalTarget(workspace, allow_outside_read=True)
+    if python_fallback:
+        monkeypatch.setattr(target, "exec_command", AsyncMock(side_effect=FileNotFoundError("rg")))
     with pytest.raises(SandboxViolationError):
         await grep_target(target, "not in workspace", root="outside-dir")
-    assert await grep_target(target, "not in workspace") == "(no matches)"
-    monkeypatch.setattr(target, "exec_command", AsyncMock(side_effect=FileNotFoundError("rg")))
     assert await grep_target(target, "not in workspace") == "(no matches)"
 
 
@@ -253,7 +256,7 @@ async def test_ssh_targets_share_endpoint_capacity(monkeypatch: pytest.MonkeyPat
     assert launched == 4
 
 
-@pytest.mark.parametrize("python_fallback", [False, True])
+@pytest.mark.parametrize("python_fallback", [pytest.param(False, marks=pytest.mark.integration), True])
 async def test_grep_prunes_noise_unless_explicitly_requested(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, python_fallback: bool,
 ) -> None:

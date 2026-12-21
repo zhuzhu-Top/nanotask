@@ -110,20 +110,26 @@ class HTTPTransport:
         self.backoff_base = max(0.0, backoff_base)
         self.backoff_max = max(0.0, backoff_max)
         self.redactor = SecretRedactor(known_secrets=secrets_to_redact)
+        self._timeout = timeout
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout),
-            verify=_default_ssl_context(),
-        )
+        self._client: httpx.AsyncClient | None = client
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self._timeout),
+                verify=_default_ssl_context(),
+            )
+        return self._client
 
     async def close(self) -> None:
-        if self._owns_client:
+        if self._owns_client and self._client is not None:
             await self._client.aclose()
 
     async def get_json(self, path: str, *, timeout: float = 10.0) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         try:
-            resp = await self._client.get(url, headers=self.headers, timeout=timeout)
+            resp = await self._get_client().get(url, headers=self.headers, timeout=timeout)
         except httpx.RequestError as exc:
             raise ProviderTransportError(self.redactor.redact_text(str(exc)), retryable=True) from exc
         self._raise_for_status(resp.status_code, resp.text)
@@ -147,7 +153,7 @@ class HTTPTransport:
                 cancel.raise_if_cancelled()
             emitted_any = False
             try:
-                async with self._client.stream("POST", url, headers=self.headers, json=payload) as resp:
+                async with self._get_client().stream("POST", url, headers=self.headers, json=payload) as resp:
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")
                         self._raise_for_status(resp.status_code, body)

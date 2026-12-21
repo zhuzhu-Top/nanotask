@@ -250,7 +250,7 @@ async def test_conditional_tool_mounting_and_opt_in_selfdev_toggle(tmp_path: Pat
     non_git = tmp_path / "plain_folder"
     non_git.mkdir()
     git_ws = tmp_path / "git_folder"
-    _init_temp_git_repo(git_ws)
+    (git_ws / ".git").mkdir(parents=True)
 
     # 1. Non-Git, single-host workspace -> NO worktree, NO selfdev_reload, NO host_*
     db1 = tmp_path / "db1.sqlite"
