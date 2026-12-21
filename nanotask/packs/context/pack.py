@@ -78,11 +78,11 @@ class ContextPack:
         *,
         artifacts_dir: str | Path | None = None,
         context_window_tokens: int = 128_000,
-        soft_clear_ratio: float = 0.65,
-        hard_handoff_ratio: float = 0.82,
-        offload_threshold_chars: int = 12_000,
-        media_retention_turns: int = 3,
-        tail_turns: int = 3,
+        soft_clear_ratio: float = 0.72,
+        hard_handoff_ratio: float = 0.86,
+        offload_threshold_chars: int = 40_000,
+        media_retention_turns: int = 4,
+        tail_turns: int = 6,
         extra_slots: Sequence[str] = (),
         allow_self_manage: bool = True,
         compaction_provider: Provider | None = None,
@@ -131,8 +131,9 @@ class ContextPack:
                 "Update the Living Mission Board (goal, dynamic phases, verified discoveries with evidence, "
                 "ruled-out dead ends, open questions, replan_reason). Fill in each completed phase's outcome "
                 "with its conclusion. A fold_summary or new verified discoveries can fill omitted outcomes. "
-                "Set fold_completed_phase=True when "
-                "finishing a phase to cleanly archive & fold earlier exploratory turns while keeping full findings."
+                "Keep fold_completed_phase=False while context occupancy is low (< 40%) so recent working "
+                "context and KV prompt cache stay intact; set fold_completed_phase=True only when context "
+                "grows large or an exploratory phase left bulky obsolete outputs to archive."
             ),
         )
         async def mission_update(
@@ -176,12 +177,13 @@ class ContextPack:
             folded = False
             if fold_completed_phase:
                 before = ctx.state.messages
+                phase_tail_turns = min(self.assembler.tail_turns, max(1, ctx.turn - 1))
                 after = build_structured_handoff(
                     before,
                     pinned_facts=ctx.state.pinned_facts,
                     extra_slots=extra_slots,
                     custom_summary=fold_summary or replan_reason,
-                    tail_turns=1,
+                    tail_turns=phase_tail_turns,
                     mission=ledger,
                     artifacts_dir=artifacts_dir,
                     run_id=ctx.run_id,

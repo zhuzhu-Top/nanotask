@@ -270,3 +270,55 @@ async def test_stagnation_nudge_reminds_without_aborting() -> None:
     dec = await hook.before_model(state, ctx)
     assert dec.action.value == "allow"
     assert any("Progress Check" in line for line in ctx.ephemeral_tail)
+
+
+async def test_richer_context_defaults_keep_working_memory_and_multi_turn_tail(tmp_path: Path) -> None:
+    from nanotask.packs.context import ContextPack
+
+    pack = ContextPack(artifacts_dir=tmp_path)
+    assert pack.offload_threshold_chars == 40_000
+    assert pack.assembler.soft_clear_ratio == 0.72
+    assert pack.assembler.hard_handoff_ratio == 0.86
+    assert pack.assembler.tail_turns == 6
+
+    reg = ToolRegistry()
+    hooks: list[Any] = []
+
+    class _Reg:
+        def add_tool(self, t: Any) -> None:
+            reg.register(t)
+
+        def add_hook(self, h: Any) -> None:
+            hooks.append(h)
+
+        def add_verifier(self, _v: Any) -> None:
+            pass
+
+        def set_context_assembler(self, _a: Any) -> None:
+            pass
+
+        def on_close(self, _cb: Any) -> None:
+            pass
+
+    pack.register(_Reg())  # type: ignore[arg-type]
+    offload_hook = hooks[1]
+    state = RunState(run_id="r_rich", thread_id="t_rich", messages=[
+        Message.user("goal", pinned=True),
+        *(Message.assistant(f"step {t}", turn=t) for t in range(1, 10)),
+    ])
+    medium_res = ToolResult.ok("X" * 30_000, call_id="c_med", name="read")
+    dec = await offload_hook.after_tool(state, ToolCall("c_med", "read"), medium_res)
+    assert dec.action.value == "allow"
+
+    mission_tool = reg.get("mission_update")
+    assert mission_tool is not None
+    from nanotask.core import ToolContext
+
+    res = await mission_tool.execute(
+        {"phases": [{"id": "p1", "title": "done", "status": "completed"}], "fold_completed_phase": True},
+        ToolContext(run_id="r_rich", turn=10, call_id="c_fold", cancel=CancellationToken(), state=state),
+    )
+    assert json.loads(res.plain_text())["folded"] is True
+    kept_turns = sorted({m.turn for m in state.messages if m.role == "assistant"})
+    assert kept_turns == [4, 5, 6, 7, 8, 9]
+

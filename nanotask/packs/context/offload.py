@@ -22,9 +22,9 @@ class OutputOffloader:
         self,
         artifacts_dir: str | Path,
         *,
-        threshold_chars: int = 12_000,
-        head_chars: int = 1_500,
-        tail_chars: int = 1_000,
+        threshold_chars: int = 40_000,
+        head_chars: int = 4_000,
+        tail_chars: int = 2_500,
     ) -> None:
         self.artifacts_dir = Path(artifacts_dir)
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)

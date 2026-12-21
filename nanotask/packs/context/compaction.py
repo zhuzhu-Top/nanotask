@@ -26,9 +26,9 @@ DEFAULT_HANDOFF_SLOTS: tuple[str, ...] = (
 def clear_old_tool_observations(
     messages: list[Message],
     *,
-    keep_recent_turns: int = 3,
+    keep_recent_turns: int = 6,
     min_chars: int = 1_000,
-    target_release_chars: int = 24_000,
+    target_release_chars: int = 40_000,
 ) -> tuple[list[Message], int, int]:
     """L2: Clear whole older observations until the net character release target is met or candidates run out."""
     max_turn = max((m.turn for m in messages), default=0)
@@ -136,7 +136,7 @@ def build_structured_handoff(
     pinned_facts: Sequence[str] = (),
     extra_slots: Sequence[str] = (),
     custom_summary: str = "",
-    tail_turns: int = 3,
+    tail_turns: int = 6,
     mission: MissionLedger | None = None,
     artifacts_dir: Path | None = None,
     run_id: str = "",
@@ -225,7 +225,7 @@ async def semantic_compact_with_provider(
     mission: MissionLedger,
     pinned_facts: Sequence[str] = (),
     extra_slots: Sequence[str] = (),
-    tail_turns: int = 3,
+    tail_turns: int = 6,
     artifacts_dir: Path | None = None,
     run_id: str = "",
     current_turn: int = 0,
@@ -255,7 +255,7 @@ async def semantic_compact_with_provider(
         )
 
     excerpt_lines: list[str] = []
-    budget = 28_000
+    budget = 80_000
     for msg in older_msgs:
         snippet = msg.plain_text()[:1200]
         header = f"[turn={msg.turn} role={msg.role}" + (f" tool={msg.tool_name}" if msg.tool_name else "") + "]"

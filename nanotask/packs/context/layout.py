@@ -47,10 +47,10 @@ class CacheFirstContextAssembler:
         self,
         *,
         context_window_tokens: int = 128_000,
-        soft_clear_ratio: float = 0.65,
-        hard_handoff_ratio: float = 0.82,
-        media_retention_turns: int = 3,
-        tail_turns: int = 3,
+        soft_clear_ratio: float = 0.72,
+        hard_handoff_ratio: float = 0.86,
+        media_retention_turns: int = 4,
+        tail_turns: int = 6,
         extra_slots: Sequence[str] = (),
         artifacts_dir: Path | None = None,
         compaction_provider: Provider | None = None,
@@ -86,7 +86,7 @@ class CacheFirstContextAssembler:
 
         # Step 3 (L2): Block observation clearing at soft threshold
         if occupancy >= self.soft_clear_ratio and occupancy < self.hard_handoff_ratio:
-            target_release_chars = max(24_000, math.ceil((estimated_tokens - 0.48 * self.context_window_tokens) * 3.5))
+            target_release_chars = max(40_000, math.ceil((estimated_tokens - 0.55 * self.context_window_tokens) * 3.5))
             updated, l2_cleared, released = clear_old_tool_observations(
                 state.messages,
                 keep_recent_turns=self.tail_turns,

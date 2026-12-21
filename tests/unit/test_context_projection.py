@@ -77,14 +77,14 @@ async def test_read_only_nudge_changes_ephemeral_tail_only() -> None:
 
 async def test_l2_releases_a_batch_to_the_low_watermark() -> None:
     assembler = CacheFirstContextAssembler(context_window_tokens=128_000)
-    results = [Message.tool(ToolResult.ok("x" * 10_000), turn=i) for i in range(1, 11)]
-    recent = Message.tool(ToolResult.ok("y" * 10_000), turn=11)
-    assistant = Message.assistant("evidence", turn=11)
-    state = RunState(run_id="r", thread_id="t", turn=11, last_input_tokens=81_100,
+    results = [Message.tool(ToolResult.ok("x" * 10_000), turn=i) for i in range(1, 15)]
+    recent = Message.tool(ToolResult.ok("y" * 10_000), turn=15)
+    assistant = Message.assistant("evidence", turn=15)
+    state = RunState(run_id="r", thread_id="t", turn=15, last_input_tokens=90_000,
                      messages=[*results, assistant, recent])
     context = await assembler.build(state, [])
     assert context.manifest["l2_cleared"] == 8
-    assert 46 <= context.manifest["occupancy_pct"] <= 48
+    assert 53 <= context.manifest["occupancy_pct"] <= 56
     assert state.messages[8:] == [*results[8:], assistant, recent]
     state.last_input_tokens = context.manifest["estimated_tokens"]
     state.turn += 1

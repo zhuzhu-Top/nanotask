@@ -86,8 +86,10 @@ def _build_coding_system_prompt(
         f"at '{exec_target.workspace}'. Read before editing, prefer surgical patches, and verify changes.{mode_note}\n"
         "For multi-step or open-ended exploration tasks, maintain the Living Mission Board via `mission_update`: "
         "record dynamic phases (updating/re-planning whenever new discoveries change direction), log verified discoveries "
-        "with evidence and ruled-out dead ends, and set `fold_completed_phase=True` when completing a phase to keep "
-        "context crisp (archived logs remain searchable via `search_run_archive`)."
+        "with evidence and ruled-out dead ends, and keep `fold_completed_phase=False` while context occupancy on the "
+        "meter is low (< 40%) so rich recent context and KV prompt cache stay intact; set `fold_completed_phase=True` "
+        "only when occupancy grows high or a long phase left bulky obsolete outputs (archived logs remain searchable "
+        "via `search_run_archive`)."
     ]
     if host_directory is not None:
         host_lines = []
