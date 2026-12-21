@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+import ssl
+from functools import lru_cache
 from html.parser import HTMLParser
 
 import httpx
@@ -12,6 +14,11 @@ import httpx
 from nanotask.core import PackRegistrar, ToolResult, tool
 
 _MAX_BYTES = 2 * 1024 * 1024
+
+
+@lru_cache(maxsize=1)
+def _default_ssl_context() -> ssl.SSLContext:
+    return ssl.create_default_context()
 
 
 class _ReadableText(HTMLParser):
@@ -69,7 +76,12 @@ async def _fetch(raw_url: str, max_chars: int) -> str:
     address = await _public_address(hostname, port)
     # Pin the checked destination; preserve virtual hosting and TLS verification of the original hostname.
     headers = {"Host": url.netloc.decode("ascii"), "Accept-Encoding": "identity"}
-    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=10.0) as client:
+    async with httpx.AsyncClient(
+        trust_env=False,
+        follow_redirects=False,
+        timeout=10.0,
+        verify=_default_ssl_context(),
+    ) as client:
         async with client.stream(
             "GET", url.copy_with(host=address), headers=headers, extensions={"sni_hostname": hostname},
         ) as response:

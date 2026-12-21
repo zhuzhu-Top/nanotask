@@ -6,8 +6,10 @@ import asyncio
 import contextlib
 import json
 import re
+import ssl
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import httpx
@@ -79,6 +81,12 @@ def _is_transient_upstream_error(body: str) -> bool:
     ))
 
 
+@lru_cache(maxsize=1)
+def _default_ssl_context() -> ssl.SSLContext:
+    """Reuse one verified CA trust store per process instead of reloading OS certs on every client."""
+    return ssl.create_default_context()
+
+
 class HTTPTransport:
     """Composed HTTP/SSE transport (no mixins) with keepalive-immune stall detection."""
 
@@ -103,7 +111,10 @@ class HTTPTransport:
         self.backoff_max = max(0.0, backoff_max)
         self.redactor = SecretRedactor(known_secrets=secrets_to_redact)
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(timeout))
+        self._client = client or httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout),
+            verify=_default_ssl_context(),
+        )
 
     async def close(self) -> None:
         if self._owns_client:

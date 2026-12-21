@@ -5,18 +5,26 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import urllib.request
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from nanotask.core import new_id, utc_now_iso
-from nanotask.platform import pick_free_loopback_port, run_command, spawn_managed_process
+from nanotask.platform import (
+    pick_free_loopback_port,
+    resolve_app_paths,
+    run_command,
+    spawn_managed_process,
+)
 
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 LAST_KNOWN_GOOD_REF = "refs/nanotask/last-known-good"
@@ -181,18 +189,28 @@ class SelfDevManager:
         if verify_cmd.strip():
             res = await run_command(verify_cmd.strip(), cwd=wt.path, timeout=180.0)
             checks.append(_check_dict("verify_cmd", res.exit_code, res.stdout, res.stderr))
+            if self_dev_mode:
+                checks.extend(
+                    await self._run_nanotask_selfdev_checks(wt, run_canary=run_canary, run_ui=run_ui)
+                )
         elif custom_checks:
             for name, cmd, cwd_rel in custom_checks:
                 cwd_path = (wt.path / cwd_rel).resolve() if cwd_rel else wt.path
                 res = await run_command(cmd, cwd=cwd_path, timeout=180.0)
                 checks.append(_check_dict(name, res.exit_code, res.stdout, res.stderr))
+            if self_dev_mode:
+                checks.extend(
+                    await self._run_nanotask_selfdev_checks(wt, run_canary=run_canary, run_ui=run_ui)
+                )
+        elif self_dev_mode:
+            auto_checks, selfdev_checks = await asyncio.gather(
+                self._run_autodetected_checks(wt.path),
+                self._run_nanotask_selfdev_checks(wt, run_canary=run_canary, run_ui=run_ui),
+            )
+            checks.extend(auto_checks)
+            checks.extend(selfdev_checks)
         else:
             checks.extend(await self._run_autodetected_checks(wt.path))
-
-        if self_dev_mode:
-            checks.extend(
-                await self._run_nanotask_selfdev_checks(wt, run_canary=run_canary, run_ui=run_ui)
-            )
 
         all_ok = all(bool(c["ok"]) for c in checks) if checks else True
         wt.last_verify_ok = all_ok
@@ -206,68 +224,80 @@ class SelfDevManager:
         }
 
     async def _run_autodetected_checks(self, wt_path: Path) -> list[dict[str, Any]]:
-        """Auto-detect common project test suites (Python, Rust, Go, Node)."""
-        checks: list[dict[str, Any]] = []
+        """Auto-detect and concurrently run project test/lint suites (Python, Rust, Go, Node)."""
+        tasks: list[Awaitable[dict[str, Any]]] = []
         py = sys.executable
         if (wt_path / "tests").is_dir() or (wt_path / "pyproject.toml").is_file():
-            r_test = await run_command([py, "-m", "pytest", "-q"], cwd=wt_path, timeout=180.0)
-            checks.append(_check_dict("pytest", r_test.exit_code, r_test.stdout, r_test.stderr))
+            pytest_cmd: list[str] = [py, "-m", "pytest", "-q"]
+            if (wt_path / "tests" / "unit").is_dir() and importlib.util.find_spec("xdist") is not None:
+                workers = max(2, min(6, os.cpu_count() or 4))
+                pytest_cmd.extend(["-n", str(workers)])
+            tasks.append(_run_check_cmd("pytest", pytest_cmd, cwd=wt_path, timeout=180.0))
             has_ruff_cfg = (wt_path / "ruff.toml").is_file() or (
                 (wt_path / "pyproject.toml").is_file()
                 and "[tool.ruff" in (wt_path / "pyproject.toml").read_text(encoding="utf-8", errors="ignore")
             )
             if has_ruff_cfg:
-                ruff_cmd = (
-                    [py, "-m", "ruff", "check", "nanotask", "tests"]
-                    if (wt_path / "nanotask").is_dir()
-                    else [py, "-m", "ruff", "check", "."]
-                )
-                r_ruff = await run_command(ruff_cmd, cwd=wt_path, timeout=60.0)
-                checks.append(_check_dict("ruff", r_ruff.exit_code, r_ruff.stdout, r_ruff.stderr))
+                ruff_targets = ("nanotask", "tests") if (wt_path / "nanotask").is_dir() else (".",)
+                tasks.append(_run_check_cmd("ruff", [py, "-m", "ruff", "check", *ruff_targets], cwd=wt_path, timeout=60.0))
         if (wt_path / "Cargo.toml").is_file() and shutil.which("cargo"):
-            r_cargo = await run_command(["cargo", "test"], cwd=wt_path, timeout=180.0)
-            checks.append(_check_dict("cargo_test", r_cargo.exit_code, r_cargo.stdout, r_cargo.stderr))
+            tasks.append(_run_check_cmd("cargo_test", ["cargo", "test"], cwd=wt_path, timeout=180.0))
         if (wt_path / "go.mod").is_file() and shutil.which("go"):
-            r_go = await run_command(["go", "test", "./..."], cwd=wt_path, timeout=180.0)
-            checks.append(_check_dict("go_test", r_go.exit_code, r_go.stdout, r_go.stderr))
+            tasks.append(_run_check_cmd("go_test", ["go", "test", "./..."], cwd=wt_path, timeout=180.0))
         if (wt_path / "package.json").is_file() and shutil.which("npm"):
-            r_npm = await run_command("npm test -- --run", cwd=wt_path, timeout=180.0)
-            checks.append(_check_dict("npm_test", r_npm.exit_code, r_npm.stdout, r_npm.stderr))
-        return checks
+            tasks.append(_run_check_cmd("npm_test", "npm test -- --run", cwd=wt_path, timeout=180.0))
+        return list(await asyncio.gather(*tasks)) if tasks else []
 
     async def _run_nanotask_selfdev_checks(
         self, wt: SelfDevWorktree, *, run_canary: bool, run_ui: bool | None
     ) -> list[dict[str, Any]]:
-        """NanoTask-specific self-iteration gates: Windows+Linux mypy, codegen, UI build, and Canary boot."""
-        checks: list[dict[str, Any]] = []
+        """NanoTask-specific self-iteration gates: parallel Windows+Linux mypy (shared cache), codegen, UI build, Canary."""
+        tasks: list[Awaitable[dict[str, Any]]] = []
         py = sys.executable
 
-        mypy_exe = shutil.which("mypy")
-        if mypy_exe and (wt.path / "nanotask").is_dir():
-            r_mypy = await run_command([mypy_exe, "nanotask"], cwd=wt.path, timeout=90.0)
-            checks.append(_check_dict("mypy", r_mypy.exit_code, r_mypy.stdout, r_mypy.stderr))
-            r_mypy_lnx = await run_command(
-                [mypy_exe, "--platform", "linux", "nanotask"], cwd=wt.path, timeout=90.0
+        mypy_cmd: list[str] | None = (
+            [py, "-m", "mypy"]
+            if importlib.util.find_spec("mypy") is not None
+            else ([found] if (found := shutil.which("mypy")) else None)
+        )
+        if mypy_cmd is not None and (wt.path / "nanotask").is_dir():
+            cache_base = resolve_app_paths().cache_dir / "selfdev-mypy"
+            win_cache = cache_base / "win"
+            lnx_cache = cache_base / "linux"
+            win_cache.mkdir(parents=True, exist_ok=True)
+            lnx_cache.mkdir(parents=True, exist_ok=True)
+            tasks.append(
+                _run_check_cmd(
+                    "mypy",
+                    [*mypy_cmd, "--cache-dir", str(win_cache), "nanotask"],
+                    cwd=wt.path,
+                    timeout=180.0,
+                )
             )
-            checks.append(
-                _check_dict("mypy_linux", r_mypy_lnx.exit_code, r_mypy_lnx.stdout, r_mypy_lnx.stderr)
+            tasks.append(
+                _run_check_cmd(
+                    "mypy_linux",
+                    [*mypy_cmd, "--platform", "linux", "--cache-dir", str(lnx_cache), "nanotask"],
+                    cwd=wt.path,
+                    timeout=180.0,
+                )
             )
 
         if (wt.path / "ui" / "src" / "generated" / "protocol.ts").is_file():
-            r_gen = await run_command(
-                [py, "-m", "nanotask", "codegen", "--out", "ui/src/generated/protocol.ts", "--check"],
-                cwd=wt.path,
-                timeout=30.0,
+            tasks.append(
+                _run_check_cmd(
+                    "codegen",
+                    [py, "-m", "nanotask", "codegen", "--out", "ui/src/generated/protocol.ts", "--check"],
+                    cwd=wt.path,
+                    timeout=30.0,
+                )
             )
-            checks.append(_check_dict("codegen", r_gen.exit_code, r_gen.stdout, r_gen.stderr))
 
         should_run_ui = run_ui
         if should_run_ui is None and (wt.path / "ui" / "package.json").is_file():
-            changed = await run_command(
-                ["git", "status", "--porcelain", "ui/"], cwd=wt.path, timeout=10.0
-            )
-            committed = await run_command(
-                ["git", "diff", "--name-only", wt.base_ref, "--", "ui/"], cwd=wt.path, timeout=10.0
+            changed, committed = await asyncio.gather(
+                run_command(["git", "status", "--porcelain", "ui/"], cwd=wt.path, timeout=10.0),
+                run_command(["git", "diff", "--name-only", wt.base_ref, "--", "ui/"], cwd=wt.path, timeout=10.0),
             )
             should_run_ui = bool(changed.stdout.strip() or committed.stdout.strip())
         if should_run_ui and (wt.path / "ui" / "package.json").is_file():
@@ -277,17 +307,19 @@ class SelfDevManager:
                     (ui_cwd / "node_modules").symlink_to(
                         self.repo_root / "ui" / "node_modules", target_is_directory=True
                     )
-            r_ui = await run_command(
-                "npm run typecheck && npm test -- --run && npm run build",
-                cwd=ui_cwd,
-                timeout=180.0,
+            tasks.append(
+                _run_check_cmd(
+                    "ui_build",
+                    "npm run typecheck && npm test -- --run && npm run build",
+                    cwd=ui_cwd,
+                    timeout=180.0,
+                )
             )
-            checks.append(_check_dict("ui_build", r_ui.exit_code, r_ui.stdout, r_ui.stderr))
 
         if run_canary and (wt.path / "nanotask" / "server" / "app.py").is_file():
-            checks.append(await self._run_canary_boot(wt.path))
+            tasks.append(self._run_canary_boot(wt.path))
 
-        return checks
+        return list(await asyncio.gather(*tasks)) if tasks else []
 
     async def _run_canary_boot(self, wt_path: Path) -> dict[str, Any]:
         """Launch candidate NanoTask server on an ephemeral loopback port and verify /api/health."""
@@ -455,6 +487,13 @@ def _load_custom_verify_checks(wt_path: Path) -> list[tuple[str, str, str]]:
             cwd_rel = str(item.get("cwd") or "").strip()
             parsed.append((name, item["cmd"].strip(), cwd_rel))
     return parsed
+
+
+async def _run_check_cmd(
+    name: str, cmd: str | Sequence[str], *, cwd: Path, timeout: float
+) -> dict[str, Any]:
+    res = await run_command(cmd, cwd=cwd, timeout=timeout)
+    return _check_dict(name, res.exit_code, res.stdout, res.stderr)
 
 
 def _check_dict(name: str, exit_code: int, stdout: str, stderr: str) -> dict[str, Any]:

@@ -84,6 +84,9 @@ def _build_coding_system_prompt(
     sys_parts = [
         f"You are a software engineering and research agent. Your default workspace is '{exec_target.name}' "
         f"at '{exec_target.workspace}'. Read before editing, prefer surgical patches, and verify changes.{mode_note}\n"
+        "Work efficiently to minimize unnecessary round-trips: batch independent read-only calls (`read`, `grep`, "
+        "`list_dir`) in parallel in one turn, combine cohesive remote SSH checks into one `exec`, and pass all "
+        "edited file paths together in a single `read_lints(paths=[...])` call rather than one file at a time.\n"
         "For multi-step or open-ended exploration tasks, maintain the Living Mission Board via `mission_update`: "
         "record dynamic phases (updating/re-planning whenever new discoveries change direction), log verified discoveries "
         "with evidence and ruled-out dead ends, and keep `fold_completed_phase=False` while context occupancy on the "

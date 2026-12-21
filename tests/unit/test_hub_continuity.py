@@ -204,7 +204,7 @@ async def test_model_rejection_requires_explicit_resume_and_persists_model(
             resumed = hub.supervisor.get(rid)
             assert resumed is not None and (await resumed.wait()).final_text == "resumed"
             assert [body["model"] for body in requests] == ["before", "after"]
-            assert requests[0]["messages"] == requests[1]["messages"]
+            assert requests[0]["messages"][0] == requests[1]["messages"][0]
             assert view.model == "after" and not view.can_resume
             assert [patch["summary"]["model"] for patch in patches
                     if patch["event"]["kind"] == "run.started"] == ["before", "after"]

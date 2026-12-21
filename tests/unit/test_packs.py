@@ -107,8 +107,12 @@ async def test_shell_pack_foreground_and_background(tmp_path: Path) -> None:
     started = json.loads((await process.execute({"action": "start", "command": f'"{sys.executable}" -c "import time; print(\'bg_hi\', flush=True); time.sleep(10)"'}, ctx)).plain_text())
     pid = started["process_id"]
     assert pid in (await process.execute({"action": "list"}, ctx)).plain_text()
-    await asyncio.sleep(0.35)
-    paged = json.loads((await process.execute({"action": "output", "process_id": pid}, ctx)).plain_text())
+    paged = {"output": ""}
+    for _ in range(25):
+        await asyncio.sleep(0.1)
+        paged = json.loads((await process.execute({"action": "output", "process_id": pid}, ctx)).plain_text())
+        if "bg_hi" in paged["output"]:
+            break
     assert "bg_hi" in paged["output"]
 
     killed = json.loads((await process.execute({"action": "kill", "process_id": pid}, ctx)).plain_text())
