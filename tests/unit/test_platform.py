@@ -100,12 +100,12 @@ def test_secret_stores_and_redactor(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     # EncryptedFile backend
     enc_path = tmp_path / "secrets.enc"
-    store = EncryptedFileSecretStore(enc_path, passphrase="correct-horse-battery")
+    store = EncryptedFileSecretStore(enc_path, passphrase="correct-horse-battery", iterations=1_000)
     store.set("provider_key", "sk-super-secret-value")
     assert store.get("provider_key") == "sk-super-secret-value"
     assert "sk-super-secret-value" not in enc_path.read_text(encoding="utf-8")
 
-    wrong = EncryptedFileSecretStore(enc_path, passphrase="wrong-passphrase")
+    wrong = EncryptedFileSecretStore(enc_path, passphrase="wrong-passphrase", iterations=1_000)
     with pytest.raises(SecretStoreError):
         wrong.get("provider_key")
 

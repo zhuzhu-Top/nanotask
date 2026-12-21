@@ -116,11 +116,14 @@ class EncryptedFileSecretStore:
 
     _ITERATIONS = 200_000
 
-    def __init__(self, path: str | Path, *, passphrase: str) -> None:
+    def __init__(self, path: str | Path, *, passphrase: str, iterations: int = _ITERATIONS) -> None:
         if not passphrase:
             raise SecretStoreError("encrypted_file backend requires a non-empty passphrase")
+        if iterations < 1:
+            raise SecretStoreError("iterations must be positive")
         self.path = Path(path)
         self._passphrase = passphrase.encode("utf-8")
+        self._iterations = iterations
 
     def get(self, reference: str) -> str | None:
         data = self._load_map()
@@ -141,7 +144,7 @@ class EncryptedFileSecretStore:
             self._save_map(data)
 
     def _derive_keys(self, salt: bytes) -> tuple[bytes, bytes]:
-        material = hashlib.pbkdf2_hmac("sha256", self._passphrase, salt, self._ITERATIONS, dklen=64)
+        material = hashlib.pbkdf2_hmac("sha256", self._passphrase, salt, self._iterations, dklen=64)
         return material[:32], material[32:]
 
     @staticmethod

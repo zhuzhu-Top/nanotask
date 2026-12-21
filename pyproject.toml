@@ -86,3 +86,6 @@ asyncio_mode = "auto"
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "--strict-markers"
+markers = [
+    "integration: tests spawning real git, subprocesses, PTY, or HTTP servers",
+]

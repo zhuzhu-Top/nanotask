@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Never
 
@@ -201,8 +202,13 @@ async def test_selfdev_worktree_verify_apply_and_rollback_ref(tmp_path: Path) ->
     with pytest.raises(RuntimeError, match="modified after verify"):
         await mgr.apply(wt.worktree_id)
 
-    # Re-verify & apply -> merges cleanly and records rollback ref
-    ver2 = await mgr.verify(wt.worktree_id, run_canary=False, run_ui=False)
+    # Re-verify & apply -> merges cleanly and records rollback ref (reuse fast verify_cmd after auto-detect pass)
+    ver2 = await mgr.verify(
+        wt.worktree_id,
+        verify_cmd=f'"{sys.executable}" -c "import app; assert app.mul(2, 3) == 6"',
+        run_canary=False,
+        run_ui=False,
+    )
     assert ver2["ok"] is True
     applied = await mgr.apply(wt.worktree_id, commit_message="feat: add mul")
     assert applied["ok"] is True

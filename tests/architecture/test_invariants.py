@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2] / "nanotask"
@@ -47,10 +48,16 @@ NON_CONCRETE_BASE_NAMES = frozenset({
 })
 
 
-def _python_files(directory: Path = ROOT) -> list[Path]:
+@lru_cache(maxsize=4)
+def _python_files(directory: Path = ROOT) -> tuple[Path, ...]:
     if not directory.exists():
-        return []
-    return sorted(p for p in directory.rglob("*.py") if "__pycache__" not in p.parts)
+        return ()
+    return tuple(sorted(p for p in directory.rglob("*.py") if "__pycache__" not in p.parts))
+
+
+@lru_cache(maxsize=256)
+def _parse_ast(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"))
 
 
 def _layer_of(path: Path) -> str | None:
@@ -89,7 +96,7 @@ def test_rule_1_zero_mixins() -> None:
     """Forbid Mixin classes and multi-concrete-base inheritance."""
     offenders: list[str] = []
     for path in _python_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        tree = _parse_ast(path)
         for node in ast.walk(tree):
             if not isinstance(node, ast.ClassDef):
                 continue
@@ -133,7 +140,7 @@ def test_rule_2_microkernel_budget_and_stdlib_only() -> None:
     stdlib = sys.stdlib_module_names
     forbidden: list[str] = []
     for path in core_files:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        tree = _parse_ast(path)
         for mod, _ in _imported_modules(tree):
             top = mod.split(".")[0]
             if top == "nanotask":
@@ -151,7 +158,7 @@ def test_rule_3_single_platform_boundary() -> None:
     for path in _python_files():
         if _layer_of(path) == "platform":
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        tree = _parse_ast(path)
         for mod, _ in _imported_modules(tree):
             if mod.split(".")[0] in FORBIDDEN_PLATFORM_MODULES:
                 offenders.append(f"{path.relative_to(ROOT)} imports OS-specific module {mod}")
@@ -173,7 +180,7 @@ def test_rule_4_strict_dag_and_zero_cross_pack_imports() -> None:
             continue
         allowed = ALLOWED_LAYER_IMPORTS.get(src_layer, set())
         src_pack = _pack_name_of(path)
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        tree = _parse_ast(path)
         for mod, names in _imported_modules(tree):
             if not mod.startswith("nanotask."):
                 continue
@@ -204,7 +211,7 @@ def test_rule_5_init_files_declarative_only() -> None:
     for path in _python_files():
         if path.name != "__init__.py":
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        tree = _parse_ast(path)
         for node in tree.body:
             is_doc = isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
             allowed = isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign))
@@ -218,7 +225,7 @@ def test_rule_6_no_private_cross_module_imports() -> None:
     """Never import private (_name) symbols across nanotask modules."""
     offenders: list[str] = []
     for path in _python_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        tree = _parse_ast(path)
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("nanotask"):
                 for alias in node.names:
