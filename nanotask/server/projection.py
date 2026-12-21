@@ -257,7 +257,7 @@ class UIProjection:
             self.apply_event(ev)
         return self._state
 
-    def apply_event(self, event: RunEvent) -> dict[str, Any]:
+    def apply_event(self, event: RunEvent, *, can_resume: bool = False) -> dict[str, Any]:
         seq = self._state.seq + 1
         active_run_id = self._state.active_run_id
         active_thread_id = self._state.active_thread_id
@@ -295,6 +295,9 @@ class UIProjection:
             registration = run.model_copy(deep=True)
         self._state.seq = seq
         _reduce_run_event(run, event, self._state.threads)
+        if event.kind == EventKind.RUN_FINISHED:
+            run.can_resume = can_resume
+            event = RunEvent(event.run_id, event.seq, event.kind, {**event.payload, "can_resume": can_resume}, event.timestamp)
         summary = _summarize_run(run) if event.kind != EventKind.MODEL_DELTA else None
         thread = self._state.threads.get(run.thread_id)
         return StatePatch(
@@ -355,6 +358,8 @@ def _apply_run_started(
     run: RunView, _event: RunEvent, p: dict[str, Any], threads: dict[str, ThreadView]
 ) -> None:
     run.status = "running"
+    run.can_resume = False
+    run.model = str(p.get("model") or run.model)
     run.outcome = None
     run.error = ""
     run.pending_approval = None

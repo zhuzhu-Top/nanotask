@@ -204,6 +204,7 @@ class RunView(ProtocolModel):
     checkpoint_snapshot_id: str = ""
     checkpoint_backend: str = ""
     status: str = "created"
+    can_resume: bool = False
     outcome: str | None = None
     turn: int = 0
     streaming_text: str = ""
@@ -534,6 +535,7 @@ export interface RunView {
   checkpoint_snapshot_id: string;
   checkpoint_backend: string;
   status: string;
+  can_resume: boolean;
   outcome: string | null;
   turn: number;
   streaming_text: string;

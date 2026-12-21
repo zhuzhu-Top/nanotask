@@ -544,9 +544,7 @@ export function App() {
         onCancel={() =>
           activeRun && send("cmd.run.cancel", { run_id: activeRun.run_id })
         }
-        onFork={() =>
-          activeRun && send("cmd.run.fork", { run_id: activeRun.run_id })
-        }
+        onFork={(runId, atTurn) => send("cmd.run.fork", { run_id: runId, at_turn: atTurn })}
         onOpenFile={openFileInViewer}
         onOpenMission={() => setActivePanel("mission")}
         onRequestRestore={(runId, snapshotId, prompt) =>

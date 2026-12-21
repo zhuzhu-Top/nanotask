@@ -94,7 +94,7 @@ export function reduceRunEvent(run: RunView, event: RunEventView): RunView {
         host_id: String(p.host_id || run.host_id), workspace: String(p.workspace || run.workspace),
         role: String(p.role || run.role), background: Boolean(p.background) };
     case "run.started":
-      return { ...run, status: "running", outcome: null, error: "", pending_approval: null,
+      return { ...run, status: "running", can_resume: false, model: String(p.model || run.model), outcome: null, error: "", pending_approval: null,
         human_request_reason: "", context: pinnedContext(run.context, p.pinned_facts),
         system_prompt: String(p.system_prompt || run.system_prompt),
         tools: Array.isArray(p.tools) ? p.tools.map(String) : run.tools, user_prompt: String(p.prompt || run.user_prompt) };
@@ -199,7 +199,7 @@ export function reduceRunEvent(run: RunView, event: RunEventView): RunView {
       return { ...run, error: String(p.message ?? "") };
     case "run.finished":
       return { ...run, status: String(p.status ?? "completed"), outcome: p.outcome == null ? null : String(p.outcome),
-        error: String(p.error || "") };
+        can_resume: p.can_resume === true, error: String(p.error || "") };
     default:
       return run;
   }

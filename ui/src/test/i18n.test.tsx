@@ -69,6 +69,16 @@ describe("i18n locale switching & dictionary", () => {
     expect(screen.getByText("Appearance & Theme")).toBeInTheDocument();
   });
 
+  it("translates all failed-run actions and interpolates the rewind turn", () => {
+    expect(translate("en", "Resume Checkpoint")).toBe("Resume Checkpoint");
+    expect(translate("zh", "Resume Checkpoint")).toBe("从检查点重试");
+    expect(translate("en", "Restart")).toBe("Restart");
+    expect(translate("zh", "Restart")).toBe("从头重跑");
+    expect(translate("en", "Fork at Turn {n}", { n: 2 })).toBe("Fork at Turn 2");
+    expect(translate("zh", "Fork at Turn {n}", { n: 2 })).toBe("回退到第 2 轮并分叉");
+    expect(DICTIONARIES.zh).not.toHaveProperty("Retry");
+  });
+
   it("restores stored locale on initLocale()", () => {
     window.localStorage.setItem("nanotask_v2_locale", "zh");
     initLocale();

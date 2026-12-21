@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from nanotask.app import Harness, HostConfig, HostRegistry, RunHandle, RunSupervisor, coding_harness
+from nanotask.app.recovery import load_recovery_state
 from nanotask.core import (
     ContentPart,
+    EventKind,
     ExecutionTarget,
     ImagePart,
     Message,
@@ -57,6 +59,7 @@ from nanotask.storage import SQLiteStore
 
 WSSender = Callable[[dict[str, Any]], Awaitable[None]]
 HostHarnessFactory = Callable[[str, str, bool], Harness]
+_RESUME_STATUSES = {"interrupted", "failed", "cancelled"}
 
 
 class _HubHostDirectory:
@@ -211,6 +214,7 @@ class ControlPlaneHub:
                 *(pins[1].get("facts", []) if pins else []),
             ]))
             view.status = str(row["status"])
+            view.can_resume = await self._can_resume(view, view.status)
             view.outcome = row.get("outcome")
             view.error = row.get("error") or view.error
             if view.status in {"completed", "failed", "cancelled", "interrupted"}:
@@ -436,10 +440,19 @@ class ControlPlaneHub:
         await self._broadcast_snapshot()
         return {"ok": True, "run_id": handle.run_id, "thread_id": handle.state.thread_id, "snapshot_id": snap_id}
 
+    async def _can_resume(self, view: RunView, status: str) -> bool:
+        if status not in _RESUME_STATUSES or view.parent_run_id is not None:
+            return False
+        try:
+            await load_recovery_state(self.harness.store, view.run_id)
+        except ValueError:
+            return False
+        return True
+
     async def _resume_run(self, p: dict[str, Any]) -> dict[str, Any]:
         run_id = str(p.get("run_id", ""))
         view = self.projection.snapshot.runs[run_id]
-        if view.status not in {"interrupted", "failed", "cancelled"}:
+        if view.status not in _RESUME_STATUSES:
             raise ValueError(f"cannot resume a {view.status} run")
         if view.parent_run_id is not None:
             raise ValueError("checkpoint resume for scoped child runs is not supported")
@@ -527,14 +540,10 @@ class ControlPlaneHub:
                 for item in run.timeline if item.turn <= at_turn and item.text
                 and item.role in {"user", "assistant", "tool"}
             ]
+        if run.status != "completed" or not run.final_text:
+            return []
         history = [Message.user(run.user_prompt, turn=0)] if run.user_prompt else []
-        if run.final_text:
-            history.append(Message.assistant(run.final_text, turn=0))
-        else:
-            summaries = [f"- {item.tool_name}: {item.text[:300]}" for item in run.timeline if item.role == "tool"]
-            if summaries:
-                history.append(Message.assistant("Completed tool results:\n" + "\n".join(summaries[-5:]), turn=0))
-        return history
+        return [*history, Message.assistant(run.final_text, turn=0)]
 
     def _collect_thread_context(
         self, thread_id: str, *, before: str | None = None,
@@ -1271,7 +1280,10 @@ class ControlPlaneHub:
             # A command can mutate state and then await persistence before its broadcast.
             # Publish that control state before reducing the next event, not after it.
             await self._flush_control_state_locked()
-            patch = self.projection.apply_event(event)
+            run = self.projection.snapshot.runs.get(event.run_id)
+            can_resume = (event.kind == EventKind.RUN_FINISHED and run is not None
+                          and await self._can_resume(run, str(event.payload.get("status"))))
+            patch = self.projection.apply_event(event, can_resume=can_resume)
             msg = ServerMessage(type="state.patch", seq=patch["seq"], payload=patch).model_dump(mode="json")
             await self._broadcast_locked(msg)
 
