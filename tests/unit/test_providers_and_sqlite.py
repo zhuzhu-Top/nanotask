@@ -457,3 +457,78 @@ async def test_invalid_json_tool_arguments_return_clean_error_instead_of_type_er
     assert res.is_error
     assert "Invalid JSON" in res.plain_text()
     assert "unexpected keyword argument" not in res.plain_text()
+
+
+async def test_openai_responses_replays_reasoning_items_and_supports_max_effort() -> None:
+    """Multi-turn Responses API preserves raw reasoning items (incl. encrypted_content) across turns & checkpoints."""
+    from typing import Any
+
+    from nanotask.core import Checkpoint, tool
+    from nanotask.core.checkpoint import restore_run, snapshot_run
+    from nanotask.storage import InMemoryStore
+
+    requests: list[dict[str, Any]] = []
+    reasoning_item = {
+        "id": "rs_01",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "thinking step"}],
+        "encrypted_content": "enc_blob_abc123",
+        "status": None,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        requests.append(body)
+        if len(requests) == 1:
+            chunks = [
+                f'event: response.output_item.done\ndata: {json.dumps({"type": "response.output_item.done", "item": reasoning_item})}\n\n'.encode(),
+                f'event: response.output_item.done\ndata: {json.dumps({"type": "response.output_item.done", "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "ping", "arguments": "{}"}})}\n\n'.encode(),
+                f'event: response.completed\ndata: {json.dumps({"type": "response.completed", "response": {"status": "completed", "output": [reasoning_item], "usage": {"input_tokens": 10, "output_tokens": 5}}})}\n\n'.encode(),
+            ]
+            return httpx.Response(200, stream=_AsyncBytesStream(chunks))
+        chunks = [
+            b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"done"}\n\n',
+            b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":20,"output_tokens":4}}}\n\n',
+        ]
+        return httpx.Response(200, stream=_AsyncBytesStream(chunks))
+
+    @tool(name="ping")
+    def ping() -> str:
+        return "pong"
+
+    tools = ToolRegistry()
+    tools.register(ping)
+    store = InMemoryStore()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAIProvider(
+            base_url="https://api.minimax.cn/v1",
+            model="MiniMax-Internal-Model",
+            api_key="mm-key",
+            api_surface="responses",
+            reasoning_effort="max",
+            client=client,
+        )
+        engine = RunEngine(provider=provider, tools=tools, store=store)
+        state = RunState(run_id="r_mm", thread_id="t_mm", system_prompt="sys", messages=[Message.user("hi")])
+        res = await engine.run(state)
+
+    assert res.status == RunStatus.COMPLETED and res.final_text == "done"
+    assert len(requests) == 2
+    assert requests[0]["reasoning"] == {"effort": "max", "summary": "detailed"}
+    # Turn 2 input MUST replay the exact reasoning item (None stripped) before function_call & function_call_output
+    second_input = requests[1]["input"]
+    replayed = [item for item in second_input if item.get("type") == "reasoning"]
+    assert replayed == [{
+        "id": "rs_01",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "thinking step"}],
+        "encrypted_content": "enc_blob_abc123",
+    }]
+    types_after_user = [item.get("type") for item in second_input[2:]]
+    assert types_after_user[:3] == ["reasoning", "function_call", "function_call_output"]
+
+    # Checkpoint round-trip preserves responses_reasoning_items
+    snap = snapshot_run(state)
+    restored = restore_run(Checkpoint("r_mm", state.turn, state.last_event_seq, state.status, snap, {}))
+    assistant_msgs = [m for m in restored.messages if m.role == "assistant"]
+    assert assistant_msgs[0].metadata["responses_reasoning_items"] == replayed

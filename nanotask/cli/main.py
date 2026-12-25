@@ -55,9 +55,9 @@ def _build_provider_from_config(
         cfg.provider.api_surface = cast(Literal["responses", "chat"], api_surface)
     elif model:
         cfg.provider.api_surface = infer_api_surface(model)
-    if reasoning in {"off", "minimal", "low", "medium", "high", "xhigh"}:
+    if reasoning in {"off", "minimal", "low", "medium", "high", "xhigh", "max"}:
         cfg.provider.reasoning_effort = cast(
-            Literal["off", "minimal", "low", "medium", "high", "xhigh"], reasoning
+            Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"], reasoning
         )
 
     secrets = create_secret_store(cfg.secret_backend)

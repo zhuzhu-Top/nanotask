@@ -870,9 +870,9 @@ class ControlPlaneHub:
                 prov.api_surface = infer_api_surface(prov.model)
             elif "api_surface" not in p and isinstance(self.harness.engine.provider, OpenAIProvider):
                 prov.api_surface = self.harness.engine.provider.api_surface
-            if p.get("reasoning_effort") in {"off", "minimal", "low", "medium", "high", "xhigh"}:
+            if p.get("reasoning_effort") in {"off", "minimal", "low", "medium", "high", "xhigh", "max"}:
                 prov.reasoning_effort = cast(
-                    Literal["off", "minimal", "low", "medium", "high", "xhigh"],
+                    Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"],
                     p["reasoning_effort"],
                 )
             if "custom_system_prompt" in p:
@@ -1428,8 +1428,8 @@ def _settings_from_harness(harness: Harness) -> SettingsView:
                 api_surface if api_surface in {"responses", "chat"} else "responses",
             ),
             reasoning_effort=cast(
-                Literal["off", "minimal", "low", "medium", "high", "xhigh"],
-                effort if effort in {"off", "minimal", "low", "medium", "high", "xhigh"} else "off",
+                Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                effort if effort in {"off", "minimal", "low", "medium", "high", "xhigh", "max"} else "off",
             ),
         )
     )

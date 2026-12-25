@@ -249,24 +249,19 @@ export function SettingsModal({
 
               <div className="space-y-1.5">
                 <label className="font-medium text-ink-secondary">{t("Model")}</label>
-                {p.available_models.length > 0 ? (
-                  <select
-                    value={model}
-                    onChange={(e) => setModel(e.target.value)}
-                    className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
-                  >
+                <input
+                  value={model}
+                  list={p.available_models.length > 0 ? "nanotask-provider-models" : undefined}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder={t("e.g. MiniMax-Internal-Model or gpt-5.6-sol")}
+                  className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
+                />
+                {p.available_models.length > 0 && (
+                  <datalist id="nanotask-provider-models">
                     {models.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
+                      <option key={m} value={m} />
                     ))}
-                  </select>
-                ) : (
-                  <input
-                    value={model}
-                    onChange={(e) => setModel(e.target.value)}
-                    className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
-                  />
+                  </datalist>
                 )}
               </div>
 
@@ -296,6 +291,7 @@ export function SettingsModal({
                     <option value="medium">{t("medium")}</option>
                     <option value="high">{t("high")}</option>
                     <option value="xhigh">{t("xhigh")}</option>
+                    <option value="max">{t("max")}</option>
                   </select>
                 </div>
               </div>

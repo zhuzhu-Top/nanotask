@@ -3,7 +3,7 @@
 
 export type HostMode = "local" | "ssh_daemon" | "ssh_agentless";
 export type ApiSurface = "responses" | "chat";
-export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface HostView {
   id: string;

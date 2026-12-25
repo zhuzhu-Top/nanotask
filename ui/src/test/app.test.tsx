@@ -163,6 +163,8 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
       expect(wsSend).toHaveBeenCalledWith({ type: "cmd.settings.update", payload: { refresh_models: true } });
       fireEvent.click(screen.getByRole("button", { name: "high" }));
       expect(wsSend).toHaveBeenCalledWith({ type: "cmd.settings.update", payload: { reasoning_effort: "high" } });
+      fireEvent.click(screen.getByRole("button", { name: "max" }));
+      expect(wsSend).toHaveBeenCalledWith({ type: "cmd.settings.update", payload: { reasoning_effort: "max" } });
       const surfaces = within(screen.getByRole("group", { name: "API Surface" }));
       expect(surfaces.getByRole("button", { name: "responses" })).toHaveAttribute("aria-pressed", "true");
       fireEvent.click(surfaces.getByRole("button", { name: "chat" }));

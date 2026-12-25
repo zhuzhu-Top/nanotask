@@ -197,7 +197,7 @@ class RunEngine:
 
             post_decision = await self.hooks.run_after_model(state, response, emit=self._emitter(state))
             if post_decision.action == HookAction.RETRY_TURN:
-                state.messages.append(Message.assistant(response.text, turn=state.turn))
+                state.messages.append(Message.assistant(response.text, turn=state.turn, metadata=response.metadata))
                 state.messages.append(Message.user(str(post_decision.payload or post_decision.reason), turn=state.turn))
                 await self._save_checkpoint(state, prompt_ctx.manifest)
                 continue
@@ -207,7 +207,7 @@ class RunEngine:
                 return
 
             state.messages.append(
-                Message.assistant(response.text, tool_calls=response.tool_calls, turn=state.turn)
+                Message.assistant(response.text, tool_calls=response.tool_calls, turn=state.turn, metadata=response.metadata)
             )
             if not response.tool_calls:
                 done = await self._run_verifiers(state, response.text, prompt_ctx.manifest)

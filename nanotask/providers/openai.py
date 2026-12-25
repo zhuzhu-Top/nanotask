@@ -24,6 +24,8 @@ from nanotask.core.types import (
 from nanotask.providers.base import ProviderCapabilities, encode_image_part
 from nanotask.providers.transport import HTTPTransport
 
+ReasoningEffort = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
 
 def infer_api_surface(model: str) -> Literal["responses", "chat"]:
     name = model.strip().lower().rsplit("/", 1)[-1]
@@ -40,7 +42,7 @@ class OpenAIProvider:
         model: str = "gpt-5.6-sol",
         api_key: str | None = None,
         api_surface: Literal["responses", "chat"] = "responses",
-        reasoning_effort: Literal["off", "minimal", "low", "medium", "high", "xhigh"] = "off",
+        reasoning_effort: ReasoningEffort = "off",
         timeout: float = 60.0,
         stall_timeout: float = 90.0,
         max_retries: int = 4,
@@ -131,14 +133,14 @@ class OpenAIProvider:
         reasoning_chunks: list[str] = []
         calls_by_key: dict[str, dict[str, str]] = {}
         ordered_keys: list[str] = []
-        state_box: dict[str, Any] = {"usage": TokenUsage(), "finish_reason": "stop"}
+        state_box: dict[str, Any] = {"usage": TokenUsage(), "finish_reason": "stop", "reasoning_items": []}
 
         def reset_attempt() -> None:
             text_chunks.clear()
             reasoning_chunks.clear()
             calls_by_key.clear()
             ordered_keys.clear()
-            state_box.update({"usage": TokenUsage(), "finish_reason": "stop"})
+            state_box.update({"usage": TokenUsage(), "finish_reason": "stop", "reasoning_items": []})
 
         async for sse in self.transport.stream_sse(
             "/responses",
@@ -168,6 +170,8 @@ class OpenAIProvider:
         meta: dict[str, Any] = {}
         if reasoning_chunks:
             meta["reasoning_summary"] = "".join(reasoning_chunks)
+        if state_box["reasoning_items"]:
+            meta["responses_reasoning_items"] = list(state_box["reasoning_items"])
         return ProviderResponse(
             text="".join(text_chunks),
             tool_calls=tool_calls,
@@ -355,6 +359,7 @@ async def _handle_responses_event(
         _upsert_responses_call(event, calls_by_key, ordered_keys, overwrite_args=False)
     elif ev_type == "response.output_item.done":
         _upsert_responses_call(event, calls_by_key, ordered_keys, overwrite_args=True)
+        _capture_responses_reasoning_item(event.get("item"), state_box, reasoning_chunks)
     elif ev_type == "response.function_call_arguments.delta":
         key = str(event.get("item_id") or event.get("call_id") or event.get("output_index", ""))
         if key not in calls_by_key:
@@ -366,10 +371,53 @@ async def _handle_responses_event(
         nested_error = response.get("error") if isinstance(response, Mapping) else None
         raise ProviderError(str(event.get("error") or nested_error or event.get("message") or "Responses stream failed"))
     elif ev_type in {"response.incomplete", "response.completed"}:
-        _finish_responses_stream(event.get("response"), state_box, incomplete=ev_type == "response.incomplete")
+        _finish_responses_stream(
+            event.get("response"), state_box, reasoning_chunks, incomplete=ev_type == "response.incomplete"
+        )
 
 
-def _finish_responses_stream(response: Any, state_box: dict[str, Any], *, incomplete: bool) -> None:
+def _strip_none(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _strip_none(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_strip_none(v) for v in value]
+    return value
+
+
+def _extract_reasoning_summary_text(item: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for entry in item.get("summary") or ():
+        if isinstance(entry, Mapping) and isinstance(entry.get("text"), str) and entry["text"]:
+            parts.append(entry["text"])
+    return "".join(parts)
+
+
+def _capture_responses_reasoning_item(
+    item: Any, state_box: dict[str, Any], reasoning_chunks: list[str]
+) -> None:
+    if not isinstance(item, Mapping) or item.get("type") != "reasoning":
+        return
+    cleaned = _strip_none(item)
+    items: list[dict[str, Any]] = state_box["reasoning_items"]
+    item_id = cleaned.get("id")
+    if item_id:
+        for idx, existing in enumerate(items):
+            if existing.get("id") == item_id:
+                items[idx] = cleaned
+                break
+        else:
+            items.append(cleaned)
+    else:
+        items.append(cleaned)
+    if not reasoning_chunks:
+        summary_text = _extract_reasoning_summary_text(cleaned)
+        if summary_text:
+            reasoning_chunks.append(summary_text)
+
+
+def _finish_responses_stream(
+    response: Any, state_box: dict[str, Any], reasoning_chunks: list[str], *, incomplete: bool
+) -> None:
     if incomplete:
         state_box["finish_reason"] = "length"
     if not isinstance(response, Mapping):
@@ -380,6 +428,20 @@ def _finish_responses_stream(response: Any, state_box: dict[str, Any], *, incomp
             raise ProviderError(str(details.get("message") or details["reason"]))
     else:
         state_box["finish_reason"] = str(response.get("status", "completed"))
+    output_items = response.get("output")
+    if isinstance(output_items, list):
+        completed_reasoning = [
+            _strip_none(item)
+            for item in output_items
+            if isinstance(item, Mapping) and item.get("type") == "reasoning"
+        ]
+        if completed_reasoning:
+            state_box["reasoning_items"] = completed_reasoning
+            if not reasoning_chunks:
+                for item in completed_reasoning:
+                    summary_text = _extract_reasoning_summary_text(item)
+                    if summary_text:
+                        reasoning_chunks.append(summary_text)
     state_box["usage"] = _parse_usage(response.get("usage"))
 
 
@@ -452,6 +514,11 @@ def _encode_responses_input(
             })
             continue
         if msg.role == "assistant":
+            raw_reasoning = msg.metadata.get("responses_reasoning_items")
+            if isinstance(raw_reasoning, list):
+                for item in raw_reasoning:
+                    if isinstance(item, Mapping):
+                        items.append(_strip_none(item))
             text = msg.plain_text()
             if text:
                 items.append({"role": "assistant", "content": [{"type": "output_text", "text": text}]})

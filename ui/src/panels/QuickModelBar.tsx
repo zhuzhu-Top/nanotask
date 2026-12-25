@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { ProviderSettingsView, ReasoningEffort } from "../generated/protocol";
 import { t } from "../i18n";
 
-const efforts: ReasoningEffort[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+const efforts: ReasoningEffort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const windows = [32000, 64000, 128000, 200000, 256000, 512000, 1000000];
 const compact = (n: number) => n === 1000000 ? "1M" : n >= 1000 && n % 1000 === 0 ? `${n / 1000}k` : n.toLocaleString();
 const chip = "rounded-md border border-line bg-surface px-2 py-1 text-xs text-ink hover:bg-surface-hover aria-pressed:border-accent aria-pressed:text-accent";

@@ -103,6 +103,8 @@ const zh: Record<string, string> = {
   medium: "中",
   high: "高",
   xhigh: "极高",
+  max: "最大",
+  "e.g. MiniMax-Internal-Model or gpt-5.6-sol": "例如 MiniMax-Internal-Model 或 gpt-5.6-sol",
   "(optional for local CodeBuddy proxy)": "（本地 CodeBuddy 代理可选）",
   "Leave blank if using local proxy without auth": "若使用无需认证的本地代理，请留空",
   "Global Custom System Instructions": "全局自定义系统指令",

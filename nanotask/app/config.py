@@ -23,7 +23,7 @@ class ProviderConfig(StrictConfig):
     base_url: str = "http://127.0.0.1:8765/v1"
     model: str = "gpt-5.6-sol"
     api_surface: Literal["responses", "chat"] = "responses"
-    reasoning_effort: Literal["off", "minimal", "low", "medium", "high", "xhigh"] = "off"
+    reasoning_effort: Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"] = "off"
     api_key_ref: str = "secret://openai_api_key"
     timeout: float = Field(default=60.0, gt=0)
     stall_timeout: float = Field(default=90.0, ge=0)
