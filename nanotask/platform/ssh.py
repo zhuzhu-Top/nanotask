@@ -1,21 +1,20 @@
-"""OpenSSH config parsing, ControlMaster multiplexing, and Remote Daemon SSH tunnel bootstrap."""
+"""Native asyncssh connection pooling, ~/.ssh/config parsing, and Remote Daemon tunnel."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import hashlib
-import os
 import shlex
-import shutil
 import socket
-import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+from weakref import WeakKeyDictionary
+
+import asyncssh
 
 from nanotask.platform.encoding import decode_output
-from nanotask.platform.paths import resolve_app_paths
-from nanotask.platform.process import ManagedProcess, spawn_managed_process
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,8 +27,24 @@ class SSHHostConfig:
     proxy_jump: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class SSHEndpoint:
+    """Normalized SSH connection descriptor used as a connection-pool key."""
+
+    host: str
+    port: int | None = None
+    identity_file: str | None = None
+    password: str | None = None
+
+    @property
+    def pool_key(self) -> tuple[str, int | None, str, str]:
+        ident = str(Path(self.identity_file).expanduser()) if self.identity_file else ""
+        pwd_hash = hashlib.sha256(self.password.encode("utf-8")).hexdigest() if self.password else ""
+        return (self.host.strip(), self.port, ident, pwd_hash)
+
+
 def parse_ssh_config(config_path: str | Path | None = None) -> list[SSHHostConfig]:
-    """Parse ~/.ssh/config Host blocks cleanly without third-party dependencies."""
+    """Parse ~/.ssh/config Host blocks for UI host discovery."""
     path = Path(config_path) if config_path is not None else Path.home() / ".ssh" / "config"
     if not path.exists():
         return []
@@ -73,100 +88,173 @@ def parse_ssh_config(config_path: str | Path | None = None) -> list[SSHHostConfi
     return hosts
 
 
-def ssh_executable() -> str:
-    found = shutil.which("ssh")
-    if not found:
-        raise FileNotFoundError("OpenSSH 'ssh' executable was not found in PATH")
-    return found
-
-
-def _control_socket_path(host: str) -> Path:
-    digest = hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
-    sock_dir = resolve_app_paths().cache_dir / "ssh-ctl"
-    sock_dir.mkdir(parents=True, exist_ok=True)
-    return sock_dir / f"ctl-{digest}.sock"
-
-
-def ensure_ssh_askpass_helper() -> Path:
-    """Create a secret-free SSH_ASKPASS helper script that echoes NANOTASK_SSH_PASS from env."""
-    helper_dir = resolve_app_paths().cache_dir / "ssh-askpass"
-    helper_dir.mkdir(parents=True, exist_ok=True)
-    py_exe = sys.executable
-    if os.name == "nt":
-        script = helper_dir / "askpass.cmd"
-        content = (
-            "@echo off\r\n"
-            f'"{py_exe}" -c "import os; print(os.environ.get(\'NANOTASK_SSH_PASS\', \'\'))"\r\n'
-        )
-        if not script.exists() or script.read_text(encoding="utf-8", errors="ignore") != content:
-            script.write_text(content, encoding="utf-8")
-        return script
-
-    script = helper_dir / "askpass.sh"
-    content = (
-        "#!/bin/sh\n"
-        f'exec {shlex.quote(py_exe)} -c "import os; print(os.environ.get(\'NANOTASK_SSH_PASS\', \'\'))"\n'
-    )
-    if not script.exists() or script.read_text(encoding="utf-8", errors="ignore") != content:
-        script.write_text(content, encoding="utf-8")
-        script.chmod(0o700)
-    return script
-
-
-def build_ssh_auth_env(password: str | None) -> dict[str, str] | None:
-    """Return SSH_ASKPASS env overrides when password authentication is configured."""
-    if not password:
-        return None
-    helper = ensure_ssh_askpass_helper()
-    return {
-        "SSH_ASKPASS": str(helper),
-        "SSH_ASKPASS_REQUIRE": "force",
-        "DISPLAY": "none",
-        "NANOTASK_SSH_PASS": password,
-    }
-
-
-def build_ssh_base_args(
-    host: str,
+def build_asyncssh_connect_kwargs(
+    endpoint: SSHEndpoint,
     *,
-    port: int | None = None,
-    identity_file: str | None = None,
-    password: str | None = None,
-    use_control_master: bool = True,
-    connect_timeout: int = 10,
-) -> list[str]:
-    args = [
-        ssh_executable(),
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        f"ConnectTimeout={connect_timeout}",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-    ]
-    if not password:
-        args.extend(["-o", "BatchMode=yes"])
-    else:
-        args.extend(["-o", "PreferredAuthentications=password,keyboard-interactive,publickey"])
-    # OpenSSH ControlMaster UNIX sockets are POSIX-only; Windows OpenSSH runs clean direct sessions.
-    if use_control_master and os.name != "nt":
-        sock = _control_socket_path(host)
-        args.extend([
-            "-o",
-            "ControlMaster=auto",
-            "-o",
-            f"ControlPath={sock}",
-            "-o",
-            "ControlPersist=600",
-        ])
-    if port is not None:
-        args.extend(["-p", str(port)])
-    if identity_file:
-        args.extend(["-i", str(Path(identity_file).expanduser())])
-    args.append(host)
-    return args
+    connect_timeout: float = 10.0,
+) -> tuple[str, dict[str, Any]]:
+    """Build (host, kwargs) for asyncssh.connect() from an SSHEndpoint."""
+    raw = endpoint.host.strip()
+    username: str | None = None
+    hostname = raw
+    if "@" in raw:
+        user_part, host_part = raw.rsplit("@", 1)
+        if user_part and host_part:
+            username = user_part
+            hostname = host_part
+
+    kwargs: dict[str, Any] = {
+        "known_hosts": None,
+        "keepalive_interval": 15,
+        "keepalive_count_max": 3,
+        "connect_timeout": connect_timeout,
+    }
+    if username is not None:
+        kwargs["username"] = username
+    if endpoint.port is not None:
+        kwargs["port"] = endpoint.port
+    if endpoint.identity_file:
+        kwargs["client_keys"] = [str(Path(endpoint.identity_file).expanduser())]
+    if endpoint.password:
+        kwargs["password"] = endpoint.password
+    return hostname, kwargs
+
+
+@dataclass(slots=True)
+class _PooledEntry:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    conn: asyncssh.SSHClientConnection | None = None
+    sftp: asyncssh.SFTPClient | None = None
+
+
+class SSHConnectionPool:
+    """Per-event-loop persistent asyncssh connection & SFTP client pool."""
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, int | None, str, str], _PooledEntry] = {}
+
+    def _entry(self, endpoint: SSHEndpoint) -> _PooledEntry:
+        key = endpoint.pool_key
+        entry = self._entries.get(key)
+        if entry is None:
+            entry = _PooledEntry()
+            self._entries[key] = entry
+        return entry
+
+    def is_connected(self, endpoint: SSHEndpoint) -> bool:
+        entry = self._entries.get(endpoint.pool_key)
+        return entry is not None and entry.conn is not None and not entry.conn.is_closed()
+
+    async def acquire_connection(
+        self,
+        endpoint: SSHEndpoint,
+        *,
+        connect_timeout: float = 10.0,
+    ) -> asyncssh.SSHClientConnection:
+        entry = self._entry(endpoint)
+        conn = entry.conn
+        if conn is not None and not conn.is_closed():
+            return conn
+        async with entry.lock:
+            if entry.conn is not None and not entry.conn.is_closed():
+                return entry.conn
+            await self._close_entry_locked(entry)
+            hostname, kwargs = build_asyncssh_connect_kwargs(
+                endpoint, connect_timeout=connect_timeout
+            )
+            entry.conn = await asyncssh.connect(hostname, **kwargs)
+            return entry.conn
+
+    async def acquire_sftp(
+        self,
+        endpoint: SSHEndpoint,
+        *,
+        connect_timeout: float = 10.0,
+    ) -> asyncssh.SFTPClient:
+        entry = self._entry(endpoint)
+        if entry.conn is not None and not entry.conn.is_closed() and entry.sftp is not None:
+            return entry.sftp
+        async with entry.lock:
+            if entry.conn is None or entry.conn.is_closed():
+                await self._close_entry_locked(entry)
+                hostname, kwargs = build_asyncssh_connect_kwargs(
+                    endpoint, connect_timeout=connect_timeout
+                )
+                entry.conn = await asyncssh.connect(hostname, **kwargs)
+            if entry.sftp is not None:
+                return entry.sftp
+            try:
+                entry.sftp = await entry.conn.start_sftp_client()
+            except (asyncssh.Error, OSError) as exc:
+                raise OSError(
+                    f"SFTP subsystem unavailable on '{endpoint.host}': {exc}"
+                ) from exc
+            return entry.sftp
+
+    async def invalidate(self, endpoint: SSHEndpoint) -> None:
+        entry = self._entries.get(endpoint.pool_key)
+        if entry is None:
+            return
+        async with entry.lock:
+            await self._close_entry_locked(entry)
+
+    async def close_endpoint(self, endpoint: SSHEndpoint) -> None:
+        entry = self._entries.pop(endpoint.pool_key, None)
+        if entry is None:
+            return
+        async with entry.lock:
+            await self._close_entry_locked(entry)
+
+    async def close_all(self) -> None:
+        entries = list(self._entries.values())
+        self._entries.clear()
+        for entry in entries:
+            async with entry.lock:
+                await self._close_entry_locked(entry)
+
+    @staticmethod
+    async def _close_entry_locked(entry: _PooledEntry) -> None:
+        sftp, entry.sftp = entry.sftp, None
+        if sftp is not None:
+            with contextlib.suppress(Exception):
+                sftp.exit()
+                await sftp.wait_closed()
+        conn, entry.conn = entry.conn, None
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+                await conn.wait_closed()
+
+
+_POOLS: WeakKeyDictionary[asyncio.AbstractEventLoop, SSHConnectionPool] = WeakKeyDictionary()
+
+
+def get_ssh_pool() -> SSHConnectionPool:
+    """Return the shared SSHConnectionPool bound to the currently running event loop."""
+    loop = asyncio.get_running_loop()
+    pool = _POOLS.get(loop)
+    if pool is None:
+        pool = SSHConnectionPool()
+        _POOLS[loop] = pool
+    return pool
+
+
+def is_ssh_endpoint_connected(endpoint: SSHEndpoint) -> bool:
+    """Return True if the active event loop currently holds a live connection to endpoint."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    pool = _POOLS.get(loop)
+    return pool.is_connected(endpoint) if pool is not None else False
+
+
+async def close_ssh_pool() -> None:
+    """Close all pooled asyncssh connections on the currently running event loop."""
+    loop = asyncio.get_running_loop()
+    pool = _POOLS.pop(loop, None)
+    if pool is not None:
+        await pool.close_all()
 
 
 def pick_free_loopback_port() -> int:
@@ -176,7 +264,7 @@ def pick_free_loopback_port() -> int:
 
 
 class RemoteDaemonTunnel:
-    """Mode A SSH host: launches remote headless `nanotask daemon` over an encrypted loopback tunnel."""
+    """Mode A SSH host: launches remote headless `nanotask daemon` over an asyncssh loopback tunnel."""
 
     def __init__(
         self,
@@ -187,6 +275,7 @@ class RemoteDaemonTunnel:
         local_port: int | None = None,
         port: int | None = None,
         identity_file: str | None = None,
+        password: str | None = None,
     ) -> None:
         self.host = host
         self.remote_python = remote_python
@@ -194,8 +283,20 @@ class RemoteDaemonTunnel:
         self.remote_port = remote_port or self.local_port
         self.ssh_port = port
         self.identity_file = identity_file
-        self._proc: ManagedProcess | None = None
+        self.password = password or None
+        self._conn: asyncssh.SSHClientConnection | None = None
+        self._listener: asyncssh.SSHListener | None = None
+        self._process: asyncssh.SSHClientProcess[bytes] | None = None
         self.token: str = ""
+
+    @property
+    def endpoint(self) -> SSHEndpoint:
+        return SSHEndpoint(
+            host=self.host,
+            port=self.ssh_port,
+            identity_file=self.identity_file,
+            password=self.password,
+        )
 
     @property
     def local_ws_url(self) -> str:
@@ -203,57 +304,50 @@ class RemoteDaemonTunnel:
 
     @property
     def is_running(self) -> bool:
-        return self._proc is not None and self._proc.process.returncode is None
-
-    def build_launch_command(self) -> list[str]:
-        base = build_ssh_base_args(
-            self.host,
-            port=self.ssh_port,
-            identity_file=self.identity_file,
-            use_control_master=False,
+        return (
+            self._conn is not None
+            and not self._conn.is_closed()
+            and self._process is not None
+            and self._process.returncode is None
         )
-        remote_cmd = (
+
+    def build_remote_daemon_command(self) -> str:
+        return (
             f"{shlex.quote(self.remote_python)} -m nanotask.cli.main daemon "
             f"--host 127.0.0.1 --port {self.remote_port}"
         )
-        # Insert tunnel options right before the target host argument.
-        tunnel_opts = [
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-L",
-            f"127.0.0.1:{self.local_port}:127.0.0.1:{self.remote_port}",
-        ]
-        return [*base[:-1], *tunnel_opts, base[-1], remote_cmd]
 
     async def start(self, *, ready_timeout: float = 20.0) -> str:
         if self.is_running:
             return self.token
-        argv = self.build_launch_command()
-        self._proc = await spawn_managed_process(
-            argv,
-            cwd=Path.cwd(),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout = self._proc.process.stdout
-        if stdout is None:
-            await self.close()
-            raise RuntimeError("SSH tunnel did not attach stdout")
-
+        hostname, kwargs = build_asyncssh_connect_kwargs(self.endpoint)
         try:
-            line = await asyncio.wait_for(stdout.readline(), timeout=ready_timeout)
+            self._conn = await asyncssh.connect(hostname, **kwargs)
+            self._listener = await self._conn.forward_local_port(
+                "127.0.0.1", self.local_port, "127.0.0.1", self.remote_port
+            )
+            self._process = await self._conn.create_process(
+                self.build_remote_daemon_command(), encoding=None
+            )
+            line = await asyncio.wait_for(
+                self._process.stdout.readline(), timeout=ready_timeout
+            )
         except TimeoutError as exc:
             await self.close()
             raise TimeoutError(
                 f"Remote nanotask daemon on '{self.host}' did not report ready within {ready_timeout}s"
             ) from exc
+        except Exception:
+            await self.close()
+            raise
 
         text = decode_output(line).strip()
         if not text.startswith("READY "):
             stderr_bytes = b""
-            if self._proc.process.stderr is not None:
-                with contextlib.suppress(TimeoutError):
-                    stderr_bytes = await asyncio.wait_for(self._proc.process.stderr.read(4096), timeout=1.0)
+            with contextlib.suppress(TimeoutError, OSError, asyncssh.Error):
+                stderr_bytes = await asyncio.wait_for(
+                    self._process.stderr.read(4096), timeout=1.0
+                )
             await self.close()
             raise RuntimeError(
                 f"Remote daemon handshake failed on '{self.host}': {text or decode_output(stderr_bytes)}"
@@ -262,6 +356,19 @@ class RemoteDaemonTunnel:
         return self.token
 
     async def close(self) -> None:
-        proc, self._proc = self._proc, None
+        proc, self._process = self._process, None
         if proc is not None:
-            await proc.terminate_tree()
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.close()
+                await asyncio.wait_for(proc.wait_closed(), timeout=2.0)
+        listener, self._listener = self._listener, None
+        if listener is not None:
+            with contextlib.suppress(Exception):
+                listener.close()
+                await listener.wait_closed()
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+                await conn.wait_closed()

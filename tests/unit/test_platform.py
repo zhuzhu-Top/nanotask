@@ -245,22 +245,124 @@ async def test_local_target_exec_command(tmp_path: Path) -> None:
     assert cmd_res.stdout.strip() == "ok"
 
 
-async def test_ssh_target_write_bytes_streams_large_payload_via_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+class _MemorySFTPFile:
+    def __init__(self, files: dict[str, bytes], path: str, mode: str) -> None:
+        self._files = files
+        self._path = path
+        self._mode = mode
+        self._buf = bytearray()
+
+    async def __aenter__(self) -> _MemorySFTPFile:
+        import asyncssh
+
+        if "r" in self._mode and self._path not in self._files:
+            raise asyncssh.SFTPNoSuchFile("not found")
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        if "w" in self._mode:
+            self._files[self._path] = bytes(self._buf)
+
+    async def read(self, size: int | None = None) -> bytes:
+        raw = self._files[self._path]
+        return raw[:size] if size is not None else raw
+
+    async def write(self, data: bytes) -> None:
+        self._buf.extend(data)
+
+
+class _MemorySFTP:
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+        self.dirs: set[str] = {"/", "/workspace"}
+        self.renames: list[tuple[str, str]] = []
+
+    def open(self, path: str, mode: str, *, encoding: str | None = None) -> _MemorySFTPFile:
+        assert encoding is None
+        return _MemorySFTPFile(self.files, path, mode)
+
+    async def stat(self, path: str) -> object:
+        import stat as stat_mod
+        from types import SimpleNamespace
+
+        import asyncssh
+
+        if path in self.dirs:
+            return SimpleNamespace(permissions=stat_mod.S_IFDIR | 0o755, size=0)
+        if path in self.files:
+            return SimpleNamespace(permissions=stat_mod.S_IFREG | 0o644, size=len(self.files[path]))
+        raise asyncssh.SFTPNoSuchFile("not found")
+
+    async def lstat(self, path: str) -> object:
+        return await self.stat(path)
+
+    async def mkdir(self, path: str) -> None:
+        import asyncssh
+
+        if path in self.dirs:
+            raise asyncssh.SFTPFileAlreadyExists("exists")
+        self.dirs.add(path)
+
+    async def posix_rename(self, src: str, dst: str) -> None:
+        self.renames.append((src, dst))
+        self.files[dst] = self.files.pop(src)
+
+    async def remove(self, path: str) -> None:
+        import asyncssh
+
+        if path not in self.files:
+            raise asyncssh.SFTPNoSuchFile("not found")
+        self.files.pop(path)
+
+    async def rmdir(self, path: str) -> None:
+        self.dirs.remove(path)
+
+    async def readdir(self, path: str) -> list[object]:
+        import stat as stat_mod
+        from types import SimpleNamespace
+
+        prefix = path.rstrip("/") + "/"
+        entries: list[object] = [
+            SimpleNamespace(filename=".", attrs=SimpleNamespace(permissions=stat_mod.S_IFDIR | 0o755, size=0)),
+            SimpleNamespace(filename="..", attrs=SimpleNamespace(permissions=stat_mod.S_IFDIR | 0o755, size=0)),
+        ]
+        for fpath, data in self.files.items():
+            if fpath.startswith(prefix) and "/" not in fpath[len(prefix):]:
+                entries.append(
+                    SimpleNamespace(
+                        filename=fpath[len(prefix):],
+                        attrs=SimpleNamespace(permissions=stat_mod.S_IFREG | 0o644, size=len(data)),
+                    )
+                )
+        return entries
+
+
+async def test_ssh_target_sftp_crud_and_atomic_write(monkeypatch: pytest.MonkeyPatch) -> None:
     ssh = SSHTarget("test", "/workspace")
-    captured: dict[str, object] = {}
+    fake_sftp = _MemorySFTP()
+    monkeypatch.setattr(ssh, "_sftp", AsyncMock(return_value=fake_sftp))
 
-    async def fake_ssh_exec(remote_cmd: str, *, stdin_data: bytes | None = None, **kwargs: object) -> CommandResult:
-        captured["cmd"] = remote_cmd
-        captured["stdin"] = stdin_data
-        return CommandResult(exit_code=0, stdout="", stderr="")
-
-    monkeypatch.setattr(ssh, "_ssh_exec", fake_ssh_exec)
-    big_payload = b"A" * 60_000  # Exceeds Windows 32KB CreateProcessW command-line limit
+    big_payload = b"A" * 60_000
     await ssh.write_bytes("native/large.m", big_payload)
-    assert isinstance(captured["cmd"], str)
-    assert len(captured["cmd"]) < 512
-    assert "cat >" in captured["cmd"] and "mv -f --" in captured["cmd"]
-    assert captured["stdin"] == big_payload
+    assert "/workspace/native" in fake_sftp.dirs
+    assert fake_sftp.renames and ".nttmp." in fake_sftp.renames[0][0]
+    assert fake_sftp.renames[0][1] == "/workspace/native/large.m"
+    assert await ssh.read_bytes("native/large.m") == big_payload
+    assert await ssh.read_bytes("native/large.m", max_bytes=16) == b"A" * 16
+
+    st = await ssh.stat("native/large.m")
+    assert st.exists and st.is_file and st.size == 60_000
+    assert not (await ssh.stat("native/missing.m")).exists
+
+    listing = await ssh.list_dir("native")
+    assert len(listing) == 1 and listing[0].path == "/workspace/native/large.m" and listing[0].size == 60_000
+
+    await ssh.move_path("native/large.m", "native/renamed.m")
+    assert not (await ssh.stat("native/large.m")).exists
+    await ssh.delete_path("native/renamed.m")
+    assert not (await ssh.stat("native/renamed.m")).exists
+    with pytest.raises(FileNotFoundError):
+        await ssh.read_bytes("native/renamed.m")
 
 
 def _glob_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[LocalTarget, SSHTarget, AsyncMock]:

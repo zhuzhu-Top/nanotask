@@ -1,16 +1,23 @@
-"""Unit tests for SSH host upsert/delete/persistence, askpass auth env, and PTY argv."""
+"""Unit tests for SSH host upsert/delete/persistence, asyncssh pooling, and native SSH PTY."""
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from typing import Any
+
+import asyncssh
+import pytest
 
 from nanotask.app import HarnessBuilder, HostConfig, HostRegistry, RunSupervisor
 from nanotask.core import ReplayProvider
 from nanotask.platform import (
     LocalTarget,
-    build_ssh_auth_env,
-    build_ssh_base_args,
-    build_ssh_pty_argv,
+    SSHConnectionPool,
+    SSHEndpoint,
+    SSHPTYSession,
+    build_asyncssh_connect_kwargs,
+    build_remote_shell_command,
 )
 from nanotask.server import ControlPlaneHub
 from nanotask.storage import SQLiteStore
@@ -93,21 +100,162 @@ async def test_ssh_host_upsert_delete_and_sqlite_persistence(tmp_path: Path) -> 
     assert hosts2.get_config("ssh://mac").password == "test-pass"
 
 
-def test_ssh_args_askpass_and_universal_pty_argv() -> None:
-    no_pwd_args = build_ssh_base_args("root@192.0.2.12", password=None)
-    assert "StrictHostKeyChecking=accept-new" in no_pwd_args
-    assert "BatchMode=yes" in no_pwd_args
+def test_asyncssh_connect_kwargs_and_remote_shell_command() -> None:
+    host, kwargs = build_asyncssh_connect_kwargs(SSHEndpoint(host="root@192.0.2.12"))
+    assert host == "192.0.2.12"
+    assert kwargs["username"] == "root"
+    assert kwargs["known_hosts"] is None
+    assert "password" not in kwargs
 
-    pwd_args = build_ssh_base_args("mac", password="test-pass")
-    assert "StrictHostKeyChecking=accept-new" in pwd_args
-    assert "BatchMode=yes" not in pwd_args
+    host2, kwargs2 = build_asyncssh_connect_kwargs(
+        SSHEndpoint(host="mac", port=2222, identity_file="~/.ssh/id_ed25519", password="test-pass")
+    )
+    assert host2 == "mac"
+    assert "username" not in kwargs2
+    assert kwargs2["port"] == 2222
+    assert kwargs2["password"] == "test-pass"
+    assert len(kwargs2["client_keys"]) == 1
 
-    auth_env = build_ssh_auth_env("test-pass")
-    assert auth_env is not None
-    assert auth_env["SSH_ASKPASS_REQUIRE"] == "force"
-    assert auth_env["NANOTASK_SSH_PASS"] == "test-pass"
-    assert Path(auth_env["SSH_ASKPASS"]).exists()
+    cmd = build_remote_shell_command("/data/ssh/root")
+    assert cmd is not None
+    assert "/system/bin/sh" in cmd
+    assert build_remote_shell_command("/") is None
 
-    pty_argv = build_ssh_pty_argv("root@192.0.2.12", workspace="/data/ssh/root")
-    assert "-tt" in pty_argv
-    assert "/system/bin/sh" in pty_argv[-1]
+
+async def test_ssh_connection_pool_reuse_and_sftp_unavailable_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    connect_calls = 0
+
+    class FakeSFTP:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def exit(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    class FakeConn:
+        def __init__(self, *, allow_sftp: bool = True) -> None:
+            self._closed = False
+            self._allow_sftp = allow_sftp
+            self.sftp_starts = 0
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        async def start_sftp_client(self) -> FakeSFTP:
+            self.sftp_starts += 1
+            if not self._allow_sftp:
+                raise asyncssh.ChannelOpenError(1, "sftp subsystem not found")
+            return FakeSFTP()
+
+        def close(self) -> None:
+            self._closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    allow_sftp = True
+
+    async def fake_connect(host: str, **kwargs: Any) -> FakeConn:
+        nonlocal connect_calls
+        connect_calls += 1
+        return FakeConn(allow_sftp=allow_sftp)
+
+    monkeypatch.setattr(asyncssh, "connect", fake_connect)
+    pool = SSHConnectionPool()
+    ep = SSHEndpoint(host="root@192.0.2.12")
+
+    c1 = await pool.acquire_connection(ep)
+    c2 = await pool.acquire_connection(ep)
+    assert c1 is c2
+    assert connect_calls == 1
+    assert pool.is_connected(ep) is True
+
+    s1 = await pool.acquire_sftp(ep)
+    s2 = await pool.acquire_sftp(ep)
+    assert s1 is s2
+    await pool.close_all()
+    assert pool.is_connected(ep) is False
+
+    # When remote sshd lacks sftp-server, acquire_sftp raises a clear OSError
+    allow_sftp = False
+    ep_no_sftp = SSHEndpoint(host="root@192.0.2.99")
+    with pytest.raises(OSError, match="SFTP subsystem unavailable"):
+        await pool.acquire_sftp(ep_no_sftp)
+    await pool.close_all()
+
+
+async def test_ssh_pty_session_streams_and_resizes_natively(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeStdin:
+        def __init__(self) -> None:
+            self.written: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            self.written.append(data)
+
+    class FakeStdout:
+        def __init__(self) -> None:
+            self._chunks: asyncio.Queue[bytes] = asyncio.Queue()
+            self._chunks.put_nowait(b"welcome\r\n")
+
+        async def read(self, _n: int) -> bytes:
+            return await self._chunks.get()
+
+        def finish(self) -> None:
+            self._chunks.put_nowait(b"")
+
+    class FakeProcess:
+        def __init__(self) -> None:
+            self.stdin = FakeStdin()
+            self.stdout = FakeStdout()
+            self.returncode: int | None = None
+            self.sizes: list[tuple[int, int]] = []
+
+        def change_terminal_size(self, width: int, height: int) -> None:
+            self.sizes.append((width, height))
+
+        async def wait(self) -> None:
+            self.returncode = 0
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdout.finish()
+
+        def close(self) -> None:
+            self.stdout.finish()
+
+    fake_proc = FakeProcess()
+    captured_create: dict[str, Any] = {}
+
+    class FakeConn:
+        async def create_process(self, *args: Any, **kwargs: Any) -> FakeProcess:
+            captured_create["args"] = args
+            captured_create["kwargs"] = kwargs
+            return fake_proc
+
+    class FakePool:
+        async def acquire_connection(self, endpoint: SSHEndpoint) -> FakeConn:
+            return FakeConn()
+
+    monkeypatch.setattr("nanotask.platform.pty.get_ssh_pool", lambda: FakePool())
+    session = SSHPTYSession(endpoint=SSHEndpoint(host="mac"), workspace="/Users/dev", cols=100, rows=30)
+    await session.start()
+    assert captured_create["kwargs"]["term_type"] == "xterm-256color"
+    assert captured_create["kwargs"]["term_size"] == (100, 30)
+
+    loop = asyncio.get_running_loop()
+    sub_id, replay, queue = session.subscribe(loop)
+    chunk = await asyncio.wait_for(queue.get(), timeout=2.0)
+    got = replay + (chunk or "")
+    assert "welcome" in got
+
+    session.write("ls\r")
+    assert fake_proc.stdin.written == [b"ls\r"]
+    session.resize(140, 40)
+    assert fake_proc.sizes == [(140, 40)]
+
+    session.unsubscribe(sub_id)
+    session.close()
+    assert session.is_alive is False

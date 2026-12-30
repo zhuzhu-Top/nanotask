@@ -1,4 +1,4 @@
-"""Cross-platform interactive PTY sessions (Windows ConPTY via pywinpty, POSIX pty, and SSH -tt PTY)."""
+"""Cross-platform interactive PTY sessions (Windows ConPTY, POSIX pty, and native asyncssh PTY)."""
 
 from __future__ import annotations
 
@@ -17,9 +17,11 @@ import threading
 from collections import deque
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
-from nanotask.platform.ssh import build_ssh_base_args
+import asyncssh
+
+from nanotask.platform.ssh import SSHEndpoint, get_ssh_pool
 
 _MAX_SCROLLBACK_CHARS = 200_000
 
@@ -51,42 +53,36 @@ def default_local_shell() -> tuple[list[str], str]:
     return [shell, "-i"], Path(shell).name
 
 
-def build_ssh_pty_argv(
-    ssh_host: str,
-    *,
-    workspace: str = "",
-    ssh_port: int | None = None,
-    identity_file: str | None = None,
-    password: str | None = None,
-) -> list[str]:
-    """Build an interactive `ssh -tt` command that allocates a remote PTY in the target workspace."""
-    base = build_ssh_base_args(
-        ssh_host,
-        port=ssh_port,
-        identity_file=identity_file,
-        password=password,
-        use_control_master=False,
-    )
-    # Remove BatchMode=yes so interactive SSH works cleanly while keeping KeepAlive options.
-    filtered: list[str] = []
-    i = 0
-    while i < len(base):
-        if base[i] == "-o" and i + 1 < len(base) and base[i + 1] == "BatchMode=yes":
-            i += 2
-            continue
-        filtered.append(base[i])
-        i += 1
-    host_arg = filtered[-1]
-    prefix = filtered[:-1]
-    if workspace and workspace not in {".", "/"}:
-        # Compatible with Linux bash, macOS zsh (with -il for completion & PATH), and Android /bin/sh or /system/bin/sh
-        remote_cmd = (
-            f"cd {shlex.quote(workspace)} 2>/dev/null || true; "
+class TerminalSession(Protocol):
+    """Common interactive terminal contract implemented by local PTYSession and remote SSHPTYSession."""
+
+    shell_name: str
+    cols: int
+    rows: int
+    exit_code: int | None
+    pid: int | None
+
+    @property
+    def is_alive(self) -> bool: ...
+
+    def get_scrollback(self) -> str: ...
+    def subscribe(self, loop: asyncio.AbstractEventLoop) -> tuple[int, str, asyncio.Queue[str | None]]: ...
+    def unsubscribe(self, sub_id: int) -> None: ...
+    def write(self, data: str) -> None: ...
+    def resize(self, cols: int, rows: int) -> None: ...
+    def close(self) -> None: ...
+
+
+def build_remote_shell_command(workspace: str = "") -> str | None:
+    """Return a POSIX command that enters workspace and execs an interactive login shell, or None for default shell."""
+    clean = workspace.strip()
+    if clean and clean not in {".", "/"}:
+        return (
+            f"cd {shlex.quote(clean)} 2>/dev/null || true; "
             's=${SHELL:-}; [ -x "$s" ] || s=$(command -v zsh || command -v bash || command -v sh || echo /system/bin/sh); '
             'case "$s" in */zsh|*/bash) exec "$s" -il ;; *) exec "$s" ;; esac'
         )
-        return [*prefix, "-tt", host_arg, remote_cmd]
-    return [*prefix, "-tt", host_arg]
+    return None
 
 
 class PTYSession:
@@ -395,4 +391,170 @@ def spawn_pty(
         env=env,
     )
     session.start(on_exit=on_exit)
+    return session
+
+
+class SSHPTYSession:
+    """Native asyncssh interactive PTY channel without a local PTY wrapper."""
+
+    def __init__(
+        self,
+        *,
+        endpoint: SSHEndpoint,
+        workspace: str = "",
+        shell_name: str = "",
+        cols: int = 120,
+        rows: int = 30,
+    ) -> None:
+        self.endpoint = endpoint
+        self.workspace = workspace
+        self.shell_name = shell_name or f"ssh:{endpoint.host}"
+        self.cols = max(20, cols)
+        self.rows = max(5, rows)
+
+        self._scrollback: deque[str] = deque()
+        self._scrollback_len = 0
+        self._subscribers: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Queue[str | None]]] = {}
+        self._next_sub_id = 1
+        self._closed = False
+        self.exit_code: int | None = None
+        self.pid: int | None = None
+
+        self._proc: asyncssh.SSHClientProcess[bytes] | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._on_exit: Callable[[int], None] | None = None
+
+    @property
+    def is_alive(self) -> bool:
+        return (
+            not self._closed
+            and self.exit_code is None
+            and self._proc is not None
+            and self._proc.returncode is None
+        )
+
+    async def start(self, *, on_exit: Callable[[int], None] | None = None) -> None:
+        self._on_exit = on_exit
+        conn = await get_ssh_pool().acquire_connection(self.endpoint)
+        remote_cmd = build_remote_shell_command(self.workspace)
+        if remote_cmd is not None:
+            self._proc = await conn.create_process(
+                remote_cmd,
+                term_type="xterm-256color",
+                term_size=(self.cols, self.rows),
+                encoding=None,
+            )
+        else:
+            self._proc = await conn.create_process(
+                term_type="xterm-256color",
+                term_size=(self.cols, self.rows),
+                encoding=None,
+            )
+        self._reader_task = asyncio.create_task(
+            self._read_loop(), name=f"nanotask-ssh-pty-{self.endpoint.host}"
+        )
+
+    async def _read_loop(self) -> None:
+        proc = self._proc
+        try:
+            while not self._closed and proc is not None:
+                chunk = await proc.stdout.read(4096)
+                if not chunk:
+                    break
+                self._publish(chunk.decode("utf-8", errors="replace"))
+        except (asyncio.CancelledError, asyncssh.Error, OSError):
+            pass
+        finally:
+            code = 0
+            if proc is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                if isinstance(proc.returncode, int):
+                    code = proc.returncode
+            self._mark_exited(code)
+
+    def _publish(self, text: str) -> None:
+        self._scrollback.append(text)
+        self._scrollback_len += len(text)
+        while self._scrollback_len > _MAX_SCROLLBACK_CHARS and self._scrollback:
+            popped = self._scrollback.popleft()
+            self._scrollback_len -= len(popped)
+        for loop, queue in list(self._subscribers.values()):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(PTYSession._safe_put, queue, text)
+
+    def _mark_exited(self, code: int) -> None:
+        if self.exit_code is None:
+            self.exit_code = code
+        for loop, queue in list(self._subscribers.values()):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(PTYSession._safe_put, queue, None)
+        if self._on_exit is not None:
+            with contextlib.suppress(Exception):
+                self._on_exit(code)
+
+    def get_scrollback(self) -> str:
+        return strip_terminal_queries("".join(self._scrollback))
+
+    def subscribe(self, loop: asyncio.AbstractEventLoop) -> tuple[int, str, asyncio.Queue[str | None]]:
+        queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=512)
+        sub_id = self._next_sub_id
+        self._next_sub_id += 1
+        replay = strip_terminal_queries("".join(self._scrollback))
+        self._subscribers[sub_id] = (loop, queue)
+        if self.exit_code is not None:
+            PTYSession._safe_put(queue, None)
+        return sub_id, replay, queue
+
+    def unsubscribe(self, sub_id: int) -> None:
+        self._subscribers.pop(sub_id, None)
+
+    def write(self, data: str) -> None:
+        if self._closed or not data or self._proc is None:
+            return
+        with contextlib.suppress(Exception):
+            self._proc.stdin.write(data.encode("utf-8", errors="replace"))
+
+    def resize(self, cols: int, rows: int) -> None:
+        self.cols = max(20, min(cols, 500))
+        self.rows = max(5, min(rows, 200))
+        if self._closed or self._proc is None:
+            return
+        with contextlib.suppress(Exception):
+            self._proc.change_terminal_size(self.cols, self.rows)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        task, self._reader_task = self._reader_task, None
+        if task is not None and not task.done():
+            task.cancel()
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+            with contextlib.suppress(Exception):
+                proc.close()
+        self._mark_exited(self.exit_code if self.exit_code is not None else -1)
+
+
+async def spawn_ssh_pty(
+    *,
+    endpoint: SSHEndpoint,
+    workspace: str = "",
+    shell_name: str = "",
+    cols: int = 120,
+    rows: int = 30,
+    on_exit: Callable[[int], None] | None = None,
+) -> SSHPTYSession:
+    """Open a native interactive SSH PTY channel over the pooled asyncssh connection."""
+    session = SSHPTYSession(
+        endpoint=endpoint,
+        workspace=workspace,
+        shell_name=shell_name,
+        cols=cols,
+        rows=rows,
+    )
+    await session.start(on_exit=on_exit)
     return session

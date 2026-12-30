@@ -240,7 +240,7 @@ async def test_ssh_targets_share_endpoint_capacity(monkeypatch: pytest.MonkeyPat
         await release.wait()
         return CommandResult(0, "", "")
 
-    monkeypatch.setattr("nanotask.platform.target.run_command", run)
+    monkeypatch.setattr(SSHTarget, "_run_remote_process", run)
     targets = [SSHTarget("test", f"/workspace/{i}") for i in range(5)]
     tasks = [asyncio.create_task(t.exec_command("true")) for t in targets[:3]]
     try:
@@ -278,18 +278,30 @@ async def test_grep_prunes_noise_unless_explicitly_requested(
 
 
 async def test_ssh_patch_preflight_rejects_symlink_without_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    import asyncssh
+
     target = SSHTarget("test", "/workspace")
-    ssh = AsyncMock(side_effect=[
-        CommandResult(0, "", ""), CommandResult(0, "N 0\n", ""),
-        CommandResult(1, "", ""),  # a component of the second path is a symlink
-    ])
-    monkeypatch.setattr(target, "_ssh_exec", ssh)
+    checked: list[str] = []
+
+    class FakeSFTP:
+        async def lstat(self, path: str) -> object:
+            checked.append(path)
+            if path == "/workspace/link":
+                return SimpleNamespace(permissions=stat_mod.S_IFLNK | 0o777, size=0)
+            raise asyncssh.SFTPNoSuchFile("missing")
+
+        async def stat(self, path: str) -> object:
+            raise asyncssh.SFTPNoSuchFile("missing")
+
+    monkeypatch.setattr(target, "_sftp", AsyncMock(return_value=FakeSFTP()))
     result = await apply_patch(target, _patch(
         "*** Add File: new.txt", "+new", "*** Add File: link/other.txt", "+other",
     ), None)
     assert result.is_error and "cannot validate remote path" in result.plain_text()
-    assert ssh.await_count == 3
-    assert "[ ! -L /workspace/link ]" in ssh.await_args_list[2].args[0]
+    assert "/workspace/link" in checked
 
 
 async def test_empty_file_add_and_delete_still_emit_diffs(tmp_path: Path) -> None:

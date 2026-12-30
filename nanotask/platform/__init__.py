@@ -17,9 +17,12 @@ from nanotask.platform.process import (
 )
 from nanotask.platform.pty import (
     PTYSession,
-    build_ssh_pty_argv,
+    SSHPTYSession,
+    TerminalSession,
+    build_remote_shell_command,
     default_local_shell,
     spawn_pty,
+    spawn_ssh_pty,
 )
 from nanotask.platform.sandbox import PathSandbox, SandboxViolationError
 from nanotask.platform.secrets import (
@@ -43,9 +46,13 @@ from nanotask.platform.snapshots import (
 )
 from nanotask.platform.ssh import (
     RemoteDaemonTunnel,
+    SSHConnectionPool,
+    SSHEndpoint,
     SSHHostConfig,
-    build_ssh_auth_env,
-    build_ssh_base_args,
+    build_asyncssh_connect_kwargs,
+    close_ssh_pool,
+    get_ssh_pool,
+    is_ssh_endpoint_connected,
     parse_ssh_config,
     pick_free_loopback_port,
 )
@@ -66,7 +73,10 @@ __all__ = [
     "RestoreFileImpact",
     "RestoreOutcome",
     "RestorePreview",
+    "SSHConnectionPool",
+    "SSHEndpoint",
     "SSHHostConfig",
+    "SSHPTYSession",
     "SSHTarget",
     "SandboxViolationError",
     "SecretBackendKind",
@@ -75,16 +85,19 @@ __all__ = [
     "SecretStoreError",
     "SnapshotBackend",
     "SnapshotRecord",
+    "TerminalSession",
     "WorkspaceSnapshotManager",
-    "build_ssh_auth_env",
-    "build_ssh_base_args",
-    "build_ssh_pty_argv",
+    "build_asyncssh_connect_kwargs",
+    "build_remote_shell_command",
+    "close_ssh_pool",
     "console_encoding",
     "create_secret_store",
     "decode_output",
     "decode_stream_chunk",
     "default_local_shell",
     "format_command",
+    "get_ssh_pool",
+    "is_ssh_endpoint_connected",
     "list_filesystem_roots",
     "list_quick_dirs",
     "local_shell_info",
@@ -95,4 +108,5 @@ __all__ = [
     "run_command",
     "spawn_managed_process",
     "spawn_pty",
+    "spawn_ssh_pty",
 ]

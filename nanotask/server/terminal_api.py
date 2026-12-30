@@ -14,11 +14,11 @@ from aiohttp import WSMsgType, web
 
 from nanotask.core import new_id, utc_now_iso
 from nanotask.platform import (
-    PTYSession,
-    build_ssh_auth_env,
-    build_ssh_pty_argv,
+    SSHEndpoint,
+    TerminalSession,
     default_local_shell,
     spawn_pty,
+    spawn_ssh_pty,
 )
 from nanotask.server.hub import ControlPlaneHub
 
@@ -30,7 +30,7 @@ class TerminalEntry:
     host_id: str
     cwd: str
     shell: str
-    session: PTYSession
+    session: TerminalSession
     created_at: str = field(default_factory=utc_now_iso)
 
     def snapshot(self) -> dict[str, Any]:
@@ -80,7 +80,7 @@ class TerminalManager:
             })
         return items
 
-    def create(
+    async def create(
         self,
         *,
         host_id: str = "local",
@@ -90,34 +90,39 @@ class TerminalManager:
         initial_command: str = "",
     ) -> TerminalEntry:
         cfg = self.hub.hosts.get_config(host_id)
-        pty_env: dict[str, str] | None = None
+        pty_session: TerminalSession
         if cfg.mode == "local":
             cwd = Path(cfg.workspace).expanduser().resolve()
             if not cwd.is_dir():
                 cwd = Path.cwd()
             argv, shell_name = default_local_shell()
             display_title = title.strip() or shell_name
+            pty_session = spawn_pty(
+                cwd=cwd,
+                argv=argv,
+                shell_name=shell_name,
+                cols=cols,
+                rows=rows,
+            )
+            resolved_cwd = str(cwd)
         else:
-            cwd = Path.cwd()
-            argv = build_ssh_pty_argv(
-                cfg.host,
-                workspace=cfg.workspace,
-                ssh_port=cfg.port,
+            shell_name = f"ssh:{cfg.id}"
+            display_title = title.strip() or f"ssh · {cfg.id.removeprefix('ssh://')}"
+            endpoint = SSHEndpoint(
+                host=cfg.host,
+                port=cfg.port,
                 identity_file=cfg.identity_file or None,
                 password=cfg.password or None,
             )
-            pty_env = build_ssh_auth_env(cfg.password or None)
-            shell_name = f"ssh:{cfg.id}"
-            display_title = title.strip() or f"ssh · {cfg.id.removeprefix('ssh://')}"
+            pty_session = await spawn_ssh_pty(
+                endpoint=endpoint,
+                workspace=cfg.workspace,
+                shell_name=shell_name,
+                cols=cols,
+                rows=rows,
+            )
+            resolved_cwd = cfg.workspace
 
-        pty_session = spawn_pty(
-            cwd=cwd,
-            argv=argv,
-            shell_name=shell_name,
-            cols=cols,
-            rows=rows,
-            env=pty_env,
-        )
         if initial_command.strip():
             pty_session.write(initial_command.rstrip("\r\n") + "\r")
 
@@ -126,7 +131,7 @@ class TerminalManager:
             terminal_id=tid,
             title=display_title,
             host_id=host_id,
-            cwd=str(cwd if cfg.mode == "local" else cfg.workspace),
+            cwd=resolved_cwd,
             shell=shell_name,
             session=pty_session,
         )
@@ -364,7 +369,7 @@ def register_terminal_routes(app: web.Application, hub: ControlPlaneHub) -> Term
         body = await request.json() if request.can_read_body else {}
         host_id = str(body.get("host_id") or hub.projection.snapshot.active_host_id or "local")
         try:
-            entry = manager.create(
+            entry = await manager.create(
                 host_id=host_id,
                 title=str(body.get("title") or ""),
                 cols=int(body.get("cols") or 120),

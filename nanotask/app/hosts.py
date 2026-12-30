@@ -8,7 +8,16 @@ from typing import Literal
 
 from nanotask.app.config import HostConfig
 from nanotask.core import ExecutionTarget
-from nanotask.platform import LocalTarget, RemoteDaemonTunnel, SSHTarget, parse_ssh_config
+from nanotask.platform import (
+    LocalTarget,
+    RemoteDaemonTunnel,
+    SSHEndpoint,
+    SSHTarget,
+    close_ssh_pool,
+    get_ssh_pool,
+    is_ssh_endpoint_connected,
+    parse_ssh_config,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,11 +58,21 @@ class HostRegistry:
     async def remove(self, host_id: str) -> bool:
         if host_id == "local":
             raise ValueError("cannot remove the built-in 'local' host")
-        if host_id not in self._configs:
+        cfg = self._configs.get(host_id)
+        if cfg is None:
             return False
         tunnel = self._tunnels.pop(host_id, None)
         if tunnel is not None:
             await tunnel.close()
+        if cfg.mode != "local":
+            await get_ssh_pool().close_endpoint(
+                SSHEndpoint(
+                    host=cfg.host,
+                    port=cfg.port,
+                    identity_file=cfg.identity_file or None,
+                    password=cfg.password or None,
+                )
+            )
         self._configs.pop(host_id, None)
         return True
 
@@ -61,7 +80,19 @@ class HostRegistry:
         statuses: list[HostStatus] = []
         for cfg in self._configs.values():
             tunnel = self._tunnels.get(cfg.id)
-            connected = True if cfg.mode == "local" else (tunnel.is_running if tunnel else False)
+            if cfg.mode == "local":
+                connected = True
+            elif cfg.mode == "ssh_daemon":
+                connected = tunnel.is_running if tunnel else False
+            else:
+                connected = is_ssh_endpoint_connected(
+                    SSHEndpoint(
+                        host=cfg.host,
+                        port=cfg.port,
+                        identity_file=cfg.identity_file or None,
+                        password=cfg.password or None,
+                    )
+                )
             statuses.append(
                 HostStatus(
                     id=cfg.id,
@@ -135,6 +166,7 @@ class HostRegistry:
             remote_python=cfg.remote_python,
             port=cfg.port,
             identity_file=cfg.identity_file or None,
+            password=cfg.password or None,
         )
         await tunnel.start()
         self._tunnels[host_id] = tunnel
@@ -144,3 +176,4 @@ class HostRegistry:
         for tunnel in list(self._tunnels.values()):
             await tunnel.close()
         self._tunnels.clear()
+        await close_ssh_pool()

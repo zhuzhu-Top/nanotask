@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import contextlib
 import fnmatch
 import inspect
 import json
@@ -18,12 +18,15 @@ from pathlib import Path, PurePosixPath
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
+import asyncssh
+
 from nanotask.core import ExecutionTarget, ToolContext
-from nanotask.core.cancellation import CancellationToken, cancellation_slot
+from nanotask.core.cancellation import CancellationToken, RunCancelledError, cancellation_slot
 from nanotask.core.protocols import CommandResult, FileStat
+from nanotask.platform.encoding import decode_output
 from nanotask.platform.process import run_command
 from nanotask.platform.sandbox import PathSandbox, SandboxViolationError
-from nanotask.platform.ssh import build_ssh_auth_env, build_ssh_base_args
+from nanotask.platform.ssh import SSHEndpoint, get_ssh_pool
 
 _SSH_CONCURRENCY = 3
 _SSH_SLOTS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str, int | None], asyncio.Semaphore]
@@ -306,8 +309,50 @@ def workspace_path(target: ExecutionTarget, path: str) -> str:
     return path
 
 
+def _map_sftp_error(exc: asyncssh.SFTPError, remote: str, op: str) -> OSError:
+    msg = f"remote {op} failed ({remote}): {exc}"
+    if isinstance(exc, asyncssh.SFTPNoSuchFile):
+        return FileNotFoundError(msg)
+    if isinstance(exc, asyncssh.SFTPPermissionDenied):
+        return PermissionError(msg)
+    return OSError(msg)
+
+
+async def _sftp_makedirs(sftp: asyncssh.SFTPClient, directory: str) -> None:
+    norm = _normalize_posix(PurePosixPath(directory))
+    if norm == "/":
+        return
+    try:
+        attrs = await sftp.stat(norm)
+        if attrs.permissions is not None and stat.S_ISDIR(attrs.permissions):
+            return
+        raise NotADirectoryError(norm)
+    except asyncssh.SFTPNoSuchFile:
+        pass
+    current = ""
+    for part in PurePosixPath(norm).parts[1:]:
+        current = f"{current}/{part}"
+        try:
+            await sftp.mkdir(current)
+        except asyncssh.SFTPFileAlreadyExists:
+            continue
+        except asyncssh.SFTPError:
+            attrs = await sftp.stat(current)
+            if attrs.permissions is None or not stat.S_ISDIR(attrs.permissions):
+                raise
+
+
+async def _sftp_replace(sftp: asyncssh.SFTPClient, src: str, dst: str) -> None:
+    try:
+        await sftp.posix_rename(src, dst)
+    except asyncssh.SFTPOpUnsupported:
+        with contextlib.suppress(asyncssh.SFTPNoSuchFile):
+            await sftp.remove(dst)
+        await sftp.rename(src, dst)
+
+
 class SSHTarget:
-    """Mode B agentless ExecutionTarget over OpenSSH."""
+    """Mode B agentless ExecutionTarget over native asyncssh (SFTP + multiplexed SSH channels)."""
 
     def __init__(
         self,
@@ -331,6 +376,18 @@ class SSHTarget:
         self.allow_outside_read = allow_outside_read
         self.allow_outside_write = allow_outside_write
 
+    @property
+    def endpoint(self) -> SSHEndpoint:
+        return SSHEndpoint(
+            host=self.host,
+            port=self.port,
+            identity_file=self.identity_file,
+            password=self.password,
+        )
+
+    async def _sftp(self) -> asyncssh.SFTPClient:
+        return await get_ssh_pool().acquire_sftp(self.endpoint)
+
     def resolve_remote_path(self, path: str = ".", *, write: bool = False) -> str:
         if "\x00" in path:
             raise SandboxViolationError("remote path contains NUL byte")
@@ -350,28 +407,105 @@ class SSHTarget:
         return normalized
 
     async def validate_workspace_path(self, path: str, *, write: bool = False) -> str:
-        """Check containment and reject remote symlinks below the workspace root."""
+        """Check containment and reject remote symlinks below the workspace root via SFTP lstat."""
         remote = self.resolve_remote_path(path, write=write)
         root = PurePosixPath(self.workspace)
         requested = PurePosixPath(remote)
         if not requested.is_relative_to(root):
             raise SandboxViolationError(f"path escapes workspace: {path}")
-        checks = []
+        sftp = await self._sftp()
         for entry in (requested, *requested.parents):
             if entry == root:
                 break
-            quoted = shlex.quote(str(entry))
-            checks.append(f"[ ! -L {quoted} ]")
-            if entry != requested:
-                checks.append(f"{{ [ ! -e {quoted} ] || [ -d {quoted} ]; }}")
-        if checks:
-            result = await self._ssh_exec(" && ".join(checks))
-            if result.exit_code != 0 or result.timed_out:
+            try:
+                attrs = await sftp.lstat(str(entry))
+            except asyncssh.SFTPNoSuchFile:
+                continue
+            except asyncssh.SFTPError as exc:
+                raise SandboxViolationError(f"cannot validate remote path: {path}") from exc
+            mode = attrs.permissions or 0
+            if stat.S_ISLNK(mode):
+                raise SandboxViolationError(f"cannot validate remote path: {path}")
+            if entry != requested and not stat.S_ISDIR(mode):
                 raise SandboxViolationError(f"cannot validate remote path: {path}")
         return remote
 
     async def validate_write_path(self, path: str) -> str:
         return await self.validate_workspace_path(path, write=True)
+
+    async def _run_remote_process(
+        self,
+        remote_cmd: str,
+        *,
+        timeout: float = 60.0,
+        cancel: CancellationToken | None = None,
+        stdin_data: bytes | None = None,
+    ) -> CommandResult:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        pool = get_ssh_pool()
+        conn = await pool.acquire_connection(self.endpoint, connect_timeout=min(timeout, 10.0))
+        try:
+            proc: asyncssh.SSHClientProcess[bytes] = await conn.create_process(
+                remote_cmd, encoding=None
+            )
+        except (asyncssh.DisconnectError, asyncssh.ConnectionLost, asyncssh.ChannelOpenError):
+            await pool.invalidate(self.endpoint)
+            raise
+
+        try:
+            if cancel is not None and cancel.is_cancelled:
+                _kill_ssh_process(proc)
+                raise RunCancelledError(cancel.reason or "remote command cancelled")
+            if stdin_data is not None:
+                proc.stdin.write(stdin_data)
+            proc.stdin.write_eof()
+
+            async def _collect() -> tuple[bytes, bytes, int]:
+                out_b, err_b = await asyncio.gather(proc.stdout.read(), proc.stderr.read())
+                await proc.wait()
+                code = proc.returncode if proc.returncode is not None else -1
+                return out_b, err_b, code
+
+            collect_task = asyncio.create_task(_collect())
+            cancel_task = asyncio.create_task(cancel.wait()) if cancel is not None else None
+            wait_set: set[asyncio.Task[object]] = {collect_task}
+            if cancel_task is not None:
+                wait_set.add(cancel_task)
+            try:
+                done, _ = await asyncio.wait(
+                    wait_set, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                if cancel_task is not None:
+                    cancel_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await cancel_task
+
+            if not done:
+                collect_task.cancel()
+                _kill_ssh_process(proc)
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await collect_task
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait_closed(), timeout=1.0)
+                return CommandResult(exit_code=-1, stdout="", stderr="", timed_out=True)
+            if cancel is not None and cancel.is_cancelled:
+                collect_task.cancel()
+                _kill_ssh_process(proc)
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await collect_task
+                raise RunCancelledError(cancel.reason or "remote command cancelled")
+            out_bytes, err_bytes, exit_code = await collect_task
+            return CommandResult(
+                exit_code=exit_code,
+                stdout=decode_output(out_bytes),
+                stderr=decode_output(err_bytes),
+                timed_out=False,
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                proc.close()
 
     async def _ssh_exec(
         self,
@@ -381,33 +515,22 @@ class SSHTarget:
         cancel: CancellationToken | None = None,
         stdin_data: bytes | None = None,
     ) -> CommandResult:
-        argv = [
-            *build_ssh_base_args(
-                self.host,
-                port=self.port,
-                identity_file=self.identity_file,
-                password=self.password,
-            ),
-            remote_cmd,
-        ]
         # Workspace-specific targets still share one connection budget per SSH endpoint.
         key = (asyncio.get_running_loop(), self.host.rsplit("@", 1)[-1].casefold(), self.port)
         slots = _SSH_SLOTS.get(key)
         if slots is None:
             slots = _SSH_SLOTS[key] = asyncio.Semaphore(_SSH_CONCURRENCY)
         async with cancellation_slot(slots, cancel):
-            return await run_command(
-                argv,
-                cwd=Path.cwd(),
-                timeout=timeout,
-                env=build_ssh_auth_env(self.password),
-                cancel=cancel,
-                stdin_data=stdin_data,
+            return await self._run_remote_process(
+                remote_cmd, timeout=timeout, cancel=cancel, stdin_data=stdin_data
             )
 
     async def probe(self, *, timeout: float = 10.0) -> tuple[bool, str, str, str]:
         """Verify SSH reachability and detect remote home directory + OS string."""
-        res = await self._ssh_exec("echo __NT_OK__ && pwd && uname -srm", timeout=timeout)
+        try:
+            res = await self._ssh_exec("echo __NT_OK__ && pwd && uname -srm", timeout=timeout)
+        except (asyncssh.Error, OSError, TimeoutError) as exc:
+            return False, self.workspace, "", str(exc).strip()[:240]
         lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
         if res.exit_code == 0 and "__NT_OK__" in lines:
             idx = lines.index("__NT_OK__")
@@ -420,78 +543,103 @@ class SSHTarget:
 
     async def read_bytes(self, path: str, *, max_bytes: int | None = None) -> bytes:
         remote = self.resolve_remote_path(path, write=False)
-        q = shlex.quote(remote)
-        # Avoid GNU-only `base64 -w 0` so macOS BSD and Android Toybox work identically.
-        cmd = f"head -c {int(max_bytes)} < {q} | base64" if max_bytes is not None else f"base64 < {q}"
-        res = await self._ssh_exec(cmd)
-        if res.exit_code != 0:
-            raise FileNotFoundError(f"remote read failed ({remote}): {res.stderr.strip()}")
-        return base64.b64decode(res.stdout.encode("ascii"))
+        sftp = await self._sftp()
+        try:
+            async with sftp.open(remote, "rb", encoding=None) as fh:
+                data: bytes | str = await fh.read(max_bytes) if max_bytes is not None else await fh.read()
+            return data if isinstance(data, bytes) else data.encode("utf-8")
+        except asyncssh.SFTPError as exc:
+            raise _map_sftp_error(exc, remote, "read") from exc
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         remote = self.resolve_remote_path(path, write=True)
         parent = str(PurePosixPath(remote).parent)
         tmp_remote = f"{remote}.nttmp.{uuid4().hex[:8]}"
-        q_parent = shlex.quote(parent)
-        q_tmp = shlex.quote(tmp_remote)
-        q_remote = shlex.quote(remote)
-        cmd = (
-            f"mkdir -p -- {q_parent} && "
-            f"(cat > {q_tmp} && mv -f -- {q_tmp} {q_remote} || {{ rm -f -- {q_tmp}; exit 1; }})"
-        )
-        res = await self._ssh_exec(cmd, stdin_data=data)
-        if res.exit_code != 0:
-            raise OSError(f"remote write failed ({remote}): {res.stderr.strip()}")
+        sftp = await self._sftp()
+        try:
+            await _sftp_makedirs(sftp, parent)
+            async with sftp.open(tmp_remote, "wb", encoding=None) as fh:
+                await fh.write(data)
+            await _sftp_replace(sftp, tmp_remote, remote)
+        except asyncssh.SFTPError as exc:
+            with contextlib.suppress(Exception):
+                await sftp.remove(tmp_remote)
+            raise _map_sftp_error(exc, remote, "write") from exc
+        except Exception:
+            with contextlib.suppress(Exception):
+                await sftp.remove(tmp_remote)
+            raise
+
+    async def mkdir(self, path: str) -> None:
+        remote = await self.validate_write_path(path)
+        sftp = await self._sftp()
+        try:
+            await _sftp_makedirs(sftp, remote)
+        except asyncssh.SFTPError as exc:
+            raise _map_sftp_error(exc, remote, "mkdir") from exc
 
     async def delete_path(self, path: str) -> None:
         remote = self.resolve_remote_path(path, write=True)
-        res = await self._ssh_exec(f"rm -f -- {shlex.quote(remote)}")
-        if res.exit_code != 0:
-            raise OSError(f"remote delete failed ({remote}): {res.stderr.strip()}")
+        sftp = await self._sftp()
+        try:
+            attrs = await sftp.lstat(remote)
+            if attrs.permissions is not None and stat.S_ISDIR(attrs.permissions):
+                await sftp.rmdir(remote)
+            else:
+                await sftp.remove(remote)
+        except asyncssh.SFTPError as exc:
+            raise _map_sftp_error(exc, remote, "delete") from exc
 
     async def move_path(self, src: str, dst: str) -> None:
         r_src = self.resolve_remote_path(src, write=True)
         r_dst = self.resolve_remote_path(dst, write=True)
         parent = str(PurePosixPath(r_dst).parent)
-        cmd = f"mkdir -p -- {shlex.quote(parent)} && mv -- {shlex.quote(r_src)} {shlex.quote(r_dst)}"
-        res = await self._ssh_exec(cmd)
-        if res.exit_code != 0:
-            raise OSError(f"remote move failed: {res.stderr.strip()}")
+        sftp = await self._sftp()
+        try:
+            await _sftp_makedirs(sftp, parent)
+            await _sftp_replace(sftp, r_src, r_dst)
+        except asyncssh.SFTPError as exc:
+            raise _map_sftp_error(exc, r_dst, "move") from exc
 
     async def stat(self, path: str) -> FileStat:
         remote = self.resolve_remote_path(path, write=False)
-        q = shlex.quote(remote)
-        cmd = (
-            f"if [ -d {q} ]; then echo D 0; elif [ -f {q} ]; then size=$(wc -c < {q}) && echo F $size; "
-            f"elif [ -e {q} ] || [ -L {q} ]; then echo E 0; else echo N 0; fi"
-        )
-        res = await self._ssh_exec(cmd)
-        parts = res.stdout.strip().split()
-        kind = parts[0] if parts else "N"
-        if res.exit_code != 0 or res.timed_out or len(parts) != 2 or kind not in {"D", "F", "E", "N"}:
-            raise OSError(f"remote stat failed ({remote}): {res.stderr.strip()}")
-        size = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-        return FileStat(
-            path=remote,
-            exists=kind != "N",
-            is_dir=kind == "D",
-            is_file=kind == "F",
-            size=size,
-        )
+        sftp = await self._sftp()
+        try:
+            attrs = await sftp.stat(remote)
+        except asyncssh.SFTPNoSuchFile:
+            return FileStat(path=remote, exists=False, is_dir=False, is_file=False, size=0)
+        except asyncssh.SFTPError as exc:
+            raise _map_sftp_error(exc, remote, "stat") from exc
+        mode = attrs.permissions or 0
+        is_dir = stat.S_ISDIR(mode)
+        is_file = stat.S_ISREG(mode)
+        size = int(attrs.size or 0) if is_file else 0
+        return FileStat(path=remote, exists=True, is_dir=is_dir, is_file=is_file, size=size)
 
     async def list_dir(self, path: str = ".") -> list[FileStat]:
         remote = self.resolve_remote_path(path, write=False)
-        res = await self._ssh_exec(f"ls -1Ap -- {shlex.quote(remote)}")
-        if res.exit_code != 0:
-            raise FileNotFoundError(f"remote list_dir failed ({remote}): {res.stderr.strip()}")
+        sftp = await self._sftp()
+        try:
+            raw_entries = await sftp.readdir(remote)
+        except asyncssh.SFTPError as exc:
+            raise _map_sftp_error(exc, remote, "list_dir") from exc
         items: list[FileStat] = []
-        for entry in res.stdout.splitlines():
-            if not entry:
+        base = remote.rstrip("/")
+        for entry in sorted(raw_entries, key=lambda item: str(item.filename).casefold()):
+            name = str(entry.filename)
+            if name in {".", "..", ""}:
                 continue
-            is_dir = entry.endswith("/")
-            name = entry.rstrip("/")
-            full = f"{remote.rstrip('/')}/{name}"
-            items.append(FileStat(path=full, exists=True, is_dir=is_dir, is_file=not is_dir))
+            full = f"{base}/{name}"
+            attrs = entry.attrs
+            mode = attrs.permissions or 0
+            if stat.S_ISLNK(mode):
+                with contextlib.suppress(asyncssh.SFTPError):
+                    attrs = await sftp.stat(full)
+                    mode = attrs.permissions or 0
+            is_dir = stat.S_ISDIR(mode)
+            is_file = stat.S_ISREG(mode)
+            size = int(attrs.size or 0) if is_file else 0
+            items.append(FileStat(path=full, exists=True, is_dir=is_dir, is_file=is_file, size=size))
         return items
 
     async def glob(self, pattern: str, *, root: str = ".") -> list[str]:
@@ -541,6 +689,15 @@ class SSHTarget:
 
     async def close(self) -> None:
         return None
+
+
+def _kill_ssh_process(proc: asyncssh.SSHClientProcess[bytes]) -> None:
+    with contextlib.suppress(Exception):
+        proc.terminate()
+    with contextlib.suppress(Exception):
+        proc.kill()
+    with contextlib.suppress(Exception):
+        proc.close()
 
 
 def _normalize_posix(path: PurePosixPath) -> str:
