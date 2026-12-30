@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -202,6 +205,80 @@ class EncryptedFileSecretStore:
         if os.name != "nt":
             os.chmod(tmp, 0o600)
         tmp.replace(self.path)
+
+
+def read_os_generic_credential(target_name: str) -> bytes | None:
+    """Read a raw generic credential blob from the OS credential store (Win32 CredReadW / macOS Keychain)."""
+    if not target_name.strip():
+        raise SecretStoreError("credential target_name cannot be empty")
+    if sys.platform == "win32":
+        import ctypes.wintypes as wt
+
+        cred_type_generic = 1
+        err_not_found = 1168
+
+        class _CredentialW(ctypes.Structure):
+            _fields_ = [
+                ("Flags", wt.DWORD),
+                ("Type", wt.DWORD),
+                ("TargetName", wt.LPWSTR),
+                ("Comment", wt.LPWSTR),
+                ("LastWritten", wt.FILETIME),
+                ("CredentialBlobSize", wt.DWORD),
+                ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                ("Persist", wt.DWORD),
+                ("AttributeCount", wt.DWORD),
+                ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", wt.LPWSTR),
+                ("UserName", wt.LPWSTR),
+            ]
+
+        advapi32: Any = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi32.CredReadW.argtypes = [
+            wt.LPCWSTR,
+            wt.DWORD,
+            wt.DWORD,
+            ctypes.POINTER(ctypes.POINTER(_CredentialW)),
+        ]
+        advapi32.CredReadW.restype = wt.BOOL
+        advapi32.CredFree.argtypes = [ctypes.c_void_p]
+
+        pcred = ctypes.POINTER(_CredentialW)()
+        if not advapi32.CredReadW(target_name, cred_type_generic, 0, ctypes.byref(pcred)):
+            err = ctypes.get_last_error()
+            if err == err_not_found:
+                return None
+            raise SecretStoreError(f"Win32 CredReadW({target_name!r}) failed with error {err}")
+        try:
+            cred = pcred.contents
+            return bytes(ctypes.string_at(cred.CredentialBlob, int(cred.CredentialBlobSize)))
+        finally:
+            advapi32.CredFree(pcred)
+
+    if sys.platform == "darwin":
+        res = subprocess.run(
+            ["security", "find-generic-password", "-s", target_name, "-w"],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 44:  # errSecItemNotFound
+            return None
+        if res.returncode != 0:
+            raise SecretStoreError(
+                f"macOS Keychain lookup for {target_name!r} failed: "
+                f"{res.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        return res.stdout.rstrip(b"\r\n")
+
+    try:
+        import keyring
+    except ImportError as exc:
+        raise SecretStoreError(
+            f"Reading OS credential {target_name!r} on {sys.platform} requires 'keyring'"
+        ) from exc
+    service, _, account = target_name.partition(":")
+    val = keyring.get_password(service, account or target_name)
+    return val.encode("utf-8") if isinstance(val, str) else None
 
 
 def create_secret_store(

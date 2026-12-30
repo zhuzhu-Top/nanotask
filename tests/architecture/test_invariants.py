@@ -6,13 +6,23 @@ See docs/REFACTOR-PLAN-V2.md Section 2 (Anti-Rot Invariants).
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2] / "nanotask"
+from nanotask.core.events import EventKind
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ROOT = REPO_ROOT / "nanotask"
 CORE_DIR = ROOT / "core"
+
+NON_PROJECTED_EVENT_KINDS = frozenset({
+    EventKind.HOOK_DECISION,
+    EventKind.VERIFIER_CHECKED,
+    EventKind.CHECKPOINT_SAVED,
+})
 
 MAX_CORE_FILES = 12
 MAX_CORE_CODE_LINES = 1800
@@ -21,11 +31,13 @@ ALLOWED_LAYER_IMPORTS: dict[str, set[str]] = {
     "core": {"core"},
     "platform": {"core", "platform"},
     "providers": {"core", "platform", "providers"},
+    "acp": {"core", "platform", "acp"},
+    "gateway": {"core", "platform", "providers", "gateway"},
     "storage": {"core", "platform", "storage"},
     "packs": {"core", "platform", "packs"},
-    "app": {"core", "platform", "providers", "storage", "packs", "app"},
-    "server": {"core", "platform", "providers", "storage", "packs", "app", "server"},
-    "cli": {"core", "platform", "providers", "storage", "packs", "app", "server", "cli"},
+    "app": {"core", "platform", "providers", "acp", "storage", "packs", "app"},
+    "server": {"core", "platform", "providers", "acp", "gateway", "storage", "packs", "app", "server"},
+    "cli": {"core", "platform", "providers", "acp", "gateway", "storage", "packs", "app", "server", "cli"},
 }
 
 FORBIDDEN_PLATFORM_MODULES = frozenset({"msvcrt", "fcntl", "winreg", "termios", "pty"})
@@ -276,3 +288,54 @@ def test_rule_6_no_private_cross_module_imports() -> None:
         for mod, name in _inspect_module(path).private_imports:
             offenders.append(f"{path.relative_to(ROOT)} imports private {mod}.{name}")
     assert not offenders, "\n".join(offenders)
+
+
+def test_rule_7_projection_event_parity() -> None:
+    """Every EventKind must be handled identically by Python and TS projections or explicitly excluded."""
+    py_path = ROOT / "server" / "projection.py"
+    ts_path = REPO_ROOT / "ui" / "src" / "store" / "runProjection.ts"
+    py_tree = ast.parse(py_path.read_text(encoding="utf-8"))
+
+    py_handled: set[EventKind] = set()
+    for node in ast.walk(py_tree):
+        if (
+            isinstance(node, ast.FunctionDef)
+            and node.name in {"_reduce_run_event", "_apply_control_events"}
+        ):
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Attribute)
+                    and isinstance(sub.value, ast.Name)
+                    and sub.value.id == "EventKind"
+                    and hasattr(EventKind, sub.attr)
+                ):
+                    py_handled.add(getattr(EventKind, sub.attr))
+
+    ts_src = ts_path.read_text(encoding="utf-8")
+    ts_cases = set(re.findall(r'case\s+"([a-z]+\.[a-z_]+)"\s*:', ts_src))
+    ts_handled = {EventKind(k) for k in ts_cases}
+
+    assert py_handled == ts_handled, (
+        f"Python/TS projection drift: only_py={sorted(k.value for k in py_handled - ts_handled)}, "
+        f"only_ts={sorted(k.value for k in ts_handled - py_handled)}"
+    )
+    assert py_handled.isdisjoint(NON_PROJECTED_EVENT_KINDS), (
+        f"Event handled in projection is also listed in NON_PROJECTED_EVENT_KINDS: "
+        f"{sorted(k.value for k in py_handled & NON_PROJECTED_EVENT_KINDS)}"
+    )
+    missing = set(EventKind) - py_handled - NON_PROJECTED_EVENT_KINDS
+    assert not missing, (
+        f"Unaccounted EventKind(s) missing from both projections and NON_PROJECTED_EVENT_KINDS: "
+        f"{sorted(k.value for k in missing)}"
+    )
+
+
+def test_rule_8_no_raw_provider_reads_in_projection() -> None:
+    """Mode-agnostic projection must read active backend via SettingsView.active_model(), never .settings.provider."""
+    py_path = ROOT / "server" / "projection.py"
+    source = py_path.read_text(encoding="utf-8")
+    assert ".settings.provider" not in source, (
+        "nanotask/server/projection.py must use SettingsView.active_model()/active_healthy() "
+        "instead of hardcoding .settings.provider"
+    )
+

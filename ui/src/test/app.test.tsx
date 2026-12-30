@@ -330,8 +330,27 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
     expect(screen.getByText(/"pyproject\.toml"/)).toBeInTheDocument();
     expect(screen.getByText(/version = "2.0.0a0"/)).toBeInTheDocument();
 
-    // ApprovalBanner rendered
+    // ApprovalBanner rendered, and disappears immediately on approval.resolved
     expect(screen.getByRole("button", { name: /Approve/i })).toBeInTheDocument();
+    act(() => {
+      const seq = useAppStore.getState().snapshot.seq + 1;
+      useAppStore.getState().applyServerMessage({
+        type: "state.patch",
+        seq,
+        payload: {
+          seq,
+          run_id: "run_demo",
+          event: {
+            run_id: "run_demo",
+            seq,
+            kind: "approval.resolved",
+            payload: { approval_id: "apr_1", call_id: "call_pay", tool: "payment_confirm", approved: true },
+            timestamp: "",
+          },
+        },
+      });
+    });
+    expect(screen.queryByRole("button", { name: /Approve/i })).not.toBeInTheDocument();
 
     // Top Tabs actually switch main workspace views!
     fireEvent.click(screen.getByRole("button", { name: /^artifacts$/i }));
@@ -530,5 +549,158 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
     expect(ack.settings_open).toBe(true);
     expect(ack.run_count).toBe(1);
     expect(ack.thread_count).toBe(1);
+  });
+
+  it("supports switching to ACP Agent mode, probing ACP, refreshing quota, and QuickModelBar ACP controls", async () => {
+    const wsSend = vi.spyOn(NanoTaskWSClient.prototype, "send").mockImplementation(() => {});
+    const connect = vi.spyOn(NanoTaskWSClient.prototype, "connect").mockImplementation(() => {});
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
+    try {
+      const { snapshot } = useAppStore.getState();
+      useAppStore.setState({
+        snapshot: {
+          ...snapshot,
+          settings: {
+            ...snapshot.settings,
+            execution_mode: "acp",
+            acp: {
+              ...snapshot.settings.acp,
+              profile: "antigravity",
+              model: "gemini-4-neon-high",
+              available_models: ["gemini-4-neon-high", "claude-opus-5-5"],
+              available_efforts: ["low", "medium", "high"],
+              quota_buckets: [
+                { group: "Gemini Models", id: "gw", name: "Weekly", window: "weekly", remaining_fraction: 0.94, reset_time: "" },
+              ],
+            },
+          },
+        },
+      });
+      render(<App />);
+      await waitFor(() => expect(connect).toHaveBeenCalled());
+
+      const [topModel] = screen.getAllByRole("button", { name: /^Switch model:/ });
+      expect(topModel).toHaveTextContent("ACP · gemini-4-neon-high");
+      // Bottom-left sidebar footer must also reflect ACP backend (never stale provider model gpt-5.6-sol)
+      expect(screen.getByRole("button", { name: /Antigravity \(agy\) · MCP Bridge/i })).toHaveTextContent(
+        "ACP · gemini-4-neon-high"
+      );
+      expect(screen.queryByText("gpt-5.6-sol")).not.toBeInTheDocument();
+      fireEvent.click(topModel);
+      fireEvent.click(screen.getByRole("button", { name: "Refresh Quota" }));
+      expect(wsSend).toHaveBeenCalledWith({ type: "cmd.acp.refresh_quota", payload: {} });
+
+      // Test structured family + effort catalog rendering
+      act(() => {
+        const cur = useAppStore.getState().snapshot;
+        useAppStore.setState({
+          snapshot: {
+            ...cur,
+            settings: {
+              ...cur.settings,
+              acp: {
+                ...cur.settings.acp,
+                model_catalog: [
+                  {
+                    family_id: "gemini-4-neon",
+                    display_name: "Gemini Neon",
+                    group: "Gemini",
+                    quota_group: "Gemini Models",
+                    default_model_id: "gemini-4-neon-medium",
+                    description: "",
+                    variants: [
+                      { effort: "low", label: "Low", model_id: "gemini-4-neon-low" },
+                      { effort: "high", label: "High", model_id: "gemini-4-neon-high" },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        });
+      });
+      expect(screen.getAllByRole("button", { name: /^Switch model:/ })[0]).toHaveTextContent("ACP · Gemini Neon · High");
+      fireEvent.click(screen.getByRole("button", { name: "Low" }));
+      expect(wsSend).toHaveBeenCalledWith({
+        type: "cmd.settings.update",
+        payload: { acp: { model: "gemini-4-neon-low", effort: "low" } },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: /Settings/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Test \/ Discover/i }));
+      expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({ type: "cmd.settings.test_acp" }));
+    } finally {
+      wsSend.mockRestore();
+      connect.mockRestore();
+      fetchMock.mockRestore();
+    }
+  });
+
+  it("auto-hydrates earlier turns in the active thread without requiring manual Load earlier turn", async () => {
+    const reqRun = vi.spyOn(NanoTaskWSClient.prototype, "requestRun").mockImplementation(() => {});
+    const connect = vi.spyOn(NanoTaskWSClient.prototype, "connect").mockImplementation(() => {});
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ supervised: true }));
+    try {
+      render(<App />);
+      await waitFor(() => expect(connect).toHaveBeenCalled());
+      act(() => {
+        const { snapshot } = useAppStore.getState();
+        useAppStore.setState({
+          connectionState: "connected",
+          snapshot: {
+            ...snapshot,
+            active_thread_id: "th_multi",
+            active_run_id: "run_2",
+            threads: {
+              th_multi: {
+                thread_id: "th_multi",
+                host_id: "local",
+                workspace: ".",
+                title: "Multi-turn",
+                run_ids: ["run_1", "run_2"],
+                updated_at: "",
+              },
+            },
+            runs: {
+              run_1: {
+                run_id: "run_1", thread_id: "th_multi", parent_run_id: null, role: "", background: false,
+                host_id: "local", model: "gemini-4-neon-high", status: "completed", turn: 1,
+                prompt_preview: "Turn 1", tool_call_count: 0, has_mission: false,
+              },
+              run_2: {
+                run_id: "run_2", thread_id: "th_multi", parent_run_id: null, role: "", background: false,
+                host_id: "local", model: "gemini-4-neon-high", status: "completed", turn: 1,
+                prompt_preview: "Turn 2", tool_call_count: 0, has_mission: false,
+              },
+            },
+          },
+        });
+      });
+      await waitFor(() => {
+        expect(reqRun).toHaveBeenCalledWith("run_1");
+        expect(reqRun).toHaveBeenCalledWith("run_2");
+      });
+      expect(screen.queryByRole("button", { name: "Load earlier turn" })).not.toBeInTheDocument();
+
+      // When a fresh state.snapshot arrives while already connected (e.g. startup ACP probe),
+      // runDetails is cleared by the store and App must re-request the active thread's runs.
+      reqRun.mockClear();
+      act(() => {
+        const snap = useAppStore.getState().snapshot;
+        useAppStore.getState().applyServerMessage({
+          type: "state.snapshot",
+          seq: snap.seq + 1,
+          payload: { ...snap, seq: snap.seq + 1 },
+        });
+      });
+      await waitFor(() => {
+        expect(reqRun).toHaveBeenCalledWith("run_1");
+        expect(reqRun).toHaveBeenCalledWith("run_2");
+      });
+    } finally {
+      reqRun.mockRestore();
+      connect.mockRestore();
+      fetchMock.mockRestore();
+    }
   });
 });

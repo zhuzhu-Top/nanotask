@@ -102,14 +102,26 @@ export function reduceRunEvent(run: RunView, event: RunEventView): RunView {
       const text = String(p.text ?? "");
       const attached = attachments(p.attachments);
       if (!text && !attached.length) return run;
-      return { ...run, user_prompt: text || run.user_prompt,
-        timeline: appendTimeline(run, event, { role: "user", text, turn: Number(p.turn ?? 0), attachments: attached }) };
+      const isHumanInput = Boolean(p.human_input);
+      return {
+        ...run,
+        status: isHumanInput && run.status === "need_human" ? "running" : run.status,
+        human_request_reason: isHumanInput ? "" : run.human_request_reason,
+        user_prompt: text || run.user_prompt,
+        timeline: appendTimeline(run, event, { role: "user", text, turn: Number(p.turn ?? 0), attachments: attached }),
+      };
     }
     case "turn.started":
-      return { ...run, turn: Number(p.turn ?? run.turn), streaming_text: "" };
+      return { ...run, turn: Number(p.turn ?? run.turn), streaming_text: "", streaming_thought: "" };
     case "model.delta": {
       const text = String(p.text ?? "");
-      return text ? { ...run, streaming_text: run.streaming_text + text } : run;
+      const thought = String(p.thought ?? "");
+      if (!text && !thought) return run;
+      return {
+        ...run,
+        streaming_text: text ? run.streaming_text + text : run.streaming_text,
+        streaming_thought: thought ? run.streaming_thought + thought : run.streaming_thought,
+      };
     }
     case "context.built": {
       const prev = run.context;
@@ -130,21 +142,25 @@ export function reduceRunEvent(run: RunView, event: RunEventView): RunView {
     }
     case "model.completed": {
       const text = String(p.text || run.streaming_text);
-      const reasoning_summary = String(p.reasoning_summary ?? "");
+      const reasoning_summary = String(p.reasoning_summary || run.streaming_thought);
       let context = run.context;
       if (isRecord(p.usage)) {
         const input = Number(p.usage.input ?? 0);
         const cached = Number(p.usage.cached ?? 0);
-        context = { ...context, total_tokens: context.total_tokens + input + Number(p.usage.output ?? 0) };
-        if (input > 0) {
-          context.last_real_input_tokens = input;
+        const output = Number(p.usage.output ?? 0);
+        const disjoint = Boolean(p.usage.disjoint_cache) || cached > input;
+        const totalInput = disjoint ? input + cached : input;
+        const cumulative = Boolean(p.usage.cumulative) || run.execution_mode === "acp";
+        context = { ...context, total_tokens: context.total_tokens + totalInput + output };
+        if (totalInput > 0) {
+          context.last_real_input_tokens = cumulative && context.estimated_tokens > 0 ? context.estimated_tokens : totalInput;
           context.last_cached_tokens = cached;
-          context.cache_hit_pct = roundPercent((cached / input) * 100);
+          context.cache_hit_pct = roundPercent(Math.min(100, (cached / totalInput) * 100));
           context.occupancy_pct = occupancy(context);
         }
       }
       if (!text && !reasoning_summary) return context === run.context ? run : { ...run, context };
-      return { ...run, context, streaming_text: "", final_text: text || run.final_text,
+      return { ...run, context, streaming_text: "", streaming_thought: "", final_text: text || run.final_text,
         timeline: appendTimeline(run, event, { role: "assistant", text, reasoning_summary, turn: Number(p.turn ?? run.turn) }) };
     }
     case "tool.started": {
@@ -191,15 +207,39 @@ export function reduceRunEvent(run: RunView, event: RunEventView): RunView {
         run_id: run.run_id, approval_id: String(p.approval_id ?? ""), call_id: String(p.call_id ?? ""),
         tool: String(p.tool ?? ""), reason: String(p.reason ?? ""), risk: String(p.risk ?? "medium"),
       } };
+    case "approval.resolved": {
+      const pending = run.pending_approval;
+      if (!pending) return run;
+      const resolvedAid = String(p.approval_id ?? "");
+      const resolvedCid = String(p.call_id ?? "");
+      const aidMatch = !resolvedAid || pending.approval_id === resolvedAid;
+      const cidMatch = !resolvedCid || pending.call_id === resolvedCid;
+      if (!aidMatch || !cidMatch) return run;
+      return {
+        ...run,
+        status: run.status === "waiting_approval" ? "running" : run.status,
+        pending_approval: null,
+      };
+    }
     case "human.requested":
       return { ...run, status: "need_human", human_request_reason: String(p.reason ?? "") };
     case "steer.received":
       return { ...run, timeline: appendTimeline(run, event, { role: "user", text: String(p.text ?? ""), turn: Number(p.turn ?? run.turn) }) };
     case "error.raised":
       return { ...run, error: String(p.message ?? "") };
-    case "run.finished":
-      return { ...run, status: String(p.status ?? "completed"), outcome: p.outcome == null ? null : String(p.outcome),
-        can_resume: p.can_resume === true, error: String(p.error || "") };
+    case "run.finished": {
+      const status = String(p.status ?? "completed");
+      return {
+        ...run,
+        status,
+        outcome: p.outcome == null ? null : String(p.outcome),
+        can_resume: p.can_resume === true,
+        error: String(p.error || ""),
+        streaming_thought: "",
+        pending_approval: status === "waiting_approval" ? run.pending_approval : null,
+        human_request_reason: status === "need_human" ? run.human_request_reason : "",
+      };
+    }
     default:
       return run;
   }

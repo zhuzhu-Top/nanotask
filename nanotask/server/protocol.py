@@ -25,13 +25,67 @@ class HostView(ProtocolModel):
 
 
 class ProviderSettingsView(ProtocolModel):
-    kind: Literal["openai", "anthropic"] = "openai"
+    kind: Literal["openai", "anthropic", "antigravity", "gateway"] = "openai"
     base_url: str = "http://127.0.0.1:8765/v1"
     model: str = "gpt-5.6-sol"
     api_surface: Literal["responses", "chat"] = "responses"
     reasoning_effort: Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"] = "off"
     available_models: list[str] = Field(default_factory=list)
     healthy: bool = False
+    last_error: str = ""
+
+
+class AcpProfileView(ProtocolModel):
+    id: str
+    display_name: str
+    default_command: str = ""
+    supports_quota: bool = False
+    supports_auto_compact_override: bool = False
+
+
+class AcpQuotaBucketView(ProtocolModel):
+    group: str = ""
+    id: str = ""
+    name: str = ""
+    window: str = ""
+    remaining_fraction: float = 0.0
+    reset_time: str = ""
+
+
+class AcpModelVariantView(ProtocolModel):
+    effort: str = ""
+    label: str = ""
+    model_id: str
+
+
+class AcpModelFamilyView(ProtocolModel):
+    family_id: str
+    display_name: str
+    group: str = ""
+    quota_group: str = ""
+    default_model_id: str = ""
+    description: str = ""
+    variants: list[AcpModelVariantView] = Field(default_factory=list)
+
+
+class AcpSettingsView(ProtocolModel):
+    profile: str = "antigravity"
+    command: str = ""
+    args: list[str] = Field(default_factory=list)
+    model: str = ""
+    effort: str = ""
+    auto_compact_override: str = ""
+    expose_nanotask_mcp: bool = True
+    mcp_tool_scope: Literal["remote_and_selfdev", "all", "none"] = "remote_and_selfdev"
+    permission_mode: Literal["ask", "auto_read", "skip_all"] = "skip_all"
+    available_profiles: list[AcpProfileView] = Field(default_factory=list)
+    available_models: list[str] = Field(default_factory=list)
+    available_efforts: list[str] = Field(default_factory=list)
+    model_catalog: list[AcpModelFamilyView] = Field(default_factory=list)
+    quota_buckets: list[AcpQuotaBucketView] = Field(default_factory=list)
+    quota_summary: str = ""
+    healthy: bool = False
+    agent_version: str = ""
     last_error: str = ""
 
 
@@ -70,16 +124,53 @@ class PolicySettingsView(ProtocolModel):
     context_window_tokens: int = 128_000
     media_retention_turns: int = 3
     self_dev_enabled: bool = False
-    self_dev_require_approval: bool = True
+    self_dev_require_approval: bool = False
+
+
+class GatewayClientView(ProtocolModel):
+    user: str
+    token: str
+    allowed_models: list[str] = Field(default_factory=lambda: ["*"])
+    max_concurrent: int = 3
+    rpm: int = 60
+    requests: int = 0
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+
+
+class GatewaySettingsView(ProtocolModel):
+    enabled: bool = False
+    running: bool = False
+    bind_host: str = "0.0.0.0"
+    port: int = 8766
+    lan_urls: list[str] = Field(default_factory=list)
+    expose_antigravity: bool = True
+    expose_current_provider: bool = False
+    clients: list[GatewayClientView] = Field(default_factory=list)
+    last_error: str = ""
 
 
 class SettingsView(ProtocolModel):
+    execution_mode: Literal["provider", "acp"] = "provider"
     provider: ProviderSettingsView = Field(default_factory=ProviderSettingsView)
+    acp: AcpSettingsView = Field(default_factory=AcpSettingsView)
+    gateway: GatewaySettingsView = Field(default_factory=GatewaySettingsView)
     custom_system_prompt: str = ""
     skill_paths: list[str] = Field(default_factory=list)
     skills: list[SkillItemView] = Field(default_factory=list)
     mcp_servers: list[MCPServerView] = Field(default_factory=list)
     policy: PolicySettingsView = Field(default_factory=PolicySettingsView)
+
+    def active_model(self, mode: Literal["provider", "acp"] | None = None) -> str:
+        effective = mode if mode is not None else self.execution_mode
+        if effective == "acp":
+            return self.acp.model or self.acp.profile
+        return self.provider.model
+
+    def active_healthy(self, mode: Literal["provider", "acp"] | None = None) -> bool:
+        effective = mode if mode is not None else self.execution_mode
+        return self.acp.healthy if effective == "acp" else self.provider.healthy
 
 
 class MissionPhaseView(ProtocolModel):
@@ -197,6 +288,7 @@ class RunView(ProtocolModel):
     background: bool = False
     host_id: str = "local"
     workspace: str = "."
+    execution_mode: Literal["provider", "acp"] = "provider"
     model: str = ""
     system_prompt: str = ""
     tools: list[str] = Field(default_factory=list)
@@ -208,6 +300,7 @@ class RunView(ProtocolModel):
     outcome: str | None = None
     turn: int = 0
     streaming_text: str = ""
+    streaming_thought: str = ""
     final_text: str = ""
     error: str | None = None
     pending_approval: ApprovalView | None = None
@@ -310,6 +403,8 @@ class ClientCommand(ProtocolModel):
         "cmd.context.pin",
         "cmd.settings.update",
         "cmd.settings.test_provider",
+        "cmd.settings.test_acp",
+        "cmd.acp.refresh_quota",
         "cmd.mcp.upsert",
         "cmd.mcp.delete",
         "cmd.mcp.test",
@@ -318,6 +413,10 @@ class ClientCommand(ProtocolModel):
         "cmd.skills.remove_path",
         "cmd.skills.toggle",
         "cmd.policy.update",
+        "cmd.gateway.update",
+        "cmd.gateway.client.create",
+        "cmd.gateway.client.delete",
+        "cmd.gateway.refresh_usage",
         "debug.telemetry",
         "debug.action_ack",
     ]
@@ -353,14 +452,72 @@ export interface HostView {
   last_error: string;
 }
 
+export type ExecutionMode = "provider" | "acp";
+export type AcpMcpScope = "remote_and_selfdev" | "all" | "none";
+export type AcpPermissionMode = "ask" | "auto_read" | "skip_all";
+
 export interface ProviderSettingsView {
-  kind: "openai" | "anthropic";
+  kind: "openai" | "anthropic" | "antigravity" | "gateway";
   base_url: string;
   model: string;
   api_surface: ApiSurface;
   reasoning_effort: ReasoningEffort;
   available_models: string[];
   healthy: boolean;
+  last_error: string;
+}
+
+export interface AcpProfileView {
+  id: string;
+  display_name: string;
+  default_command: string;
+  supports_quota: boolean;
+  supports_auto_compact_override: boolean;
+}
+
+export interface AcpQuotaBucketView {
+  group: string;
+  id: string;
+  name: string;
+  window: string;
+  remaining_fraction: number;
+  reset_time: string;
+}
+
+export interface AcpModelVariantView {
+  effort: string;
+  label: string;
+  model_id: string;
+}
+
+export interface AcpModelFamilyView {
+  family_id: string;
+  display_name: string;
+  group: string;
+  quota_group: string;
+  default_model_id: string;
+  description: string;
+  variants: AcpModelVariantView[];
+}
+
+export interface AcpSettingsView {
+  profile: string;
+  command: string;
+  args: string[];
+  model: string;
+  effort: string;
+  auto_compact_override: string;
+  expose_nanotask_mcp: boolean;
+  mcp_tool_scope: AcpMcpScope;
+  permission_mode: AcpPermissionMode;
+  available_profiles: AcpProfileView[];
+  available_models: string[];
+  available_efforts: string[];
+  model_catalog: AcpModelFamilyView[];
+  quota_buckets: AcpQuotaBucketView[];
+  quota_summary: string;
+  healthy: boolean;
+  agent_version: string;
   last_error: string;
 }
 
@@ -402,8 +559,35 @@ export interface PolicySettingsView {
   self_dev_require_approval: boolean;
 }
 
+export interface GatewayClientView {
+  user: string;
+  token: string;
+  allowed_models: string[];
+  max_concurrent: number;
+  rpm: number;
+  requests: number;
+  input_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+}
+
+export interface GatewaySettingsView {
+  enabled: boolean;
+  running: boolean;
+  bind_host: string;
+  port: number;
+  lan_urls: string[];
+  expose_antigravity: boolean;
+  expose_current_provider: boolean;
+  clients: GatewayClientView[];
+  last_error: string;
+}
+
 export interface SettingsView {
+  execution_mode: ExecutionMode;
   provider: ProviderSettingsView;
+  acp: AcpSettingsView;
+  gateway: GatewaySettingsView;
   custom_system_prompt: string;
   skill_paths: string[];
   skills: SkillItemView[];
@@ -528,6 +712,7 @@ export interface RunView {
   background: boolean;
   host_id: string;
   workspace: string;
+  execution_mode: ExecutionMode;
   model: string;
   system_prompt: string;
   tools: string[];
@@ -539,6 +724,7 @@ export interface RunView {
   outcome: string | null;
   turn: number;
   streaming_text: string;
+  streaming_thought: string;
   final_text: string;
   error: string | null;
   pending_approval: ApprovalView | null;
@@ -633,6 +819,8 @@ export type ClientCommandType =
   | "cmd.context.pin"
   | "cmd.settings.update"
   | "cmd.settings.test_provider"
+  | "cmd.settings.test_acp"
+  | "cmd.acp.refresh_quota"
   | "cmd.mcp.upsert"
   | "cmd.mcp.delete"
   | "cmd.mcp.test"
@@ -641,6 +829,10 @@ export type ClientCommandType =
   | "cmd.skills.remove_path"
   | "cmd.skills.toggle"
   | "cmd.policy.update"
+  | "cmd.gateway.update"
+  | "cmd.gateway.client.create"
+  | "cmd.gateway.client.delete"
+  | "cmd.gateway.refresh_usage"
   | "debug.telemetry"
   | "debug.action_ack";
 

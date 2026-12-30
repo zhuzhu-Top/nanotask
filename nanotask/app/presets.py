@@ -8,6 +8,8 @@ from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 
+from nanotask.acp import AcpSessionPool, McpServerStdio
+from nanotask.app.acp_driver import AcpRunDriver, PermissionMode
 from nanotask.app.builder import Harness, HarnessBuilder
 from nanotask.app.handle import RunHandle
 from nanotask.app.rules import discover_workspace_rules, discover_workspace_skill_dirs
@@ -441,3 +443,92 @@ def coding_harness(
     if budget is not None:
         builder.with_budget(budget)
     return builder.build()
+
+
+def acp_harness(
+    workspace: str | Path,
+    *,
+    profile_id: str = "antigravity",
+    command: str = "",
+    extra_args: Sequence[str] = (),
+    env: dict[str, str] | None = None,
+    model: str = "",
+    effort: str = "",
+    auto_compact_override: str = "",
+    init_timeout: float | None = None,
+    mcp_servers: Sequence[McpServerStdio] = (),
+    advertised_tools: Sequence[str] = (),
+    permission_mode: PermissionMode = "skip_all",
+    ask_tools: Iterable[str] = (),
+    deny_tools: Iterable[str] = (),
+    self_dev_enabled: bool = False,
+    context_window_tokens: int = 128_000,
+    custom_system_prompt: str = "",
+    skill_paths: Sequence[str | Path] = (),
+    preloaded_skill_bodies: Sequence[tuple[str, str]] = (),
+    host_directory: HostDirectory | None = None,
+    read_only: bool = False,
+    pool: AcpSessionPool | None = None,
+    store: Store | None = None,
+    target: ExecutionTarget | None = None,
+) -> Harness:
+    """Harness backed by an external ACP agent process (e.g. `agy acp`, Claude Code, Codex)."""
+    from nanotask.core import EventBus
+
+    active_store = store or InMemoryStore()
+    bus = EventBus()
+    paths = resolve_app_paths()
+    exec_target = target or LocalTarget(workspace, extra_read_roots=(paths.artifacts_dir,))
+    local_ws = str(Path(workspace).resolve()) if isinstance(exec_target, LocalTarget) else str(Path.cwd())
+    system_prompt = _build_coding_system_prompt(
+        exec_target,
+        read_only=read_only,
+        host_directory=host_directory,
+        custom_system_prompt=custom_system_prompt,
+        preloaded_skill_bodies=preloaded_skill_bodies,
+    )
+    if (Path(local_ws) / "nanotask").is_dir() and self_dev_enabled:
+        system_prompt = (
+            f"{system_prompt}\n\n"
+            "[NanoTask Self-Iteration via `nanotask` MCP Server]\n"
+            "This workspace is NanoTask itself and Self-Dev Mode is enabled. "
+            "Use the `nanotask` MCP tools for safe isolated self-iteration:\n"
+            "- `worktree(action=\"start|list|diff|verify|apply|discard|activate|deactivate\")`\n"
+            "- `read_lints(paths=[...])` for ruff/mypy/tsc diagnostics\n"
+            "- `inspect_run_trace` / `ui_state_inspect` to inspect runs and live WebUI state\n"
+            "- `selfdev_reload(reason=...)` to trigger a supervised hot-reload (requires `nanotask ui --supervised`)."
+        )
+    if skill_paths:
+        skill_lines = "\n".join(f"- {Path(p).as_posix()}" for p in skill_paths)
+        system_prompt = f"{system_prompt}\n\n[Enabled Skill Directories]\n{skill_lines}"
+    active_pool = pool or AcpSessionPool()
+    driver = AcpRunDriver(
+        pool=active_pool,
+        store=active_store,
+        event_bus=bus,
+        profile_id=profile_id,
+        workspace=local_ws,
+        command=command,
+        extra_args=extra_args,
+        env=env,
+        model=model,
+        effort=effort,
+        auto_compact_override=auto_compact_override,
+        init_timeout=init_timeout,
+        mcp_servers=mcp_servers,
+        advertised_tools=advertised_tools,
+        permission_mode=permission_mode,
+        ask_tools=tuple(ask_tools),
+        deny_tools=tuple(deny_tools),
+        context_window_tokens=context_window_tokens,
+        system_prompt=system_prompt,
+        owns_pool=pool is None,
+    )
+    return (
+        HarnessBuilder(target=exec_target)
+        .with_executor(driver)
+        .with_store(active_store)
+        .with_event_bus(bus)
+        .with_system_prompt(system_prompt)
+        .build()
+    )

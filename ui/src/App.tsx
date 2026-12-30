@@ -37,6 +37,7 @@ import { WorkspacePickerModal } from "./panels/WorkspacePickerModal";
 import { SubagentPanel } from "./panels/SubagentPanel";
 import { TerminalPanel } from "./panels/TerminalPanel";
 import { TimelinePanel } from "./panels/TimelinePanel";
+import { resolveActiveBackend } from "./store/activeBackend";
 import { useAppStore, type PanelKind } from "./store/useAppStore";
 import {
   THEME_PRESETS,
@@ -116,6 +117,7 @@ function readInitialLayout(): "ide" | "chat" {
 export function App() {
   useLocale();
   const snapshot = useAppStore((s) => s.snapshot);
+  const snapshotEpoch = useAppStore((s) => s.snapshotEpoch);
   const runDetails = useAppStore((s) => s.runDetails);
   const selectedRunId = useAppStore((s) => s.selectedRunId);
   const activeRunId = selectedRunId || snapshot.active_run_id;
@@ -413,12 +415,38 @@ export function App() {
   const missionRunId = activeThread?.run_ids.slice().reverse().find((id) => snapshot.runs[id]?.has_mission);
   const activeDetail = runDetails[activeRunId];
   const missionDetail = missionRunId ? runDetails[missionRunId] : undefined;
-  const requestRun = useCallback((id: string) => clientRef.current?.requestRun(id), []);
+  const requestedRunIdsRef = useRef<Set<string>>(new Set());
+  const lastSnapshotEpochRef = useRef<number>(snapshotEpoch);
+  const requestRun = useCallback((id: string) => {
+    const client = clientRef.current;
+    if (!client) return false;
+    client.requestRun(id);
+    return true;
+  }, []);
   useEffect(() => {
-    if (connectionState !== "connected") return;
-    if (activeRunId && !activeDetail) requestRun(activeRunId);
-    if (activePanel === "mission" && missionRunId && !missionDetail) requestRun(missionRunId);
-  }, [activeRunId, activeDetail, activePanel, missionRunId, missionDetail, connectionState, requestRun]);
+    if (connectionState !== "connected" || !clientRef.current) {
+      requestedRunIdsRef.current.clear();
+      return;
+    }
+    if (lastSnapshotEpochRef.current !== snapshotEpoch) {
+      requestedRunIdsRef.current.clear();
+      lastSnapshotEpochRef.current = snapshotEpoch;
+    }
+    const ids = activeThread?.run_ids ?? (activeRunId ? [activeRunId] : []);
+    const autoWindow = ids.slice(-15);
+    for (const id of autoWindow) {
+      if (!runDetails[id] && (snapshot.runs[id] || id === activeRunId) && !requestedRunIdsRef.current.has(id)) {
+        if (requestRun(id)) {
+          requestedRunIdsRef.current.add(id);
+        }
+      }
+    }
+    if (activePanel === "mission" && missionRunId && !missionDetail && !requestedRunIdsRef.current.has(missionRunId)) {
+      if (requestRun(missionRunId)) {
+        requestedRunIdsRef.current.add(missionRunId);
+      }
+    }
+  }, [activeThread, activeRunId, activeDetail, activePanel, missionRunId, missionDetail, runDetails, snapshot.runs, snapshotEpoch, connectionState, requestRun]);
 
   if (connectionState === "auth_required") {
     return <AuthGate initialToken={token} error={lastError} onConnect={connectWithToken} />;
@@ -426,12 +454,12 @@ export function App() {
 
   const threadRunIds = activeThread?.run_ids ?? (activeRunId ? [activeRunId] : []);
   const threadRuns = threadRunIds.flatMap((id) => runDetails[id] ? [runDetails[id]] : []);
-  const olderRunId = threadRunIds.slice().reverse().find((id) => id !== activeRunId && snapshot.runs[id] && !runDetails[id]);
+  const unloadedOlderIds = threadRunIds.filter((id) => id !== activeRunId && snapshot.runs[id] && !runDetails[id] && !requestedRunIdsRef.current.has(id));
   const activeRun = activeDetail ?? null;
   const threadList = Object.values(snapshot.threads);
   const activeHostObj =
     snapshot.hosts.find((h) => h.id === snapshot.active_host_id) ?? snapshot.hosts[0];
-  const providerSettings = snapshot.settings.provider;
+  const activeBackend = resolveActiveBackend(snapshot.settings);
   const isDarkTheme = (THEME_PRESETS[appearance.presetId]?.colorScheme ?? "dark") === "dark";
 
   const send = (
@@ -444,11 +472,13 @@ export function App() {
   const setContextWindow = (tokens: number) => send("cmd.policy.update", { context_window_tokens: tokens });
   const quickControls = (placement: "above" | "below") => (
     <QuickModelBar
-      provider={providerSettings}
-      windowTokens={snapshot.settings.policy.context_window_tokens}
+      settings={snapshot.settings}
       occupancy={activeRun?.status === "running" ? activeRun.context.occupancy_pct : undefined}
       placement={placement}
       onProvider={(payload) => send("cmd.settings.update", payload)}
+      onAcp={(payload) => send("cmd.settings.update", payload)}
+      onTestAcp={(payload) => send("cmd.settings.test_acp", payload)}
+      onRefreshQuota={() => send("cmd.acp.refresh_quota", {})}
       onWindow={setContextWindow}
     />
   );
@@ -520,8 +550,17 @@ export function App() {
         runs={threadRuns}
         activeRun={activeRun}
         loadingRun={Boolean(activeRunId && snapshot.runs[activeRunId] && !activeRun)}
-        onLoadEarlier={olderRunId && connectionState === "connected" ? () => requestRun(olderRunId) : undefined}
-        modelName={providerSettings.model}
+        onLoadEarlier={
+          unloadedOlderIds.length > 0 && connectionState === "connected"
+            ? () => {
+                for (const id of unloadedOlderIds) {
+                  requestedRunIdsRef.current.add(id);
+                  requestRun(id);
+                }
+              }
+            : undefined
+        }
+        modelName={activeBackend.displayLabel}
         quickControls={quickControls("above")}
         activeHostId={snapshot.active_host_id}
         selectedFilePath={selectedFilePath}
@@ -908,17 +947,15 @@ export function App() {
         <div className="min-w-0 flex-1 text-left">
           <div className="flex items-center gap-2 truncate">
             <Settings className="h-3.5 w-3.5 shrink-0 text-accent" />
-            <span className="truncate font-mono text-xs">{providerSettings.model}</span>
+            <span className="truncate font-mono text-xs">{activeBackend.displayLabel}</span>
           </div>
           <div className="mt-0.5 truncate font-mono text-[10px] text-ink-muted">
-            MCP {snapshot.settings.mcp_servers.filter((s) => s.health === "online").length}/
-            {snapshot.settings.mcp_servers.length} · Skills{" "}
-            {snapshot.settings.skills.filter((s) => s.enabled).length}
+            {activeBackend.subtitle}
           </div>
         </div>
         <span
           className={`ml-2 h-2.5 w-2.5 shrink-0 rounded-full ${
-            providerSettings.healthy ? "bg-ok" : "bg-warn"
+            activeBackend.healthy ? "bg-ok" : "bg-warn"
           }`}
         />
       </button>
@@ -1087,6 +1124,34 @@ export function App() {
                 </>
               )}
             </button>
+
+            {snapshot.settings.gateway.running && (
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                title={`内网模型共享运行中: ${snapshot.settings.gateway.lan_urls[0] || `:${snapshot.settings.gateway.port}`}`}
+                className="hidden items-center rounded-md border border-ok/40 bg-ok/10 px-2 py-1 font-mono text-[11px] font-medium text-ok hover:bg-ok/20 sm:inline-flex"
+              >
+                共享 :{snapshot.settings.gateway.port}
+              </button>
+            )}
+
+            {snapshot.settings.policy.self_dev_enabled && (
+              <span
+                title={
+                  isSupervised
+                    ? t("Running under watchdog supervisor; selfdev_reload is active")
+                    : t("Not running under `nanotask ui --supervised`; selfdev_reload requires --supervised")
+                }
+                className={`hidden items-center rounded-md border px-2 py-1 font-mono text-[11px] font-medium sm:inline-flex ${
+                  isSupervised
+                    ? "border-ok/40 bg-ok/10 text-ok"
+                    : "border-warn/40 bg-warn/10 text-warn"
+                }`}
+              >
+                {isSupervised ? t("Supervised: ON") : t("Supervised: OFF")}
+              </span>
+            )}
 
             {isSupervised && snapshot.settings.policy.self_dev_enabled && (
               <button
@@ -1302,10 +1367,13 @@ export function App() {
       <SettingsModal
         open={settingsOpen}
         settings={snapshot.settings}
+        isSupervised={isSupervised}
         appearance={appearance}
         onUpdateAppearance={setAppearance}
         onClose={() => setSettingsOpen(false)}
         onTestProvider={(payload) => send("cmd.settings.test_provider", payload)}
+        onTestAcp={(payload) => send("cmd.settings.test_acp", payload)}
+        onRefreshAcpQuota={() => send("cmd.acp.refresh_quota", {})}
         onSaveProvider={(payload) => send("cmd.settings.update", payload)}
         onUpsertMcp={(srv) => send("cmd.mcp.upsert", srv as Record<string, unknown>)}
         onDeleteMcp={(name) => send("cmd.mcp.delete", { name })}
@@ -1315,6 +1383,10 @@ export function App() {
         onRemoveSkillPath={(path) => send("cmd.skills.remove_path", { path })}
         onToggleSkill={(name, patch) => send("cmd.skills.toggle", { name, ...patch })}
         onUpdatePolicy={(policy) => send("cmd.policy.update", policy as unknown as Record<string, unknown>)}
+        onUpdateGateway={(payload) => send("cmd.gateway.update", payload)}
+        onCreateGatewayClient={(payload) => send("cmd.gateway.client.create", payload)}
+        onDeleteGatewayClient={(user) => send("cmd.gateway.client.delete", { user })}
+        onRefreshGatewayUsage={() => send("cmd.gateway.refresh_usage", {})}
       />
 
       <RestoreModal

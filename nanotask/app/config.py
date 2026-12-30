@@ -13,13 +13,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from nanotask.core import RunBudget
 from nanotask.platform import SecretBackendKind
 
+ExecutionMode = Literal["provider", "acp"]
+McpToolScope = Literal["remote_and_selfdev", "all", "none"]
+AcpPermissionMode = Literal["ask", "auto_read", "skip_all"]
+
 
 class StrictConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
 class ProviderConfig(StrictConfig):
-    kind: Literal["openai", "anthropic"] = "openai"
+    kind: Literal["openai", "anthropic", "antigravity", "gateway"] = "openai"
     base_url: str = "http://127.0.0.1:8765/v1"
     model: str = "gpt-5.6-sol"
     api_surface: Literal["responses", "chat"] = "responses"
@@ -28,6 +32,20 @@ class ProviderConfig(StrictConfig):
     timeout: float = Field(default=60.0, gt=0)
     stall_timeout: float = Field(default=90.0, ge=0)
     max_retries: int = Field(default=4, ge=0)
+
+
+class AcpConfig(StrictConfig):
+    profile: str = "antigravity"
+    command: str = ""
+    args: list[str] = Field(default_factory=list)
+    model: str = ""
+    effort: str = ""
+    env: dict[str, str] = Field(default_factory=dict)
+    auto_compact_override: str = ""
+    expose_nanotask_mcp: bool = True
+    mcp_tool_scope: McpToolScope = "remote_and_selfdev"
+    permission_mode: AcpPermissionMode = "skip_all"
+    init_timeout: float = Field(default=15.0, gt=0)
 
 
 class ContextConfig(StrictConfig):
@@ -67,7 +85,9 @@ class HostConfig(StrictConfig):
 
 class AppConfig(StrictConfig):
     secret_backend: SecretBackendKind = "env"
+    execution_mode: ExecutionMode = "provider"
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
+    acp: AcpConfig = Field(default_factory=AcpConfig)
     context: ContextConfig = Field(default_factory=ContextConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     hosts: list[HostConfig] = Field(default_factory=list)
@@ -91,11 +111,19 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             raise ValueError(f"unsupported config format: {cfg_path.suffix}")
 
     cfg = AppConfig.model_validate(data)
-    # Explicit environment overrides for model/base_url when running headless
+    env_mode = os.environ.get("NANOTASK_EXECUTION_MODE", "").strip()
+    if env_mode in {"provider", "acp"}:
+        cfg.execution_mode = env_mode  # type: ignore[assignment]
+    env_prov_kind = os.environ.get("NANOTASK_PROVIDER_KIND", "").strip()
+    if env_prov_kind in {"openai", "anthropic", "antigravity", "gateway"}:
+        cfg.provider.kind = env_prov_kind  # type: ignore[assignment]
     env_model = os.environ.get("NANOTASK_MODEL", "").strip()
     env_base_url = os.environ.get("NANOTASK_BASE_URL", "").strip()
     if env_model:
-        cfg.provider.model = env_model
+        if cfg.execution_mode == "acp":
+            cfg.acp.model = env_model
+        else:
+            cfg.provider.model = env_model
     if env_base_url:
         cfg.provider.base_url = env_base_url
     return cfg

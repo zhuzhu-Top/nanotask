@@ -7,8 +7,11 @@ import copy
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
+from dataclasses import replace
 from typing import Any
 
+from nanotask.app.acp_driver import AcpRunDriver
+from nanotask.app.execution import LiveControlAdapter, RunExecutor
 from nanotask.app.handle import RunHandle
 from nanotask.app.profile import BootstrapCallback, BootstrapResult, HarnessProfile
 from nanotask.app.recovery import load_recovery_state
@@ -63,12 +66,13 @@ class _BuilderRegistrar:
 
 
 class Harness:
-    """Runnable agent harness assembled from a Provider, Packs, Profile, Tools, Hooks, and Verifiers."""
+    """Runnable agent harness assembled from either RunEngine (HTTP Provider) or AcpRunDriver (ACP)."""
 
     def __init__(
         self,
         *,
-        engine: RunEngine,
+        executor: RunExecutor | None = None,
+        engine: RunEngine | None = None,
         event_bus: EventBus,
         store: Store,
         system_prompt: str,
@@ -78,7 +82,10 @@ class Harness:
         profile_name: str = "default",
         target: ExecutionTarget | None = None,
     ) -> None:
-        self.engine = engine
+        resolved = executor if executor is not None else engine
+        if resolved is None:
+            raise ValueError("Harness requires executor or engine")
+        self._executor: RunExecutor = resolved
         self.event_bus = event_bus
         self.store = store
         self.system_prompt = system_prompt
@@ -89,6 +96,37 @@ class Harness:
         self.target = target
         self._handles: dict[str, RunHandle] = {}
         self._loading_runs: set[str] = set()
+
+    @property
+    def executor(self) -> RunExecutor:
+        return self._executor
+
+    @property
+    def engine(self) -> RunEngine:
+        if not isinstance(self._executor, RunEngine):
+            raise RuntimeError("this harness is backed by ACP, not RunEngine")
+        return self._executor
+
+    @property
+    def is_acp(self) -> bool:
+        return isinstance(self._executor, AcpRunDriver)
+
+    def tool_names(self) -> tuple[str, ...]:
+        if isinstance(self._executor, RunEngine):
+            return tuple(self._executor.tools.names())
+        if isinstance(self._executor, AcpRunDriver):
+            return self._executor.advertised_tools
+        return ()
+
+    def set_context_window(self, tokens: int) -> None:
+        if isinstance(self._executor, RunEngine):
+            if self._executor.budget.context_window_tokens != tokens:
+                self._executor.budget = replace(self._executor.budget, context_window_tokens=tokens)
+            assembler = self._executor.context_assembler
+            if hasattr(assembler, "context_window_tokens"):
+                assembler.context_window_tokens = tokens
+        elif isinstance(self._executor, AcpRunDriver):
+            self._executor.context_window_tokens = tokens
 
     def start(
         self,
@@ -140,10 +178,7 @@ class Harness:
         deps: Mapping[str, Any] | None = None,
         cancel: CancellationToken | None = None,
     ) -> RunHandle:
-        """Restore a safe boundary; the caller must own this run across harnesses/processes.
-
-        Bootstrap does not rerun. Human and approval pauses must be resolved explicitly.
-        """
+        """Restore a safe boundary; the caller must own this run across harnesses/processes."""
         prior = self._handles.get(run_id)
         if run_id in self._loading_runs or (prior is not None and (
             not prior.done or prior.status in {RunStatus.WAITING_APPROVAL, RunStatus.NEED_HUMAN}
@@ -174,7 +209,7 @@ class Harness:
         async def _run() -> RunResult:
             if bootstrap:
                 await self._run_bootstrap(state)
-            return await self.engine.run(state, cancel=token)
+            return await self._executor.run(state, cancel=token)
 
         async def _publish(kind: EventKind, payload: dict[str, Any]) -> None:
             event = await self.store.append_event(state.run_id, kind, payload)
@@ -204,7 +239,7 @@ class Harness:
                     return await _run()
             except RunCancelledError as exc:
                 await _finish_admission(RunOutcome.CANCELLED, exc.reason)
-                return self.engine.result_for_state(state)
+                return self._executor.result_for_state(state)
             except asyncio.CancelledError:
                 if state.status == RunStatus.QUEUED:
                     token.cancel("queued run interrupted")
@@ -218,17 +253,21 @@ class Harness:
         task: asyncio.Future[RunResult]
         if state.status in {RunStatus.WAITING_APPROVAL, RunStatus.NEED_HUMAN}:
             task = asyncio.get_running_loop().create_future()
-            task.set_result(self.engine.result_for_state(state))
+            task.set_result(self._executor.result_for_state(state))
         else:
             if not bootstrap:
                 state.resume_generation += 1
             task = asyncio.create_task(_drive())
+        live: LiveControlAdapter | None = (
+            self._executor if isinstance(self._executor, AcpRunDriver) else None
+        )
         handle = RunHandle(
-            engine=self.engine,
+            executor=self._executor,
             state=state,
             cancel_token=token,
             event_bus=self.event_bus,
             task=task,
+            live_controller=live,
         )
         self._handles[state.run_id] = handle
         return handle
@@ -285,16 +324,20 @@ class Harness:
                 await out
         if self.target is not None:
             await self.target.close()
-        await self.engine.provider.close()
+        if isinstance(self._executor, RunEngine):
+            await self._executor.provider.close()
+        elif isinstance(self._executor, AcpRunDriver):
+            await self._executor.close()
         await self.event_bus.close()
 
 
 class HarnessBuilder:
-    """Fluent composition builder validating pack dependencies and wiring RunEngine cleanly."""
+    """Fluent composition builder validating pack dependencies and wiring RunEngine or AcpRunDriver."""
 
     def __init__(self, *, target: ExecutionTarget | None = None) -> None:
         self._target = target
         self._provider: Provider | None = None
+        self._executor: RunExecutor | None = None
         self._store: Store | None = None
         self._event_bus: EventBus | None = None
         self._budget: RunBudget = RunBudget()
@@ -311,6 +354,10 @@ class HarnessBuilder:
 
     def with_provider(self, provider: Provider) -> HarnessBuilder:
         self._provider = provider
+        return self
+
+    def with_executor(self, executor: RunExecutor) -> HarnessBuilder:
+        self._executor = executor
         return self
 
     def with_target(self, target: ExecutionTarget) -> HarnessBuilder:
@@ -373,8 +420,8 @@ class HarnessBuilder:
         return self
 
     def build(self) -> Harness:
-        if self._provider is None:
-            raise ValueError("HarnessBuilder requires a Provider; call .with_provider(...)")
+        if self._executor is None and self._provider is None:
+            raise ValueError("HarnessBuilder requires a Provider or Executor")
 
         pack_names = {p.name for p in self._packs}
         for pack in self._packs:
@@ -388,18 +435,23 @@ class HarnessBuilder:
 
         store = self._store or InMemoryStore()
         bus = self._event_bus or EventBus()
-        engine = RunEngine(
-            provider=self._provider,
-            tools=self._tools,
-            store=store,
-            hooks=self._hooks,
-            event_bus=bus,
-            context_assembler=self._context_assembler,
-            verifiers=self._verifiers,
-            budget=self._budget,
-        )
+        executor: RunExecutor
+        if self._executor is not None:
+            executor = self._executor
+        else:
+            assert self._provider is not None
+            executor = RunEngine(
+                provider=self._provider,
+                tools=self._tools,
+                store=store,
+                hooks=self._hooks,
+                event_bus=bus,
+                context_assembler=self._context_assembler,
+                verifiers=self._verifiers,
+                budget=self._budget,
+            )
         return Harness(
-            engine=engine,
+            executor=executor,
             event_bus=bus,
             store=store,
             system_prompt="\n\n".join(self._system_prompts),

@@ -201,6 +201,7 @@ class UIProjection:
         prompt: str = "",
         host_id: str = "local",
         workspace: str = ".",
+        execution_mode: Literal["provider", "acp"] = "provider",
         model: str = "",
         system_prompt: str = "",
         tools: list[str] | None = None,
@@ -236,6 +237,7 @@ class UIProjection:
                 background=background,
                 host_id=host_id,
                 workspace=workspace,
+                execution_mode=execution_mode,
                 model=model,
                 system_prompt=system_prompt,
                 tools=list(tools or ()),
@@ -276,10 +278,15 @@ class UIProjection:
         is_new = run is None
         if run is None and event.kind == EventKind.RUN_QUEUED:
             p = event.payload
+            raw_mode = p.get("execution_mode")
+            run_mode: Literal["provider", "acp"] = (
+                raw_mode if raw_mode in {"provider", "acp"} else self._state.settings.execution_mode
+            )
             run = self.register_run(
                 event.run_id, thread_id, parent_run_id=p.get("parent_run_id"),
                 host_id=str(p.get("host_id", "local")), workspace=str(p.get("workspace", ".")),
-                model=str(p.get("model", "")) or self._state.settings.provider.model,
+                execution_mode=run_mode,
+                model=str(p.get("model", "")) or self._state.settings.active_model(run_mode),
                 role=str(p.get("role", "")), background=bool(p.get("background", False)),
             )
         if run is None:
@@ -389,6 +396,10 @@ def _apply_user_message(
                     continue
     if not text and not attachments:
         return
+    if p.get("human_input"):
+        run.human_request_reason = ""
+        if run.status == "need_human":
+            run.status = "running"
     if text:
         run.user_prompt = text
         _maybe_update_thread_title(threads, run.thread_id, text)
@@ -405,30 +416,32 @@ def _apply_user_message(
     )
 
 
+def _apply_artifact_created(run: RunView, p: dict[str, Any]) -> None:
+    art_kind = str(p.get("kind", "text"))
+    art_data = dict(p.get("data", {})) if isinstance(p.get("data"), dict) else {}
+    if art_kind == "context.compacted":
+        run.context.compactions += 1
+        return
+    if art_kind == "mission":
+        try:
+            run.mission = MissionView.model_validate(art_data)
+        except Exception:
+            pass
+        return
+    run.artifacts.append(
+        ArtifactView(
+            id=str(p.get("artifact_id", "")),
+            kind=art_kind,
+            title=str(p.get("title", "")),
+            path=str(p.get("path", "")),
+            data=art_data,
+        )
+    )
+
+
 def _apply_control_events(run: RunView, event: RunEvent, p: dict[str, Any]) -> None:
     kind = event.kind
-    if kind == EventKind.ARTIFACT_CREATED:
-        art_kind = str(p.get("kind", "text"))
-        art_data = dict(p.get("data", {})) if isinstance(p.get("data"), dict) else {}
-        if art_kind == "context.compacted":
-            run.context.compactions += 1
-            return
-        if art_kind == "mission":
-            try:
-                run.mission = MissionView.model_validate(art_data)
-            except Exception:
-                pass
-            return
-        run.artifacts.append(
-            ArtifactView(
-                id=str(p.get("artifact_id", "")),
-                kind=art_kind,
-                title=str(p.get("title", "")),
-                path=str(p.get("path", "")),
-                data=art_data,
-            )
-        )
-    elif kind == EventKind.APPROVAL_REQUESTED:
+    if kind == EventKind.APPROVAL_REQUESTED:
         run.status = "waiting_approval"
         run.pending_approval = ApprovalView(
             approval_id=str(p.get("approval_id", "")),
@@ -438,6 +451,18 @@ def _apply_control_events(run: RunView, event: RunEvent, p: dict[str, Any]) -> N
             reason=str(p.get("reason", "")),
             risk=str(p.get("risk", "medium")),
         )
+    elif kind == EventKind.APPROVAL_RESOLVED:
+        pending = run.pending_approval
+        resolved_aid = str(p.get("approval_id", ""))
+        resolved_cid = str(p.get("call_id", ""))
+        if (
+            pending is not None
+            and (not resolved_aid or pending.approval_id == resolved_aid)
+            and (not resolved_cid or pending.call_id == resolved_cid)
+        ):
+            run.pending_approval = None
+            if run.status == "waiting_approval":
+                run.status = "running"
     elif kind == EventKind.HUMAN_REQUESTED:
         run.status = "need_human"
         run.human_request_reason = str(p.get("reason", ""))
@@ -455,10 +480,16 @@ def _apply_control_events(run: RunView, event: RunEvent, p: dict[str, Any]) -> N
     elif kind == EventKind.ERROR_RAISED:
         run.error = str(p.get("message", ""))
     elif kind == EventKind.RUN_FINISHED:
-        run.status = str(p.get("status", "completed"))
+        status = str(p.get("status", "completed"))
+        run.status = status
         outcome = p.get("outcome")
         run.outcome = str(outcome) if outcome is not None else None
         run.error = str(p.get("error") or "")
+        run.streaming_thought = ""
+        if status != "waiting_approval":
+            run.pending_approval = None
+        if status != "need_human":
+            run.human_request_reason = ""
 
 
 def _reduce_run_event(
@@ -481,16 +512,22 @@ def _reduce_run_event(
     elif kind == EventKind.TURN_STARTED:
         run.turn = int(p.get("turn", run.turn))
         run.streaming_text = ""
+        run.streaming_thought = ""
     elif kind == EventKind.CONTEXT_BUILT:
         _apply_context_built(run, p)
     elif kind == EventKind.MODEL_DELTA:
-        run.streaming_text += str(p.get("text", ""))
+        if p.get("text"):
+            run.streaming_text += str(p["text"])
+        if p.get("thought"):
+            run.streaming_thought += str(p["thought"])
     elif kind == EventKind.MODEL_COMPLETED:
         _apply_model_completed(run, event, p, threads)
     elif kind == EventKind.TOOL_STARTED:
         _apply_tool_started(run, p, event.timestamp)
     elif kind == EventKind.TOOL_COMPLETED:
         _apply_tool_completed(run, event, p)
+    elif kind == EventKind.ARTIFACT_CREATED:
+        _apply_artifact_created(run, p)
     else:
         _apply_control_events(run, event, p)
 
@@ -537,7 +574,7 @@ def _apply_model_completed(
     run: RunView, event: RunEvent, p: dict[str, Any], threads: dict[str, ThreadView]
 ) -> None:
     final_msg = str(p.get("text") or run.streaming_text)
-    reasoning = str(p.get("reasoning_summary", ""))
+    reasoning = str(p.get("reasoning_summary") or run.streaming_thought)
     if final_msg or reasoning:
         run.timeline.append(
             TimelineEntry(
@@ -554,15 +591,22 @@ def _apply_model_completed(
             run.final_text = final_msg
             _maybe_update_thread_title(threads, run.thread_id, final_msg)
         run.streaming_text = ""
+        run.streaming_thought = ""
     usage = p.get("usage")
     if isinstance(usage, dict):
         inp = int(usage.get("input", 0))
         cached = int(usage.get("cached", 0))
-        run.context.total_tokens += inp + int(usage.get("output", 0))
-        if inp > 0:
-            run.context.last_real_input_tokens = inp
+        out = int(usage.get("output", 0))
+        disjoint = bool(usage.get("disjoint_cache")) or cached > inp
+        total_input = inp + cached if disjoint else inp
+        cumulative = bool(usage.get("cumulative")) or run.execution_mode == "acp"
+        run.context.total_tokens += total_input + out
+        if total_input > 0:
+            run.context.last_real_input_tokens = (
+                run.context.estimated_tokens if (cumulative and run.context.estimated_tokens > 0) else total_input
+            )
             run.context.last_cached_tokens = cached
-            run.context.cache_hit_pct = round((cached / inp) * 100.0, 1)
+            run.context.cache_hit_pct = round(min(100.0, (cached / total_input) * 100.0), 1)
             _update_occupancy(run)
 
 

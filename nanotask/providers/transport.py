@@ -136,6 +136,18 @@ class HTTPTransport:
         data: Any = resp.json()
         return dict(data) if isinstance(data, Mapping) else {}
 
+    async def post_json(
+        self, path: str, payload: Mapping[str, Any], *, timeout: float = 15.0
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        try:
+            resp = await self._get_client().post(url, headers=self.headers, json=payload, timeout=timeout)
+        except httpx.RequestError as exc:
+            raise ProviderTransportError(self.redactor.redact_text(str(exc)), retryable=True) from exc
+        self._raise_for_status(resp.status_code, resp.text)
+        data: Any = resp.json()
+        return dict(data) if isinstance(data, Mapping) else {}
+
     async def stream_sse(
         self,
         path: str,

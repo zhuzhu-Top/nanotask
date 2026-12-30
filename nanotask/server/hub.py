@@ -3,23 +3,36 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from nanotask.app import Harness, HostConfig, HostRegistry, RunHandle, RunSupervisor, coding_harness
+from nanotask.acp import (
+    AcpSessionPool,
+    McpEnvVar,
+    McpServerStdio,
+    get_acp_profile,
+)
+from nanotask.app import (
+    AcpRunDriver,
+    Harness,
+    HostConfig,
+    HostRegistry,
+    RunHandle,
+    RunSupervisor,
+    acp_harness,
+    coding_harness,
+)
 from nanotask.app.recovery import load_recovery_state
 from nanotask.core import (
-    ContentPart,
     EventKind,
     ExecutionTarget,
-    ImagePart,
-    Message,
+    Provider,
     RunBudget,
-    RunEngine,
     RunEvent,
-    TextPart,
     new_id,
 )
 from nanotask.packs import (
@@ -29,8 +42,8 @@ from nanotask.packs import (
     SubagentRegistry,
 )
 from nanotask.platform import SSHTarget, WorkspaceSnapshotManager, resolve_app_paths
-from nanotask.providers import OpenAIProvider
-from nanotask.providers.openai import infer_api_surface
+from nanotask.providers import OpenAIProvider, infer_api_surface
+from nanotask.server.attachments_ops import resolve_attachments
 from nanotask.server.capabilities_ops import (
     apply_policy_update,
     enabled_skill_paths,
@@ -42,6 +55,12 @@ from nanotask.server.capabilities_ops import (
     to_mcp_spec,
 )
 from nanotask.server.debug_bridge import DebugBridge
+from nanotask.server.gateway_ops import (
+    EmbeddedGatewayController,
+    apply_gateway_update,
+    upsert_gateway_client,
+)
+from nanotask.server.mcp_bridge import expected_bridge_tool_names
 from nanotask.server.projection import UIProjection
 from nanotask.server.protocol import (
     ClientCommand,
@@ -55,6 +74,17 @@ from nanotask.server.protocol import (
     SettingsView,
     ThreadView,
 )
+from nanotask.server.provider_ops import (
+    acp_profile_views,
+    apply_acp_payload,
+    build_provider_from_view,
+    probe_acp_into,
+    refresh_acp_quota_into,
+    settings_from_harness,
+    test_provider_into,
+    try_mutate_provider_in_place,
+)
+from nanotask.server.thread_ops import collect_thread_context, extract_run_history
 from nanotask.storage import SQLiteStore
 
 WSSender = Callable[[dict[str, Any]], Awaitable[None]]
@@ -124,20 +154,33 @@ class ControlPlaneHub:
         self.processes = BackgroundProcessManager(resolve_app_paths().logs_dir)
         self.subagents = SubagentRegistry(max_concurrency=3)
         self.mcp_gateway = MCPGateway()
+        self.acp_pool = AcpSessionPool()
         self._selfdev_managers: dict[tuple[str, str], SelfDevManager] = {}
         self.reload_requested: bool = False
         self._reload_trigger: Callable[[], None] | None = None
         self._reload_task: asyncio.Task[None] | None = None
+        self._acp_probe_task: asyncio.Task[None] | None = None
+        self._hub_url: str = ""
+        self._hub_token: str = ""
+        self._thread_acp_sessions: dict[str, tuple[str, str, str]] = {}
         self._reload_grace_seconds = max(0.0, reload_grace_seconds)
         self._fork_contexts: dict[str, dict[str, Any]] = {}
         self._harness_factory = harness_factory
         self._host_harnesses: dict[tuple[str, str, bool], Harness] = {}
-        self._child_handles: dict[str, RunHandle] = {}
         self._host_probe_state: dict[str, tuple[bool, str, str]] = {"local": (True, "", "")}
         self._hidden_hosts: set[str] = set()
         self._host_directory = _HubHostDirectory(self)
         self._uploads: dict[str, tuple[Path, str]] = {}
-        self._settings = _settings_from_harness(harness)
+        self._child_handles: dict[str, RunHandle] = {}
+        self._provider: Provider | None = None if harness.is_acp else harness.engine.provider
+        self._provider_key: str | None = (
+            harness.engine.provider.configured_key
+            if not harness.is_acp and isinstance(harness.engine.provider, OpenAIProvider)
+            else None
+        )
+        self._settings = settings_from_harness(harness)
+        self._gateway = EmbeddedGatewayController()
+        self._gateway.refresh_lan_urls(self._settings)
         self.projection = UIProjection(hosts=self._host_views(), settings=self._settings)
         self._clients: dict[str, WSSender] = {}
         self._broadcast_seq = 0
@@ -156,19 +199,30 @@ class ControlPlaneHub:
             _, raw_settings = saved
             try:
                 loaded = SettingsView.model_validate(raw_settings)
+                loaded.acp.available_profiles = acp_profile_views()
                 self._settings = loaded
                 refresh_skills_view(self._settings)
                 self.projection.set_settings(self._settings)
                 self._apply_provider_settings(loaded.provider, self._configured_provider_key())
+                self._rebuild_root_harness_if_needed()
                 self._update_context_window(loaded.policy.context_window_tokens)
                 if self._settings.mcp_servers:
                     self.mcp_gateway = await rebuild_mcp_gateway(self.mcp_gateway, self._settings)
                     self.projection.set_settings(self._settings)
             except Exception:
                 pass
+        elif os.environ.get("NANOTASK_SUPERVISED") == "1":
+            self._settings.policy.self_dev_enabled = True
+            self.projection.set_settings(self._settings)
+            self._rebuild_root_harness_if_needed()
 
         await self._hydrate_hosts_state(store)
-        await self._probe_provider(broadcast=False)
+        await self._gateway.sync(self._settings, provider_key=self._provider_key)
+        self.projection.set_settings(self._settings)
+        if self._settings.execution_mode == "provider":
+            await self._probe_provider(broadcast=False)
+        else:
+            self._schedule_acp_probe()
 
         workspaces = {row["id"]: row for row in await store.list_workspaces()}
         for thread_row in await store.list_threads():
@@ -192,6 +246,10 @@ class ControlPlaneHub:
             pack_data = cp_data.get("pack_data", {})
             meta_record = await store.get_pack_state("run", rid, "server", "metadata")
             meta = meta_record[1] if meta_record else {**pack_data.get("server_run", {}), **cp_data.get("metadata", {})}
+            run_mode = cast(
+                Literal["provider", "acp"],
+                meta.get("execution_mode") if meta.get("execution_mode") in {"provider", "acp"} else self._settings.execution_mode,
+            )
             view = self.projection.register_run(
                 rid,
                 tid,
@@ -200,14 +258,22 @@ class ControlPlaneHub:
                 workspace=str(meta.get("workspace", self.harness.target.workspace if self.harness.target else ".")),
                 role=str(meta.get("role", "")),
                 background=bool(meta.get("background", False)),
-                model=self._settings.provider.model,
+                execution_mode=run_mode,
+                model=str(meta.get("model") or self._settings.active_model(run_mode)),
                 system_prompt=self.harness.system_prompt,
-                tools=list(self.harness.engine.tools.names()),
+                tools=list(self.harness.tool_names()) if (run_mode == "acp") == self.harness.is_acp else [],
                 checkpoint_snapshot_id=snap_id,
                 checkpoint_backend=snap_backend,
             )
             events = await store.list_events(rid)
             self.projection.apply_events(events)
+            acp_meta = pack_data.get("acp")
+            if isinstance(acp_meta, dict) and acp_meta.get("session_id"):
+                self._thread_acp_sessions[tid] = (
+                    str(acp_meta["session_id"]),
+                    str(acp_meta.get("profile") or self._settings.acp.profile),
+                    view.workspace,
+                )
             if view.mission is None and (mission := pack_data.get("mission")):
                 view.mission = MissionView.model_validate(mission)
             pins = await store.get_pack_state("run", rid, "server", "ui_pins")
@@ -301,7 +367,6 @@ class ControlPlaneHub:
     async def handle_command(self, raw: dict[str, Any], *, client_id: str | None = None) -> dict[str, Any]:
         cmd = ClientCommand.model_validate(raw)
         p = cmd.payload
-
         if cmd.type == "debug.telemetry":
             tel = self.debug_bridge.record_telemetry(p)
             return {"ok": True, "seq": tel.client_seq}
@@ -316,33 +381,78 @@ class ControlPlaneHub:
             return await self._handle_host_command(cmd.type, p)
         if cmd.type.startswith("cmd.settings."):
             return await self._handle_settings_command(cmd.type, p)
+        if cmd.type == "cmd.acp.refresh_quota":
+            return await self._refresh_acp_quota()
         if cmd.type.startswith("cmd.mcp."):
             return await self._handle_mcp_command(cmd.type, p)
         if cmd.type.startswith("cmd.skills."):
             return await self._handle_skills_command(cmd.type, p)
-        if cmd.type == "cmd.policy.update":
-            apply_policy_update(self._settings.policy, p)
-            if "context_window_tokens" in p:
-                self._update_context_window(self._settings.policy.context_window_tokens)
-            self._host_harnesses.clear()
+        if cmd.type.startswith("cmd.gateway."):
+            return await self._handle_gateway_command(cmd.type, p)
+        return await self._handle_misc_command(cmd.type, p)
+
+    async def _handle_gateway_command(self, kind: str, p: dict[str, Any]) -> dict[str, Any]:
+        gw = self._settings.gateway
+        if kind == "cmd.gateway.update":
+            apply_gateway_update(self._settings, p)
+            await self._gateway.sync(self._settings, provider_key=self._provider_key)
+            await self._persist_settings()
+            self.projection.set_settings(self._settings)
+            await self._broadcast_snapshot()
+            return {"ok": not gw.last_error, "running": gw.running, "error": gw.last_error}
+        if kind == "cmd.gateway.client.create":
+            client = upsert_gateway_client(self._settings, p)
+            if gw.enabled:
+                await self._gateway.sync(self._settings, provider_key=self._provider_key)
+            else:
+                self._gateway.refresh_lan_urls(self._settings)
+            await self._persist_settings()
+            self.projection.set_settings(self._settings)
+            await self._broadcast_snapshot()
+            return {"ok": True, "user": client.user, "token": client.token}
+        if kind == "cmd.gateway.client.delete":
+            user = str(p.get("user", "")).strip()
+            gw.clients = [c for c in gw.clients if c.user != user]
+            if gw.enabled:
+                await self._gateway.sync(self._settings, provider_key=self._provider_key)
             await self._persist_settings()
             self.projection.set_settings(self._settings)
             await self._broadcast_snapshot()
             return {"ok": True}
-        if cmd.type == "cmd.approval.decide":
+        if kind == "cmd.gateway.refresh_usage":
+            self._gateway.sync_usage(self._settings)
+            self._gateway.refresh_lan_urls(self._settings)
+            self.projection.set_settings(self._settings)
+            await self._broadcast_snapshot()
+            return {"ok": True}
+        raise ValueError(f"unsupported gateway command: {kind}")
+
+    async def _handle_misc_command(self, kind: str, p: dict[str, Any]) -> dict[str, Any]:
+        if kind == "cmd.policy.update":
+            apply_policy_update(self._settings.policy, p)
+            if "context_window_tokens" in p:
+                self._update_context_window(self._settings.policy.context_window_tokens)
+            self._host_harnesses.clear()
+            if "self_dev_enabled" in p and self._settings.execution_mode == "acp":
+                self._rebuild_root_harness_if_needed(force=True)
+            await self._persist_settings()
+            self.projection.set_settings(self._settings)
+            await self._broadcast_snapshot()
+            return {"ok": True}
+        if kind == "cmd.approval.decide":
             handle = self._require_handle(str(p.get("run_id", "")))
             if bool(p.get("approve", False)):
                 handle.approve_and_resume(str(p.get("call_id", "")) or None)
             else:
                 handle.reject_and_resume(str(p.get("reason", "rejected by user")))
             return {"ok": True}
-        if cmd.type == "cmd.human.respond":
+        if kind == "cmd.human.respond":
             handle = self._require_handle(str(p.get("run_id", "")))
             handle.provide_human_input_and_resume(str(p.get("text", "")))
             return {"ok": True}
-        if cmd.type == "cmd.context.pin":
+        if kind == "cmd.context.pin":
             return await self._handle_pin(p)
-        raise ValueError(f"unsupported command: {cmd.type}")
+        raise ValueError(f"unsupported command: {kind}")
 
     async def _handle_run_command(self, kind: str, p: dict[str, Any], *, client_id: str | None) -> dict[str, Any]:
         if kind == "cmd.run.detail":
@@ -365,7 +475,7 @@ class ControlPlaneHub:
             return {"ok": False}
         if kind == "cmd.run.steer":
             handle = self._require_handle(str(p.get("run_id", "")))
-            handle.steer(str(p.get("text", "")))
+            await handle.steer_async(str(p.get("text", "")))
             return {"ok": True}
         if kind == "cmd.run.resume":
             return await self._resume_run(p)
@@ -400,9 +510,15 @@ class ControlPlaneHub:
                 snap_id = ""
                 snap_backend = ""
 
-        extra_parts, display_chips = await self._resolve_attachments(active_harness.target, att_list)
-        prior_messages, mission, facts = self._collect_thread_context(thread_id)
+        extra_parts, display_chips = await resolve_attachments(
+            active_harness.target, att_list, resolve_upload=self.resolve_upload_path
+        )
+        prior_messages, mission, facts = collect_thread_context(
+            self.projection.snapshot, self._fork_contexts, thread_id
+        )
         effective_prompt = prompt or "Please inspect the attached context."
+        active_mode: Literal["provider", "acp"] = "acp" if active_harness.is_acp else "provider"
+        active_model = self._settings.active_model(active_mode)
         handle = self.supervisor.start(
             active_harness,
             effective_prompt,
@@ -412,7 +528,13 @@ class ControlPlaneHub:
             user_metadata={"display_prompt": prompt, "attachments": display_chips},
             prior_messages=prior_messages,
             thread_id=thread_id,
-            metadata={"host_id": host_id, "workspace": ws_path, "read_only": read_only},
+            metadata={
+                "host_id": host_id,
+                "workspace": ws_path,
+                "read_only": read_only,
+                "execution_mode": active_mode,
+                "model": active_model,
+            },
         )
         view = self.projection.register_run(
             handle.run_id,
@@ -420,15 +542,26 @@ class ControlPlaneHub:
             prompt=prompt,
             host_id=host_id,
             workspace=ws_path,
-            model=self._settings.provider.model,
+            execution_mode=active_mode,
+            model=active_model,
             system_prompt=active_harness.system_prompt,
-            tools=list(active_harness.engine.tools.names()),
+            tools=list(active_harness.tool_names()),
             checkpoint_snapshot_id=snap_id,
             checkpoint_backend=snap_backend,
         )
         if mission is not None:
             handle.state.pack_data["mission"] = mission.model_dump(mode="json")
             view.mission = mission.model_copy(deep=True)
+        if active_harness.is_acp:
+            prior_acp = self._thread_acp_sessions.get(handle.state.thread_id)
+            if prior_acp is not None:
+                prev_sid, prev_prof, prev_ws = prior_acp
+                if prev_prof == self._settings.acp.profile and prev_ws == ws_path:
+                    handle.state.pack_data["acp"] = {
+                        "session_id": prev_sid,
+                        "profile": prev_prof,
+                        "thread_resume": True,
+                    }
         handle.state.pinned_facts[:] = facts
         view.context.pinned_facts = list(facts)
         self._show_workspace(host_id, ws_path)
@@ -488,10 +621,12 @@ class ControlPlaneHub:
         at_turn = int(p["at_turn"]) if p.get("at_turn") is not None else None
         if at_turn is not None and not 0 <= at_turn <= source.turn:
             raise ValueError("fork turn is outside the source run")
-        history, mission, facts = self._collect_thread_context(source.thread_id, before=run_id)
+        history, mission, facts = collect_thread_context(
+            self.projection.snapshot, self._fork_contexts, source.thread_id, before=run_id
+        )
         prior = self.projection.snapshot.threads[source.thread_id].run_ids
         ids = prior[:prior.index(run_id)] if run_id in prior else prior[:]
-        history.extend(self._run_history(source, at_turn))
+        history.extend(extract_run_history(source, at_turn))
         if at_turn is None or at_turn == source.turn:
             mission = source.mission or mission
             facts = source.context.pinned_facts or facts
@@ -531,51 +666,6 @@ class ControlPlaneHub:
         if select:
             self.projection.select_thread(thread_id)
             self._show_workspace(thread.host_id, thread.workspace)
-
-    @staticmethod
-    def _run_history(run: RunView, at_turn: int | None = None) -> list[Message]:
-        if at_turn is not None:
-            return [
-                Message.user(item.text, turn=0) if item.role == "user" else Message.assistant(
-                    f"[{item.tool_name}] {item.text[:300]}" if item.role == "tool" else item.text, turn=0,
-                )
-                for item in run.timeline if item.turn <= at_turn and item.text
-                and item.role in {"user", "assistant", "tool"}
-            ]
-        if run.status != "completed" or not run.final_text:
-            return []
-        history = [Message.user(run.user_prompt, turn=0)] if run.user_prompt else []
-        return [*history, Message.assistant(run.final_text, turn=0)]
-
-    def _collect_thread_context(
-        self, thread_id: str, *, before: str | None = None,
-    ) -> tuple[list[Message], MissionView | None, list[str]]:
-        thread = self.projection.snapshot.threads.get(thread_id)
-        if thread is None:
-            return [], None, []
-        fork = self._fork_contexts.get(thread_id, {})
-        inherited = set(fork.get("run_ids", []))
-        if before in inherited:
-            fork = {}
-            inherited = set()
-        history = [
-            Message.user(text, turn=0) if role == "user" else Message.assistant(text, turn=0)
-            for role, text in fork.get("history", [])
-        ]
-        mission = MissionView.model_validate(fork["mission"]) if fork.get("mission") else None
-        facts: list[str] = list(fork.get("facts", []))
-        for rid in thread.run_ids:
-            if rid == before:
-                break
-            if rid in inherited:
-                continue
-            run = self.projection.snapshot.runs.get(rid)
-            if run is None:
-                continue
-            history.extend(self._run_history(run))
-            mission = run.mission or mission
-            facts = run.context.pinned_facts or facts
-        return history, mission, list(facts)
 
     async def _handle_thread_command(self, kind: str, p: dict[str, Any]) -> dict[str, Any]:
         if kind == "cmd.thread.create":
@@ -829,65 +919,112 @@ class ControlPlaneHub:
 
     async def _handle_settings_command(self, kind: str, p: dict[str, Any]) -> dict[str, Any]:
         if kind == "cmd.settings.test_provider":
-            base_url = str(p.get("base_url") or self._settings.provider.base_url)
-            api_surface = str(p.get("api_surface") or self._settings.provider.api_surface)
-            api_key = str(p.get("api_key", "")).strip() or None
-            probe = OpenAIProvider(
-                base_url=base_url,
-                model=self._settings.provider.model,
-                api_key=api_key,
-                api_surface=cast(
-                    Literal["responses", "chat"],
-                    api_surface if api_surface in {"responses", "chat"} else "responses",
-                ),
-            )
-            try:
-                cap = await probe.health()
-                self._settings.provider.healthy = cap.healthy
-                self._settings.provider.available_models = list(cap.models)
-                self._settings.provider.last_error = "" if cap.healthy else f"Cannot reach {base_url}/models"
-            finally:
-                await probe.close()
-            self.projection.set_settings(self._settings)
-            await self._broadcast_snapshot()
-            return {
-                "ok": self._settings.provider.healthy,
-                "models": self._settings.provider.available_models,
-            }
-
+            return await self._test_provider_settings(p)
+        if kind == "cmd.settings.test_acp":
+            return await self._test_acp_settings(p)
         if kind == "cmd.settings.update":
-            prov = self._settings.provider
-            old_url = prov.base_url
-            old_model = prov.model
-            current_key = self._configured_provider_key()
-            if p.get("base_url"):
-                prov.base_url = str(p["base_url"]).strip()
-            if p.get("model"):
-                prov.model = str(p["model"]).strip()
-            if p.get("api_surface") in {"responses", "chat"}:
-                prov.api_surface = cast(Literal["responses", "chat"], p["api_surface"])
-            elif "api_surface" not in p and prov.model != old_model:
-                prov.api_surface = infer_api_surface(prov.model)
-            elif "api_surface" not in p and isinstance(self.harness.engine.provider, OpenAIProvider):
-                prov.api_surface = self.harness.engine.provider.api_surface
-            if p.get("reasoning_effort") in {"off", "minimal", "low", "medium", "high", "xhigh", "max"}:
-                prov.reasoning_effort = cast(
-                    Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-                    p["reasoning_effort"],
-                )
-            if "custom_system_prompt" in p:
-                self._settings.custom_system_prompt = str(p["custom_system_prompt"])
-            key = (str(p["api_key"] or "").strip() or None) if "api_key" in p else current_key
-            self._apply_provider_settings(prov, key)
-            if old_url != prov.base_url or current_key != key:
-                prov.available_models = []
-            if not prov.available_models or p.get("refresh_models") is True:
-                await self._probe_provider(broadcast=False)
-            await self._persist_settings()
-            self.projection.set_settings(self._settings)
-            await self._broadcast_snapshot()
-            return {"ok": True}
+            return await self._update_settings_command(p)
         raise ValueError(f"unsupported settings command: {kind}")
+
+    async def _test_provider_settings(self, p: dict[str, Any]) -> dict[str, Any]:
+        result = await test_provider_into(
+            self._settings, configured_key=self._provider_key, payload=p
+        )
+        self.projection.set_settings(self._settings)
+        await self._broadcast_snapshot()
+        return result
+
+    async def _test_acp_settings(self, p: dict[str, Any]) -> dict[str, Any]:
+        ws = self.hosts.get_config("local").workspace
+        result = await probe_acp_into(self.acp_pool, self._settings.acp, workspace=ws, payload=p)
+        self.projection.set_settings(self._settings)
+        await self._broadcast_snapshot()
+        return result
+
+    async def _refresh_acp_quota(self) -> dict[str, Any]:
+        acp = self._settings.acp
+        ws = self.hosts.get_config("local").workspace
+        profile = get_acp_profile(acp.profile)
+        resolved_cmd = acp.command.strip() or profile.default_command
+        await refresh_acp_quota_into(acp, command=resolved_cmd, env={}, cwd=ws)
+        self.projection.set_settings(self._settings)
+        await self._broadcast_snapshot()
+        return {
+            "ok": not acp.last_error,
+            "quota_summary": acp.quota_summary,
+            "buckets": [b.model_dump(mode="json") for b in acp.quota_buckets],
+            "error": acp.last_error,
+        }
+
+    async def _update_settings_command(self, p: dict[str, Any]) -> dict[str, Any]:
+        mode = p.get("execution_mode")
+        if mode in {"provider", "acp"}:
+            self._settings.execution_mode = mode
+
+        prov = self._settings.provider
+        raw_prov = p.get("provider")
+        prov_payload: dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else p
+        old_kind = prov.kind
+        old_url = prov.base_url
+        old_model = prov.model
+        current_key = self._configured_provider_key()
+        if prov_payload.get("kind") in {"openai", "anthropic", "antigravity", "gateway"}:
+            prov.kind = prov_payload["kind"]
+        if prov_payload.get("base_url"):
+            prov.base_url = str(prov_payload["base_url"]).strip()
+        if prov_payload.get("model"):
+            prov.model = str(prov_payload["model"]).strip()
+        if prov_payload.get("api_surface") in {"responses", "chat"}:
+            prov.api_surface = cast(Literal["responses", "chat"], prov_payload["api_surface"])
+        elif "api_surface" not in prov_payload and prov.model != old_model:
+            prov.api_surface = infer_api_surface(prov.model)
+        if prov_payload.get("reasoning_effort") in {"off", "minimal", "low", "medium", "high", "xhigh", "max"}:
+            prov.reasoning_effort = cast(
+                Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                prov_payload["reasoning_effort"],
+            )
+        if "custom_system_prompt" in p:
+            self._settings.custom_system_prompt = str(p["custom_system_prompt"])
+
+        raw_acp = p.get("acp")
+        if isinstance(raw_acp, dict):
+            apply_acp_payload(self._settings.acp, raw_acp)
+            self._host_harnesses.clear()
+
+        key = (
+            (str(prov_payload["api_key"] or "").strip() or None)
+            if "api_key" in prov_payload
+            else current_key
+        )
+        self._apply_provider_settings(prov, key)
+        self._rebuild_root_harness_if_needed()
+        if old_kind != prov.kind or old_url != prov.base_url or current_key != key:
+            prov.available_models = []
+        if self._settings.execution_mode == "provider" and (not prov.available_models or p.get("refresh_models") is True):
+            await self._probe_provider(broadcast=False)
+        elif self._settings.execution_mode == "acp" and (
+            not self._settings.acp.model_catalog or not self._settings.acp.healthy
+        ):
+            self._schedule_acp_probe()
+        await self._persist_settings()
+        self.projection.set_settings(self._settings)
+        await self._broadcast_snapshot()
+        return {"ok": True}
+
+    def _schedule_acp_probe(self) -> None:
+        if self._acp_probe_task is not None and not self._acp_probe_task.done():
+            return
+
+        async def _probe() -> None:
+            try:
+                await self._test_acp_settings({})
+                await self._persist_settings()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+        self._acp_probe_task = asyncio.create_task(_probe(), name="nanotask-acp-autoprobe")
 
     async def _handle_mcp_command(self, kind: str, p: dict[str, Any]) -> dict[str, Any]:
         if kind == "cmd.mcp.upsert":
@@ -1001,44 +1138,181 @@ class ControlPlaneHub:
         return {"ok": True}
 
     def _configured_provider_key(self) -> str | None:
-        provider = self.harness.engine.provider
-        return provider.configured_key if isinstance(provider, OpenAIProvider) else None
+        return self._provider_key
+
+    def _ensure_provider(self) -> Provider:
+        if not self.harness.is_acp:
+            self._provider = self.harness.engine.provider
+            return self._provider
+        if self._provider is None:
+            self._provider = build_provider_from_view(self._settings.provider, self._provider_key)
+        return self._provider
 
     def _apply_provider_settings(self, prov: ProviderSettingsView, key: str | None) -> None:
-        current = self.harness.engine.provider
-        if isinstance(current, OpenAIProvider) and current.transport.base_url == prov.base_url.rstrip("/") and current.configured_key == key:
-            current.model = prov.model
-            current.reasoning_effort = prov.reasoning_effort
-            current.api_surface = prov.api_surface
+        self._provider_key = key
+        if try_mutate_provider_in_place(self._provider, prov, key):
             return
-        new_provider = OpenAIProvider(
-            base_url=prov.base_url,
-            model=prov.model,
-            api_key=key,
-            api_surface=prov.api_surface,
-            reasoning_effort=prov.reasoning_effort,
-        )
-        self.harness.engine.provider = new_provider
+        new_provider = build_provider_from_view(prov, key)
+        self._provider = new_provider
+        if not self.harness.is_acp:
+            self.harness.engine.provider = new_provider
         self._host_harnesses.clear()
 
-    @staticmethod
-    def _set_engine_window(engine: RunEngine, tokens: int) -> None:
-        if engine.budget.context_window_tokens != tokens:
-            engine.budget = replace(engine.budget, context_window_tokens=tokens)
-        assembler = engine.context_assembler
-        if hasattr(assembler, "context_window_tokens"):
-            assembler.context_window_tokens = tokens
+    def set_hub_endpoint(self, url: str, token: str = "") -> None:
+        clean_url = url.strip().rstrip("/")
+        clean_token = token.strip()
+        if clean_url == self._hub_url and clean_token == self._hub_token:
+            return
+        self._hub_url = clean_url
+        self._hub_token = clean_token
+        self._host_harnesses.clear()
+        if self._settings.execution_mode == "acp":
+            self._rebuild_root_harness_if_needed(force=True)
+
+    def _advertised_acp_tools(self, workspace: str, *, read_only: bool) -> tuple[str, ...]:
+        acp = self._settings.acp
+        pol = self._settings.policy
+        if not acp.expose_nanotask_mcp or acp.mcp_tool_scope == "none":
+            return ()
+        resolved = Path(workspace).resolve()
+        is_git = (resolved / ".git").exists() or any((p / ".git").exists() for p in resolved.parents)
+        return expected_bridge_tool_names(
+            scope=acp.mcp_tool_scope,
+            read_only=read_only,
+            has_remote_hosts=len(self.hosts.list_hosts()) > 1,
+            is_git_repo=is_git,
+            self_dev_enabled=pol.self_dev_enabled,
+            has_hub_url=bool(self._hub_url),
+            deny_tools=pol.deny_tools,
+        )
+
+    def _rebuild_root_harness_if_needed(self, *, force: bool = False) -> None:
+        if self._is_custom_injected_harness():
+            return
+        want_acp = self._settings.execution_mode == "acp"
+        if not force and want_acp == self.harness.is_acp and not want_acp:
+            return
+        old_target = self.harness.target
+        ws = old_target.workspace if old_target else self.hosts.get_config("local").workspace
+        self.harness.event_bus.remove_listener(self._on_run_event)
+        if want_acp:
+            acp = self._settings.acp
+            pol = self._settings.policy
+            self.harness = acp_harness(
+                ws,
+                profile_id=acp.profile,
+                command=acp.command,
+                extra_args=tuple(acp.args),
+                model=acp.model,
+                effort=acp.effort,
+                auto_compact_override=acp.auto_compact_override,
+                mcp_servers=self._build_acp_mcp_servers(ws, read_only=False),
+                advertised_tools=self._advertised_acp_tools(ws, read_only=False),
+                permission_mode=acp.permission_mode,
+                ask_tools=pol.ask_tools,
+                deny_tools=pol.deny_tools,
+                self_dev_enabled=pol.self_dev_enabled,
+                context_window_tokens=pol.context_window_tokens,
+                custom_system_prompt=self._settings.custom_system_prompt,
+                skill_paths=enabled_skill_paths(self._settings),
+                preloaded_skill_bodies=load_preloaded_skill_bodies(self._settings),
+                host_directory=self._host_directory if len(self.hosts.list_hosts()) > 1 else None,
+                pool=self.acp_pool,
+                store=self.harness.store,
+                target=old_target,
+            )
+        else:
+            pol = self._settings.policy
+            self.harness = coding_harness(
+                ws,
+                provider=self._ensure_provider(),
+                target=old_target,
+                store=self.harness.store,
+                budget=RunBudget(
+                    max_turns=pol.max_turns,
+                    max_seconds=pol.max_seconds,
+                    context_window_tokens=pol.context_window_tokens,
+                ),
+                mcp_gateway=self.mcp_gateway if self._settings.mcp_servers else None,
+                skill_paths=enabled_skill_paths(self._settings),
+                preloaded_skill_bodies=load_preloaded_skill_bodies(self._settings),
+                custom_system_prompt=self._settings.custom_system_prompt,
+                exec_policy=pol.default_exec_policy,
+                ask_tools=pol.ask_tools,
+                deny_tools=pol.deny_tools,
+                redact_secrets=pol.redact_secrets,
+                media_retention_turns=pol.media_retention_turns,
+                process_manager=self.processes,
+                host_directory=self._host_directory if len(self.hosts.list_hosts()) > 1 else None,
+                exec_recorder=self._host_directory if len(self.hosts.list_hosts()) > 1 else None,
+                subagent_registry=self.subagents,
+                child_event_listener=self._on_run_event,
+                on_child_handle=self._on_child_handle,
+                selfdev_manager=self._selfdev_manager_for("local", ws),
+                self_dev_enabled=pol.self_dev_enabled,
+                on_selfdev_reload=self.request_supervised_reload if pol.self_dev_enabled else None,
+            )
+        self.harness.event_bus.add_listener(self._on_run_event)
+        self._host_harnesses.clear()
+
+    def _build_acp_mcp_servers(self, workspace: str, *, read_only: bool) -> tuple[McpServerStdio, ...]:
+        servers: list[McpServerStdio] = []
+        acp = self._settings.acp
+        pol = self._settings.policy
+        if acp.expose_nanotask_mcp and acp.mcp_tool_scope != "none":
+            args = [
+                "-m",
+                "nanotask",
+                "mcp-bridge",
+                "--workspace",
+                workspace,
+                "--scope",
+                acp.mcp_tool_scope,
+            ]
+            if read_only:
+                args.append("--read-only")
+            if isinstance(self.harness.store, SQLiteStore) and self.harness.store.path != ":memory:":
+                args.extend(["--db", self.harness.store.path])
+            if self._hub_url:
+                args.extend(["--hub-url", self._hub_url])
+            for tool_name in pol.deny_tools:
+                args.extend(["--deny-tool", tool_name])
+            if not pol.redact_secrets:
+                args.append("--no-redact-secrets")
+            if not pol.self_dev_enabled:
+                args.append("--no-self-dev")
+            env_vars = [McpEnvVar(name="NANOTASK_HUB_TOKEN", value=self._hub_token)] if self._hub_token else []
+            servers.append(McpServerStdio(name="nanotask", command=sys.executable, args=args, env=env_vars))
+
+        for srv in self._settings.mcp_servers:
+            if srv.enabled and srv.transport == "stdio" and srv.command:
+                servers.append(
+                    McpServerStdio(
+                        name=srv.name,
+                        command=srv.command,
+                        args=list(srv.args),
+                        env=[McpEnvVar(name=k, value=v) for k, v in srv.env.items()],
+                    )
+                )
+        return tuple(servers)
 
     def _update_context_window(self, tokens: int) -> None:
-        self._set_engine_window(self.harness.engine, tokens)
+        self.harness.set_context_window(tokens)
         for harness in self._host_harnesses.values():
-            self._set_engine_window(harness.engine, tokens)
+            harness.set_context_window(tokens)
         for handle in (*self.supervisor.resumable_handles(), *self._child_handles.values()):
-            self._set_engine_window(handle.engine, tokens)
+            if isinstance(handle.executor, AcpRunDriver):
+                handle.executor.context_window_tokens = tokens
+            elif not isinstance(handle.executor, AcpRunDriver):
+                e = handle.engine
+                if e.budget.context_window_tokens != tokens:
+                    e.budget = replace(e.budget, context_window_tokens=tokens)
+                if hasattr(e.context_assembler, "context_window_tokens"):
+                    e.context_assembler.context_window_tokens = tokens
         self.projection.update_context_window(tokens)
 
     async def _probe_provider(self, *, broadcast: bool = True) -> None:
-        prov = self.harness.engine.provider
+        prov = self._ensure_provider()
         health_fn = getattr(prov, "health", None)
         if not callable(health_fn):
             return
@@ -1060,107 +1334,6 @@ class ControlPlaneHub:
     def resolve_upload_path(self, upload_id: str) -> Path | None:
         entry = self._uploads.get(upload_id)
         return entry[0] if entry is not None else None
-
-    async def _resolve_attachments(
-        self, target: ExecutionTarget | None, raw_items: list[Any]
-    ) -> tuple[list[ContentPart], list[dict[str, Any]]]:
-        """Auto-inject attached files/ranges/images/changes into ContentParts + compact UI chips."""
-        parts: list[ContentPart] = []
-        chips: list[dict[str, Any]] = []
-        for item in raw_items:
-            if not isinstance(item, dict):
-                continue
-            part, chip = await self._resolve_one_attachment(target, item)
-            if part is not None:
-                parts.append(part)
-            if chip is not None:
-                chips.append(chip)
-        return parts, chips
-
-    async def _resolve_one_attachment(
-        self, target: ExecutionTarget | None, item: dict[str, Any]
-    ) -> tuple[ContentPart | None, dict[str, Any] | None]:
-        kind = str(item.get("kind", "file"))
-        att_id = str(item.get("id") or new_id("att"))
-        path = str(item.get("path", "")).strip()
-        label = str(item.get("label") or path or kind)
-
-        if kind == "image":
-            upload_id = str(item.get("upload_id", "")).strip()
-            resolved = self.resolve_upload_path(upload_id) if upload_id else (Path(path) if path else None)
-            if resolved is None or not resolved.is_file():
-                return None, None
-            mime = str(item.get("mime_type") or "image/png")
-            url = str(item.get("url") or (f"/api/workspace/uploads/{upload_id}" if upload_id else ""))
-            return (
-                ImagePart(path=resolved.as_posix(), mime_type=mime, summary=label),
-                {"id": att_id, "kind": "image", "label": label, "path": resolved.as_posix(), "url": url, "mime_type": mime},
-            )
-
-        if kind == "range":
-            start_l = int(item.get("start_line") or 1)
-            end_l = int(item.get("end_line") or start_l)
-            content = str(item.get("content", ""))
-            if not content and target is not None and path:
-                content = await _read_line_range(target, path, start_l, end_l)
-            clipped = content[:16_000]
-            block = f"[Attached snippet: {path}:L{start_l}-L{end_l}]\n```\n{clipped}\n```"
-            return (
-                TextPart(block),
-                {
-                    "id": att_id,
-                    "kind": "range",
-                    "label": f"{Path(path).name}:L{start_l}-L{end_l}" if path else label,
-                    "path": path,
-                    "start_line": start_l,
-                    "end_line": end_l,
-                    "preview": clipped[:240],
-                    "line_count": len(clipped.splitlines()),
-                },
-            )
-
-        if kind == "pasted":
-            content = str(item.get("content", ""))
-            lines = len(content.splitlines())
-            clipped = content[:24_000]
-            return (
-                TextPart(f"[Attached pasted text ({lines} lines)]\n```\n{clipped}\n```"),
-                {"id": att_id, "kind": "pasted", "label": label or f"Pasted ({lines} lines)", "preview": clipped[:240], "line_count": lines},
-            )
-
-        if kind == "changes" and target is not None:
-            res = await target.exec_command(["git", "diff", "HEAD", "--unified=3"], timeout=15.0)
-            diff_text = (res.stdout or "(no uncommitted changes)")[:20_000]
-            return (
-                TextPart(f"[Attached current Git diff]\n```diff\n{diff_text}\n```"),
-                {"id": att_id, "kind": "changes", "label": "@GitChanges", "preview": diff_text[:200]},
-            )
-
-        if kind == "folder" and target is not None and path:
-            entries = await target.list_dir(path)
-            listing = "\n".join(f"{'d' if e.is_dir else 'f'} {e.path}" for e in entries[:100])
-            return (
-                TextPart(f"[Attached folder listing: {path}]\n```\n{listing}\n```"),
-                {"id": att_id, "kind": "folder", "label": Path(path).name + "/", "path": path, "preview": listing[:200]},
-            )
-
-        if kind == "file":
-            content = str(item.get("content", ""))
-            if not content and target is not None and path:
-                try:
-                    raw = await target.read_bytes(path, max_bytes=16_384)
-                    if b"\x00" not in raw[:2048]:
-                        content = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
-                except Exception:
-                    content = ""
-            note = f"\n... (truncated; read full file at {path})" if len(content) >= 16_000 else ""
-            block = f"[Attached file: {path}]\n```\n{content[:16_000]}{note}\n```" if content else f"[Referenced file: {path}]"
-            return (
-                TextPart(block),
-                {"id": att_id, "kind": "file", "label": Path(path).name if path else label, "path": path, "preview": content[:200], "line_count": len(content.splitlines())},
-            )
-
-        return None, None
 
     def resolve_artifact_path(self, run_id: str, artifact_id: str) -> Path | None:
         """Return the file path ONLY for an artifact explicitly registered on that run."""
@@ -1205,35 +1378,62 @@ class ControlPlaneHub:
             if pol.self_dev_enabled and pol.self_dev_require_approval and "selfdev_reload" not in ask_tools:
                 ask_tools.append("selfdev_reload")
             has_remote_hosts = len(self.hosts.list_hosts()) > 1
-            built = coding_harness(
-                target.workspace,
-                provider=self.harness.engine.provider,
-                target=target,
-                store=self.harness.store,
-                budget=budget,
-                read_only=read_only,
-                mcp_gateway=self.mcp_gateway if self._settings.mcp_servers else None,
-                skill_paths=enabled_skill_paths(self._settings),
-                preloaded_skill_bodies=load_preloaded_skill_bodies(self._settings),
-                custom_system_prompt=self._settings.custom_system_prompt,
-                exec_policy=pol.default_exec_policy,
-                ask_tools=ask_tools,
-                deny_tools=pol.deny_tools,
-                redact_secrets=pol.redact_secrets,
-                media_retention_turns=pol.media_retention_turns,
-                process_manager=self.processes,
-                host_directory=self._host_directory if has_remote_hosts else None,
-                exec_recorder=self._host_directory if has_remote_hosts else None,
-                subagent_registry=self.subagents,
-                child_event_listener=self._on_run_event,
-                on_child_handle=self._on_child_handle,
-                selfdev_manager=self._selfdev_manager_for(host_id, target.workspace),
-                self_dev_enabled=pol.self_dev_enabled,
-                on_selfdev_reload=self.request_supervised_reload if pol.self_dev_enabled else None,
-            )
+            if self._settings.execution_mode == "acp":
+                acp = self._settings.acp
+                built = acp_harness(
+                    target.workspace,
+                    profile_id=acp.profile,
+                    command=acp.command,
+                    extra_args=tuple(acp.args),
+                    model=acp.model,
+                    effort=acp.effort,
+                    auto_compact_override=acp.auto_compact_override,
+                    mcp_servers=self._build_acp_mcp_servers(target.workspace, read_only=read_only),
+                    advertised_tools=self._advertised_acp_tools(target.workspace, read_only=read_only),
+                    permission_mode=acp.permission_mode,
+                    ask_tools=ask_tools,
+                    deny_tools=pol.deny_tools,
+                    self_dev_enabled=pol.self_dev_enabled,
+                    context_window_tokens=pol.context_window_tokens,
+                    custom_system_prompt=self._settings.custom_system_prompt,
+                    skill_paths=enabled_skill_paths(self._settings),
+                    preloaded_skill_bodies=load_preloaded_skill_bodies(self._settings),
+                    host_directory=self._host_directory if has_remote_hosts else None,
+                    read_only=read_only,
+                    pool=self.acp_pool,
+                    store=self.harness.store,
+                    target=target,
+                )
+            else:
+                built = coding_harness(
+                    target.workspace,
+                    provider=self._ensure_provider(),
+                    target=target,
+                    store=self.harness.store,
+                    budget=budget,
+                    read_only=read_only,
+                    mcp_gateway=self.mcp_gateway if self._settings.mcp_servers else None,
+                    skill_paths=enabled_skill_paths(self._settings),
+                    preloaded_skill_bodies=load_preloaded_skill_bodies(self._settings),
+                    custom_system_prompt=self._settings.custom_system_prompt,
+                    exec_policy=pol.default_exec_policy,
+                    ask_tools=ask_tools,
+                    deny_tools=pol.deny_tools,
+                    redact_secrets=pol.redact_secrets,
+                    media_retention_turns=pol.media_retention_turns,
+                    process_manager=self.processes,
+                    host_directory=self._host_directory if has_remote_hosts else None,
+                    exec_recorder=self._host_directory if has_remote_hosts else None,
+                    subagent_registry=self.subagents,
+                    child_event_listener=self._on_run_event,
+                    on_child_handle=self._on_child_handle,
+                    selfdev_manager=self._selfdev_manager_for(host_id, target.workspace),
+                    self_dev_enabled=pol.self_dev_enabled,
+                    on_selfdev_reload=self.request_supervised_reload if pol.self_dev_enabled else None,
+                )
         if built.event_bus is not self.harness.event_bus:
             built.event_bus.add_listener(self._on_run_event)
-        self._set_engine_window(built.engine, self._settings.policy.context_window_tokens)
+        built.set_context_window(self._settings.policy.context_window_tokens)
         self._host_harnesses[cache_key] = built
         return built
 
@@ -1283,6 +1483,15 @@ class ControlPlaneHub:
             # Publish that control state before reducing the next event, not after it.
             await self._flush_control_state_locked()
             run = self.projection.snapshot.runs.get(event.run_id)
+            if run is not None:
+                if event.kind == EventKind.CONTEXT_BUILT and event.payload.get("acp_session_id"):
+                    self._thread_acp_sessions[run.thread_id] = (
+                        str(event.payload["acp_session_id"]),
+                        str(event.payload.get("acp_profile") or self._settings.acp.profile),
+                        run.workspace,
+                    )
+                elif event.kind == EventKind.ERROR_RAISED and event.payload.get("kind") == "session_lost":
+                    self._thread_acp_sessions.pop(run.thread_id, None)
             can_resume = (event.kind == EventKind.RUN_FINISHED and run is not None
                           and await self._can_resume(run, str(event.payload.get("status"))))
             patch = self.projection.apply_event(event, can_resume=can_resume)
@@ -1329,7 +1538,12 @@ class ControlPlaneHub:
 
     def _on_child_handle(self, handle: RunHandle) -> None:
         self._child_handles[handle.run_id] = handle
-        self._set_engine_window(handle.engine, self._settings.policy.context_window_tokens)
+        tokens = self._settings.policy.context_window_tokens
+        e = handle.engine
+        if e.budget.context_window_tokens != tokens:
+            e.budget = replace(e.budget, context_window_tokens=tokens)
+        if hasattr(e.context_assembler, "context_window_tokens"):
+            e.context_assembler.context_window_tokens = tokens
         child_task = self.subagents.children[handle.run_id].task
 
         def on_done(_: object) -> None:
@@ -1394,42 +1608,14 @@ class ControlPlaneHub:
     async def close(self) -> None:
         if self._reload_task is not None:
             self._reload_task.cancel()
+        if self._acp_probe_task is not None and not self._acp_probe_task.done():
+            self._acp_probe_task.cancel()
         self.harness.event_bus.remove_listener(self._on_run_event)
         await self.supervisor.close()
         await self.subagents.close_all()
         await self.processes.close()
+        await self._gateway.close()
         await self.mcp_gateway.close()
+        await self.acp_pool.close_all()
         await self.hosts.close()
 
-
-async def _read_line_range(target: ExecutionTarget, path: str, start_line: int, end_line: int) -> str:
-    try:
-        raw = await target.read_bytes(path, max_bytes=256_000)
-        lines = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").splitlines()
-        s = max(0, start_line - 1)
-        e = max(s + 1, end_line)
-        return "\n".join(lines[s:e])
-    except Exception:
-        return ""
-
-
-def _settings_from_harness(harness: Harness) -> SettingsView:
-    prov = harness.engine.provider
-    base_url = getattr(getattr(prov, "transport", None), "base_url", "http://127.0.0.1:8765/v1")
-    api_surface = getattr(prov, "api_surface", "responses")
-    effort = getattr(prov, "reasoning_effort", "off")
-    return SettingsView(
-        provider=ProviderSettingsView(
-            kind="openai",
-            base_url=str(base_url),
-            model=str(getattr(prov, "model", "gpt-5.6-sol")),
-            api_surface=cast(
-                Literal["responses", "chat"],
-                api_surface if api_surface in {"responses", "chat"} else "responses",
-            ),
-            reasoning_effort=cast(
-                Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-                effort if effort in {"off", "minimal", "low", "medium", "high", "xhigh", "max"} else "off",
-            ),
-        )
-    )

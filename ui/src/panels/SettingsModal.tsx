@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { LOCALES, setLocale, t, useLocale } from "../i18n";
 import { ContextWindowPresets } from "./QuickModelBar";
+import { AcpModelPicker, formatAcpModelLabel } from "./AcpModelPicker";
+import { GatewayTab } from "./GatewayTab";
 import {
   BookOpen,
   CheckCircle2,
@@ -8,6 +10,7 @@ import {
   Palette,
   Plug,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   Settings,
@@ -17,7 +20,10 @@ import {
   XCircle,
 } from "lucide-react";
 import type {
+  AcpMcpScope,
+  AcpPermissionMode,
   ApiSurface,
+  ExecutionMode,
   MCPServerView,
   PolicySettingsView,
   ReasoningEffort,
@@ -33,23 +39,19 @@ import {
   type ReadWidthPreset,
 } from "../theme/presets";
 
-type SettingsTab = "provider" | "mcp" | "skills" | "policy" | "appearance";
+type SettingsTab = "provider" | "gateway" | "mcp" | "skills" | "policy" | "appearance";
 
 interface Props {
   open: boolean;
   settings: SettingsView;
+  isSupervised?: boolean;
   appearance: AppearanceConfig;
   onUpdateAppearance: (next: AppearanceConfig) => void;
   onClose: () => void;
-  onTestProvider: (payload: { base_url: string; api_surface: ApiSurface; api_key?: string }) => void;
-  onSaveProvider: (payload: {
-    base_url: string;
-    model: string;
-    api_surface: ApiSurface;
-    reasoning_effort: ReasoningEffort;
-    custom_system_prompt: string;
-    api_key?: string;
-  }) => void;
+    onTestProvider: (payload: { kind?: "openai" | "anthropic" | "antigravity" | "gateway"; base_url: string; api_surface: ApiSurface; api_key?: string }) => void;
+  onTestAcp: (payload: { profile?: string; command?: string; args?: string[]; auto_compact_override?: string }) => void;
+  onRefreshAcpQuota: () => void;
+  onSaveProvider: (payload: Record<string, unknown>) => void;
   onUpsertMcp: (server: Partial<MCPServerView>) => void;
   onDeleteMcp: (name: string) => void;
   onTestMcp: (name: string) => void;
@@ -58,6 +60,10 @@ interface Props {
   onRemoveSkillPath: (path: string) => void;
   onToggleSkill: (name: string, patch: { enabled?: boolean; preload?: boolean }) => void;
   onUpdatePolicy: (policy: PolicySettingsView) => void;
+  onUpdateGateway: (payload: Record<string, unknown>) => void;
+  onCreateGatewayClient: (payload: { user: string; allowed_models?: string[]; max_concurrent?: number; rpm?: number }) => void;
+  onDeleteGatewayClient: (user: string) => void;
+  onRefreshGatewayUsage: () => void;
 }
 
 const ACCENT_SWATCHES = ["#d97757", "#4f8ff7", "#3fb984", "#c084fc", "#e5a93c", "#f43f5e"];
@@ -65,10 +71,13 @@ const ACCENT_SWATCHES = ["#d97757", "#4f8ff7", "#3fb984", "#c084fc", "#e5a93c", 
 export function SettingsModal({
   open,
   settings,
+  isSupervised = false,
   appearance,
   onUpdateAppearance,
   onClose,
   onTestProvider,
+  onTestAcp,
+  onRefreshAcpQuota,
   onSaveProvider,
   onUpsertMcp,
   onDeleteMcp,
@@ -78,18 +87,36 @@ export function SettingsModal({
   onRemoveSkillPath,
   onToggleSkill,
   onUpdatePolicy,
+  onUpdateGateway,
+  onCreateGatewayClient,
+  onDeleteGatewayClient,
+  onRefreshGatewayUsage,
 }: Props) {
   const locale = useLocale();
   const [tab, setTab] = useState<SettingsTab>("provider");
   const p = settings.provider;
+  const acp = settings.acp;
 
-  // Provider state
+  // Backend mode & HTTP Provider state
+  const [execMode, setExecMode] = useState<ExecutionMode>(settings.execution_mode);
+  const [providerKind, setProviderKind] = useState<"openai" | "anthropic" | "antigravity" | "gateway">(p.kind);
   const [baseUrl, setBaseUrl] = useState(p.base_url);
   const [model, setModel] = useState(p.model);
   const [apiSurface, setApiSurface] = useState<ApiSurface>(p.api_surface);
   const [reasoning, setReasoning] = useState<ReasoningEffort>(p.reasoning_effort);
   const [apiKey, setApiKey] = useState("");
   const [customPrompt, setCustomPrompt] = useState(settings.custom_system_prompt);
+
+  // ACP Agent state
+  const [acpProfile, setAcpProfile] = useState(acp.profile);
+  const [acpCommand, setAcpCommand] = useState(acp.command);
+  const [acpArgsStr, setAcpArgsStr] = useState(acp.args.join(" "));
+  const [acpModel, setAcpModel] = useState(acp.model);
+  const [acpEffort, setAcpEffort] = useState(acp.effort);
+  const [acpAutoCompact, setAcpAutoCompact] = useState(acp.auto_compact_override);
+  const [acpExposeMcp, setAcpExposeMcp] = useState(acp.expose_nanotask_mcp);
+  const [acpMcpScope, setAcpMcpScope] = useState<AcpMcpScope>(acp.mcp_tool_scope);
+  const [acpPermissionMode, setAcpPermissionMode] = useState<AcpPermissionMode>(acp.permission_mode);
 
   // MCP state
   const [mcpName, setMcpName] = useState("");
@@ -113,15 +140,45 @@ export function SettingsModal({
   const [tokenJsonErr, setTokenJsonErr] = useState("");
 
   useEffect(() => {
+    setExecMode(settings.execution_mode);
+    setProviderKind(p.kind);
     setBaseUrl(p.base_url);
     setModel(p.model);
     setApiSurface(p.api_surface);
     setReasoning(p.reasoning_effort);
     setCustomPrompt(settings.custom_system_prompt);
+    setAcpProfile(acp.profile);
+    setAcpCommand(acp.command);
+    setAcpArgsStr(acp.args.join(" "));
+    setAcpModel(acp.model);
+    setAcpEffort(acp.effort);
+    setAcpAutoCompact(acp.auto_compact_override);
+    setAcpExposeMcp(acp.expose_nanotask_mcp);
+    setAcpMcpScope(acp.mcp_tool_scope);
+    setAcpPermissionMode(acp.permission_mode);
     setPolicyDraft(settings.policy);
     setAskToolsStr(settings.policy.ask_tools.join(", "));
     setDenyToolsStr(settings.policy.deny_tools.join(", "));
-  }, [p.base_url, p.model, p.api_surface, p.reasoning_effort, settings.custom_system_prompt, settings.policy, open]);
+  }, [
+    settings.execution_mode,
+    p.kind,
+    p.base_url,
+    p.model,
+    p.api_surface,
+    p.reasoning_effort,
+    acp.profile,
+    acp.command,
+    acp.args,
+    acp.model,
+    acp.effort,
+    acp.auto_compact_override,
+    acp.expose_nanotask_mcp,
+    acp.mcp_tool_scope,
+    acp.permission_mode,
+    settings.custom_system_prompt,
+    settings.policy,
+    open,
+  ]);
 
   useEffect(() => {
     if (open) {
@@ -164,6 +221,11 @@ export function SettingsModal({
 
   const tabs: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
     { id: "provider", label: t("Provider"), icon: <Settings className="h-3.5 w-3.5" /> },
+    {
+      id: "gateway",
+      label: `内网共享${settings.gateway.running ? " · ON" : ""}`,
+      icon: <Radio className={`h-3.5 w-3.5 ${settings.gateway.running ? "text-ok" : ""}`} />,
+    },
     { id: "mcp", label: `MCP (${settings.mcp_servers.length})`, icon: <Plug className="h-3.5 w-3.5" /> },
     { id: "skills", label: `${t("Skills")} (${settings.skills.length})`, icon: <BookOpen className="h-3.5 w-3.5" /> },
     { id: "policy", label: t("Policy"), icon: <Shield className="h-3.5 w-3.5" /> },
@@ -204,110 +266,395 @@ export function SettingsModal({
           ))}
         </div>
 
-        {/* TAB 1: PROVIDER & GLOBAL INSTRUCTIONS */}
+        {/* TAB 1: PROVIDER / EXECUTION BACKEND & GLOBAL INSTRUCTIONS */}
         {tab === "provider" && (
           <>
             <div className="mt-4 space-y-4 text-sm">
               <div className="space-y-1.5">
-                <label className="font-medium text-ink-secondary">{t("OpenAI-Compatible Base URL")}</label>
-                <div className="flex gap-2">
-                  <input
-                    value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
-                    placeholder={t("http://127.0.0.1:8765/v1")}
-                    className="flex-1 rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
-                  />
+                <label className="font-medium text-ink-secondary">{t("Execution Backend")}</label>
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() =>
-                      onTestProvider({
-                        base_url: baseUrl.trim(),
-                        api_surface: apiSurface,
-                        api_key: apiKey.trim() || undefined,
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-surface-hover px-3 py-2 text-sm font-medium text-ink hover:opacity-90"
+                    onClick={() => setExecMode("provider")}
+                    className={`rounded-lg border px-3 py-2 text-left text-xs font-medium transition ${
+                      execMode === "provider"
+                        ? "border-accent bg-accent/10 text-ink"
+                        : "border-line-strong bg-canvas text-ink-secondary hover:bg-surface-hover"
+                    }`}
                   >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    {t("Test / Models")}
+                    <div className="font-semibold">{t("LLM Provider (HTTP)")}</div>
+                    <div className="text-[11px] text-ink-muted">{t("NanoTask RunEngine loop via OpenAI / Anthropic API")}</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExecMode("acp")}
+                    className={`rounded-lg border px-3 py-2 text-left text-xs font-medium transition ${
+                      execMode === "acp"
+                        ? "border-accent bg-accent/10 text-ink"
+                        : "border-line-strong bg-canvas text-ink-secondary hover:bg-surface-hover"
+                    }`}
+                  >
+                    <div className="font-semibold">{t("ACP Agent (CLI)")}</div>
+                    <div className="text-[11px] text-ink-muted">{t("Antigravity (agy), Claude Code, Codex via stdio ACP")}</div>
                   </button>
                 </div>
-                <div className="flex items-center gap-1.5 pt-0.5 text-xs">
-                  {p.healthy ? (
-                    <span className="flex items-center gap-1 text-ok">
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      {t("Online ({n} models advertised)", { n: p.available_models.length })}
-                    </span>
-                  ) : (
-                    <span className="flex items-center gap-1 text-warn">
-                      <XCircle className="h-3.5 w-3.5" />
-                      {p.last_error || t("Not verified yet — click Test / Models")}
-                    </span>
+              </div>
+
+              {execMode === "provider" ? (
+                <>
+                  <div className="space-y-1.5">
+                    <label className="font-medium text-ink-secondary">{t("Provider Kind")}</label>
+                    <select
+                      value={providerKind}
+                      onChange={(e) => {
+                        const next = e.target.value as "openai" | "anthropic" | "antigravity" | "gateway";
+                        setProviderKind(next);
+                        if (next === "antigravity") {
+                          if (!baseUrl || baseUrl.includes("127.0.0.1")) {
+                            setBaseUrl("https://daily-cloudcode-pa.googleapis.com");
+                          }
+                          if (!model || model === "gpt-5.6-sol") setModel("gemini-4-neon-high");
+                          if (reasoning === "off") setReasoning("high");
+                        } else if (next === "gateway") {
+                          if (!baseUrl || baseUrl.includes("googleapis.com") || baseUrl.endsWith(":8765/v1")) {
+                            setBaseUrl("http://127.0.0.1:8766");
+                          }
+                          if (reasoning === "off") setReasoning("high");
+                        }
+                      }}
+                      className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+                    >
+                      <option value="openai">OpenAI-Compatible (/responses or /chat/completions)</option>
+                      <option value="anthropic">Anthropic Messages API (/v1/messages)</option>
+                      <option value="antigravity">Antigravity Direct (Cloud Code Assist OAuth)</option>
+                      <option value="gateway">NanoTask Model Gateway (LAN Shared)</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="font-medium text-ink-secondary">{t("OpenAI-Compatible Base URL")}</label>
+                    <div className="flex gap-2">
+                      <input
+                        value={baseUrl}
+                        onChange={(e) => setBaseUrl(e.target.value)}
+                        placeholder={t("http://127.0.0.1:8765/v1")}
+                        className="flex-1 rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onTestProvider({
+                            kind: providerKind,
+                            base_url: baseUrl.trim(),
+                            api_surface: apiSurface,
+                            api_key: apiKey.trim() || undefined,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-surface-hover px-3 py-2 text-sm font-medium text-ink hover:opacity-90"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        {t("Test / Models")}
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5 pt-0.5 text-xs">
+                      {p.healthy ? (
+                        <span className="flex items-center gap-1 text-ok">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          {t("Online ({n} models advertised)", { n: p.available_models.length })}
+                        </span>
+                      ) : (
+                        <span className="flex items-center gap-1 text-warn">
+                          <XCircle className="h-3.5 w-3.5" />
+                          {p.last_error || t("Not verified yet — click Test / Models")}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="font-medium text-ink-secondary">{t("Model")}</label>
+                    {p.available_models.length > 0 && (
+                      <select
+                        aria-label={t("Model")}
+                        value={model}
+                        onChange={(e) => setModel(e.target.value)}
+                        className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
+                      >
+                        {models.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <input
+                      value={model}
+                      onChange={(e) => setModel(e.target.value)}
+                      placeholder={t("e.g. MiniMax-Internal-Model or gpt-5.6-sol")}
+                      className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
+                    />
+                  </div>
+
+                  <div className={`grid grid-cols-1 gap-3 ${providerKind === "openai" ? "sm:grid-cols-2" : ""}`}>
+                    {providerKind === "openai" && (
+                      <div className="space-y-1.5">
+                        <label className="font-medium text-ink-secondary">{t("API Surface")}</label>
+                        <select
+                          value={apiSurface}
+                          onChange={(e) => setApiSurface(e.target.value as ApiSurface)}
+                          className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+                        >
+                          <option value="responses">{t("Responses API (/responses)")}</option>
+                          <option value="chat">{t("Chat Completions (/chat/completions)")}</option>
+                        </select>
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <label className="font-medium text-ink-secondary">{t("Reasoning Effort")}</label>
+                      <select
+                        value={reasoning}
+                        onChange={(e) => setReasoning(e.target.value as ReasoningEffort)}
+                        className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+                      >
+                        <option value="off">{t("off (wire: none)")}</option>
+                        <option value="minimal">{t("minimal")}</option>
+                        <option value="low">{t("low")}</option>
+                        <option value="medium">{t("medium")}</option>
+                        <option value="high">{t("high")}</option>
+                        <option value="xhigh">{t("xhigh")}</option>
+                        <option value="max">{t("max")}</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="font-medium text-ink-secondary">
+                      {providerKind === "antigravity"
+                        ? "OAuth Token"
+                        : providerKind === "gateway"
+                        ? "Gateway Token"
+                        : t("API Key")}{" "}
+                      <span className="text-ink-muted">
+                        {providerKind === "antigravity"
+                          ? "(自动读取系统凭据 gemini:antigravity-unified，通常留空)"
+                          : providerKind === "gateway"
+                          ? "(内网网关管理员分配的 Bearer Token)"
+                          : t("(optional for local CodeBuddy proxy)")}
+                      </span>
+                    </label>
+                    <input
+                      type="password"
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                      placeholder={
+                        providerKind === "antigravity"
+                          ? "留空则自动使用本机 agy login 登录态"
+                          : providerKind === "gateway"
+                          ? "例如 nt_sk_alice_xxxx"
+                          : t("Leave blank if using local proxy without auth")
+                      }
+                      className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label className="font-medium text-ink-secondary">{t("ACP Agent Profile")}</label>
+                      <select
+                        value={acpProfile}
+                        onChange={(e) => setAcpProfile(e.target.value)}
+                        className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+                      >
+                        {acp.available_profiles.map((prof) => (
+                          <option key={prof.id} value={prof.id}>
+                            {prof.display_name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="font-medium text-ink-secondary">{t("Permission Mode")}</label>
+                      <select
+                        value={acpPermissionMode}
+                        onChange={(e) => setAcpPermissionMode(e.target.value as AcpPermissionMode)}
+                        className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
+                      >
+                        <option value="ask">{t("Ask before sensitive actions")}</option>
+                        <option value="auto_read">{t("Auto-approve read/search only")}</option>
+                        <option value="skip_all">{t("Auto-approve all tool calls")}</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="font-medium text-ink-secondary">{t("Agent Executable Command")}</label>
+                    <div className="flex gap-2">
+                      <input
+                        value={acpCommand}
+                        onChange={(e) => setAcpCommand(e.target.value)}
+                        placeholder={
+                          acp.available_profiles.find((prof) => prof.id === acpProfile)?.default_command ||
+                          t("Leave blank for profile default (e.g. agy)")
+                        }
+                        className="flex-1 rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onTestAcp({
+                            profile: acpProfile,
+                            command: acpCommand.trim(),
+                            args: acpArgsStr.trim() ? acpArgsStr.trim().split(/\s+/) : [],
+                            auto_compact_override: acpAutoCompact.trim(),
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-surface-hover px-3 py-2 text-sm font-medium text-ink hover:opacity-90"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        {t("Test / Discover")}
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5 pt-0.5 text-xs">
+                      {acp.healthy ? (
+                        <span className="flex items-center gap-1 text-ok">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          {t("ACP Ready ({ver}, {n} models)", {
+                            ver: acp.agent_version || "v1",
+                            n: acp.available_models.length,
+                          })}
+                        </span>
+                      ) : (
+                        <span className="flex items-center gap-1 text-warn">
+                          <XCircle className="h-3.5 w-3.5" />
+                          {acp.last_error || t("Not verified yet — click Test / Discover")}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <label className="font-medium text-ink-secondary">{t("Model & Reasoning Effort")}</label>
+                      <span className="font-mono text-xs text-ink-muted">
+                        {acpModel
+                          ? `${formatAcpModelLabel(acp.model_catalog, acpModel, acpProfile)} (${acpModel})`
+                          : t("Agent default")}
+                      </span>
+                    </div>
+                    <AcpModelPicker
+                      catalog={acp.model_catalog}
+                      fallbackModels={acp.available_models}
+                      quotaBuckets={acp.quota_buckets}
+                      selectedModelId={acpModel}
+                      selectedEffort={acpEffort}
+                      onRefresh={() =>
+                        onTestAcp({
+                          profile: acpProfile,
+                          command: acpCommand.trim(),
+                          args: acpArgsStr.trim() ? acpArgsStr.trim().split(/\s+/) : [],
+                          auto_compact_override: acpAutoCompact.trim(),
+                        })
+                      }
+                      onSelect={(mid, eff) => {
+                        setAcpModel(mid);
+                        setAcpEffort(eff);
+                      }}
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label className="font-medium text-ink-secondary">{t("Extra CLI Args")}</label>
+                      <input
+                        value={acpArgsStr}
+                        onChange={(e) => setAcpArgsStr(e.target.value)}
+                        placeholder="--sandbox"
+                        className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label className="font-medium text-ink-secondary">{t("Auto-Compact Override")}</label>
+                        <div className="flex gap-1">
+                          {(["", "800K", "900K", "95%"] as const).map((preset) => (
+                            <button
+                              key={preset || "default"}
+                              type="button"
+                              onClick={() => setAcpAutoCompact(preset)}
+                              className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                                acpAutoCompact === preset
+                                  ? "border-accent bg-accent/15 text-accent"
+                                  : "border-line bg-canvas text-ink-muted hover:text-ink"
+                              }`}
+                            >
+                              {preset || t("Default (512K)")}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <input
+                        value={acpAutoCompact}
+                        onChange={(e) => setAcpAutoCompact(e.target.value)}
+                        placeholder="e.g. 800K / 900K / 90%"
+                        className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 rounded-xl border border-line bg-canvas p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-2 text-xs font-medium text-ink">
+                        <input
+                          type="checkbox"
+                          checked={acpExposeMcp}
+                          onChange={(e) => setAcpExposeMcp(e.target.checked)}
+                        />
+                        {t("Expose NanoTask Tools via stdio MCP Bridge (SSH / SelfDev)")}
+                      </label>
+                      <select
+                        value={acpMcpScope}
+                        onChange={(e) => setAcpMcpScope(e.target.value as AcpMcpScope)}
+                        disabled={!acpExposeMcp}
+                        className="rounded-md border border-line-strong bg-surface px-2 py-1 text-xs text-ink"
+                      >
+                        <option value="remote_and_selfdev">{t("SSH + SelfDev")}</option>
+                        <option value="all">{t("All NanoTask Packs")}</option>
+                        <option value="none">{t("Disabled")}</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {acp.available_profiles.find((prof) => prof.id === acpProfile)?.supports_quota && (
+                    <div className="space-y-2 rounded-xl border border-line bg-canvas p-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-ink">{t("Account Quota")}</span>
+                        <button
+                          type="button"
+                          onClick={onRefreshAcpQuota}
+                          className="inline-flex items-center gap-1 rounded-md border border-line-strong bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-hover"
+                        >
+                          <RefreshCw className="h-3 w-3" /> {t("Refresh Quota")}
+                        </button>
+                      </div>
+                      {acp.quota_buckets.length > 0 ? (
+                        <div className="grid grid-cols-1 gap-1.5 text-xs sm:grid-cols-2">
+                          {acp.quota_buckets.map((b) => (
+                            <div key={`${b.group}:${b.id}`} className="flex items-center justify-between rounded-md border border-line bg-surface px-2.5 py-1.5">
+                              <span className="truncate text-ink-secondary">{b.group} · {b.window || b.name}</span>
+                              <span className="font-mono font-semibold text-ink">{Math.round(b.remaining_fraction * 100)}%</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-ink-muted">{t("Click Refresh Quota to query live Antigravity quota.")}</p>
+                      )}
+                    </div>
                   )}
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="font-medium text-ink-secondary">{t("Model")}</label>
-                <input
-                  value={model}
-                  list={p.available_models.length > 0 ? "nanotask-provider-models" : undefined}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder={t("e.g. MiniMax-Internal-Model or gpt-5.6-sol")}
-                  className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
-                />
-                {p.available_models.length > 0 && (
-                  <datalist id="nanotask-provider-models">
-                    {models.map((m) => (
-                      <option key={m} value={m} />
-                    ))}
-                  </datalist>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <label className="font-medium text-ink-secondary">{t("API Surface")}</label>
-                  <select
-                    value={apiSurface}
-                    onChange={(e) => setApiSurface(e.target.value as ApiSurface)}
-                    className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
-                  >
-                    <option value="responses">{t("Responses API (/responses)")}</option>
-                    <option value="chat">{t("Chat Completions (/chat/completions)")}</option>
-                  </select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="font-medium text-ink-secondary">{t("Reasoning Effort")}</label>
-                  <select
-                    value={reasoning}
-                    onChange={(e) => setReasoning(e.target.value as ReasoningEffort)}
-                    className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
-                  >
-                    <option value="off">{t("off (wire: none)")}</option>
-                    <option value="minimal">{t("minimal")}</option>
-                    <option value="low">{t("low")}</option>
-                    <option value="medium">{t("medium")}</option>
-                    <option value="high">{t("high")}</option>
-                    <option value="xhigh">{t("xhigh")}</option>
-                    <option value="max">{t("max")}</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="font-medium text-ink-secondary">
-                  {t("API Key")} <span className="text-ink-muted">{t("(optional for local CodeBuddy proxy)")}</span>
-                </label>
-                <input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder={t("Leave blank if using local proxy without auth")}
-                  className="w-full rounded-lg border border-line-strong bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
-                />
-              </div>
+                </>
+              )}
 
               <div className="space-y-1.5">
                 <label className="font-medium text-ink-secondary">
@@ -335,12 +682,27 @@ export function SettingsModal({
                 type="button"
                 onClick={() => {
                   onSaveProvider({
-                    base_url: baseUrl.trim(),
-                    model: model.trim(),
-                    api_surface: apiSurface,
-                    reasoning_effort: reasoning,
+                    execution_mode: execMode,
+                    provider: {
+                      kind: providerKind,
+                      base_url: baseUrl.trim(),
+                      model: model.trim(),
+                      api_surface: apiSurface,
+                      reasoning_effort: reasoning,
+                      ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+                    },
+                    acp: {
+                      profile: acpProfile,
+                      command: acpCommand.trim(),
+                      args: acpArgsStr.trim() ? acpArgsStr.trim().split(/\s+/) : [],
+                      model: acpModel.trim(),
+                      effort: acpEffort.trim(),
+                      auto_compact_override: acpAutoCompact.trim(),
+                      expose_nanotask_mcp: acpExposeMcp,
+                      mcp_tool_scope: acpMcpScope,
+                      permission_mode: acpPermissionMode,
+                    },
                     custom_system_prompt: customPrompt,
-                    api_key: apiKey.trim() || undefined,
                   });
                   onClose();
                 }}
@@ -760,9 +1122,20 @@ export function SettingsModal({
               {t("Enable bidirectional secret & high-entropy token redaction")}
             </label>
 
-            <div className="space-y-2 rounded-xl border border-line bg-canvas p-3.5">
-              <div className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
-                {t("NanoTask Self-Iteration Mode (Opt-In)")}
+            <div className="space-y-2 rounded-xl border border-accent/40 bg-canvas p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold uppercase tracking-wider text-ink">
+                  {t("NanoTask Self-Iteration Mode (Opt-In)")}
+                </div>
+                <span
+                  className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                    isSupervised
+                      ? "border-ok/40 bg-ok/10 text-ok"
+                      : "border-warn/40 bg-warn/10 text-warn"
+                  }`}
+                >
+                  {isSupervised ? t("Supervised: ON") : t("Supervised: OFF")}
+                </span>
               </div>
               <label className="flex cursor-pointer items-start gap-2.5 text-sm text-ink">
                 <input
@@ -774,20 +1147,23 @@ export function SettingsModal({
                   }
                 />
                 <span>
-                  <span className="font-medium">{t("Enable NanoTask Self-Dev Tools")}</span>
+                  <span className="font-medium">{t("Enable NanoTask Self-Dev Tools (worktree / trace / reload)")}</span>
                   <span className="block text-xs text-ink-muted">
-                    {t("Off by default. Turn on when developing NanoTask itself to load Canary boot verification, cross-platform mypy/codegen gates, and")}{" "}
-                    <code className="font-mono">selfdev_reload</code>. {t("Universal")}{" "}
-                    <code className="font-mono">{t("worktree")}</code> {t("remains available in any Git repo.")}
+                    {t("Exposes isolated `worktree`, `read_lints`, `inspect_run_trace`, `ui_state_inspect`, and `selfdev_reload` (also via MCP in ACP mode).")}
                   </span>
                 </span>
               </label>
+              {!isSupervised && (
+                <div className="ml-6 rounded-md border border-warn/30 bg-warn/10 px-2.5 py-1.5 text-xs text-warn">
+                  {t("Launch with `nanotask ui --supervised` to enable automatic hot-reload and rollback for `selfdev_reload`.")}
+                </div>
+              )}
 
               {policyDraft.self_dev_enabled && (
                 <label className="ml-6 flex cursor-pointer items-center gap-2 text-xs text-ink-secondary">
                   <input
                     type="checkbox"
-                    checked={policyDraft.self_dev_require_approval !== false}
+                    checked={Boolean(policyDraft.self_dev_require_approval)}
                     onChange={(e) =>
                       setPolicyDraft({
                         ...policyDraft,
@@ -833,6 +1209,16 @@ export function SettingsModal({
         )}
 
         {/* TAB 5: APPEARANCE & EXTENSIBLE THEME */}
+        {tab === "gateway" && (
+          <GatewayTab
+            gateway={settings.gateway}
+            onUpdateGateway={onUpdateGateway}
+            onCreateClient={onCreateGatewayClient}
+            onDeleteClient={onDeleteGatewayClient}
+            onRefreshUsage={onRefreshGatewayUsage}
+          />
+        )}
+
         {tab === "appearance" && (
           <div className="mt-4 space-y-4 text-sm">
             <div className="space-y-2">

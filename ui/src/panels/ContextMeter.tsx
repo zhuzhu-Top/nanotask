@@ -44,7 +44,7 @@ export function ContextMeter({ context, systemPrompt = "", tools = [], onPinFact
         <div className="rounded-lg border border-line bg-codebg p-2.5">
           <div className="text-ink-muted">{t("Real Input Tokens / Context Window")}</div>
           <div className="mt-0.5 font-mono text-sm font-medium text-ink">
-            {context.last_real_input_tokens.toLocaleString()} / {context.context_window_tokens.toLocaleString()}
+            {(context.last_real_input_tokens || context.estimated_tokens).toLocaleString()} / {context.context_window_tokens.toLocaleString()}
           </div>
         </div>
         <div className="rounded-lg border border-line bg-codebg p-2.5">

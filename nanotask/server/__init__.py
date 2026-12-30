@@ -5,6 +5,11 @@ from nanotask.server.debug_bridge import DebugBridge
 from nanotask.server.hub import ControlPlaneHub
 from nanotask.server.projection import UIProjection
 from nanotask.server.protocol import (
+    AcpModelFamilyView,
+    AcpModelVariantView,
+    AcpProfileView,
+    AcpQuotaBucketView,
+    AcpSettingsView,
     ApprovalView,
     ArtifactView,
     AttachmentView,
@@ -24,6 +29,11 @@ from nanotask.server.protocol import (
 )
 
 __all__ = [
+    "AcpModelFamilyView",
+    "AcpModelVariantView",
+    "AcpProfileView",
+    "AcpQuotaBucketView",
+    "AcpSettingsView",
     "ApprovalView",
     "ArtifactView",
     "AttachmentView",

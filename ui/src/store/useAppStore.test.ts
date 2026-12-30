@@ -104,4 +104,72 @@ describe("workspace event projection", () => {
     store().reset();
     expect(store()).toMatchObject({ selectedRunId: "", runDetails: {}, composerAttachments: [], lastError: null });
   });
+
+  it("clears pending_approval on approval.resolved and terminal run.finished, and clears human_request_reason on human_input", () => {
+    fixture(
+      event(1, "run.started", { prompt: "Test approval lifecycle" }),
+      event(2, "approval.requested", { approval_id: "apr_1", call_id: "c1", tool: "execute", reason: "execute: ls", risk: "medium" }),
+    );
+    expect(store().runDetails.r.status).toBe("waiting_approval");
+    expect(store().runDetails.r.pending_approval?.approval_id).toBe("apr_1");
+
+    // Non-matching approval_id must not clear the active approval
+    store().applyServerMessage(patch(3, event(3, "approval.resolved", { approval_id: "apr_other", call_id: "c0", approved: true })));
+    expect(store().runDetails.r.pending_approval?.approval_id).toBe("apr_1");
+    expect(store().runDetails.r.status).toBe("waiting_approval");
+
+    // Matching approval.resolved clears banner and resumes running status
+    store().applyServerMessage(patch(4, event(4, "approval.resolved", { approval_id: "apr_1", call_id: "c1", tool: "execute", approved: true })));
+    expect(store().runDetails.r.pending_approval).toBeNull();
+    expect(store().runDetails.r.status).toBe("running");
+
+    // Human elicitation cleared by human_input user.message
+    store().applyServerMessage(patch(5, event(5, "human.requested", { reason: "Solve captcha" })));
+    expect(store().runDetails.r.status).toBe("need_human");
+    expect(store().runDetails.r.human_request_reason).toBe("Solve captcha");
+    store().applyServerMessage(patch(6, event(6, "user.message", { text: "Done", human_input: true })));
+    expect(store().runDetails.r.status).toBe("running");
+    expect(store().runDetails.r.human_request_reason).toBe("");
+
+    // run.finished preserves pending_approval ONLY when status is waiting_approval
+    store().applyServerMessage(patch(7, event(7, "approval.requested", { approval_id: "apr_2", call_id: "c2", tool: "execute", reason: "run", risk: "high" })));
+    store().applyServerMessage(patch(8, event(8, "run.finished", { status: "waiting_approval" })));
+    expect(store().runDetails.r.pending_approval?.approval_id).toBe("apr_2");
+
+    // Terminal run.finished clears any stale pending_approval
+    store().applyServerMessage(patch(9, event(9, "run.finished", { status: "completed", outcome: "success" })));
+    expect(store().runDetails.r.pending_approval).toBeNull();
+    expect(store().runDetails.r.human_request_reason).toBe("");
+  });
+
+  it("projects ACP cumulative disjoint-cache usage accurately without >100% cache hit or collapsed occupancy", () => {
+    fixture(
+      event(1, "run.queued", { execution_mode: "acp", prompt: "Audit context" }),
+      event(2, "run.started", { model: "gemini-4-neon-high" }),
+      event(3, "context.built", { context_window_tokens: 512000, estimated_tokens: 402797 }),
+      event(4, "model.completed", {
+        text: "done",
+        usage: { input: 34918, output: 20464, cached: 2723181, cumulative: true, disjoint_cache: true },
+      }),
+    );
+    expect(store().runDetails.r.context).toMatchObject({
+      context_window_tokens: 512000,
+      estimated_tokens: 402797,
+      last_real_input_tokens: 402797,
+      last_cached_tokens: 2723181,
+      occupancy_pct: 78.7,
+      cache_hit_pct: 98.7,
+      total_tokens: 2778563,
+    });
+  });
+
+  it("accumulates live streaming_thought from model.delta and folds it into reasoning_summary on model.completed", () => {
+    fixture(event(1, "run.started", { prompt: "Think live" }));
+    store().applyServerMessage(patch(2, event(2, "model.delta", { thought: "Step 1. " })));
+    store().applyServerMessage(patch(3, event(3, "model.delta", { thought: "Step 2." })));
+    expect(store().runDetails.r.streaming_thought).toBe("Step 1. Step 2.");
+    store().applyServerMessage(patch(4, event(4, "model.completed", { text: "Final answer" })));
+    expect(store().runDetails.r.streaming_thought).toBe("");
+    expect(store().runDetails.r.timeline.at(-1)?.reasoning_summary).toBe("Step 1. Step 2.");
+  });
 });

@@ -229,6 +229,10 @@ class RunEngine:
             if chunk:
                 await self._emit(state, EventKind.MODEL_DELTA, {"turn": state.turn, "text": chunk})
 
+        async def on_thought(chunk: str) -> None:
+            if chunk:
+                await self._emit(state, EventKind.MODEL_DELTA, {"turn": state.turn, "thought": chunk})
+
         cache_key = (
             f"{state.thread_id}:{state.run_id}"
             if state.parent_run_id
@@ -241,6 +245,7 @@ class RunEngine:
             ephemeral_tail=prompt_ctx.ephemeral_tail,
             cache_key=cache_key,
             on_delta=on_delta,
+            on_thought=on_thought,
             cancel=cancel,
         )
         await self._emit(

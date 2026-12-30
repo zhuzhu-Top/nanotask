@@ -279,6 +279,8 @@ def serve_ui(
         ui_dist_dir=ui_dist_dir,
         enable_debug_actions=enable_debug_actions,
     )
+    connect_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+    hub.set_hub_endpoint(f"http://{connect_host}:{port}", active_token)
     if daemon_handshake:
         print(f"READY {active_token}".strip(), flush=True)
     else:

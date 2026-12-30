@@ -14,11 +14,31 @@ from typing import Annotated, Any, Literal, cast
 import httpx
 import typer
 
-from nanotask.app import HostRegistry, coding_harness, load_config, minimal_harness
+from nanotask.acp import McpServerStdio
+from nanotask.app import (
+    HostRegistry,
+    McpToolScope,
+    acp_harness,
+    coding_harness,
+    load_config,
+    minimal_harness,
+)
 from nanotask.cli.supervisor_proc import RELOAD_EXIT_CODE, run_supervised_ui
 from nanotask.core import EventKind, RunEvent
+from nanotask.gateway import (
+    ClientTokenConfig,
+    GatewayConfig,
+    GatewayRouter,
+    UpstreamConfig,
+    create_gateway_app,
+    load_gateway_config,
+)
 from nanotask.platform import DirectoryLock, create_secret_store, resolve_app_paths
-from nanotask.providers import AnthropicProvider, OpenAIProvider, infer_api_surface
+from nanotask.providers import (
+    ProviderKind,
+    create_provider,
+    infer_api_surface,
+)
 from nanotask.server import (
     ControlPlaneHub,
     UIProjection,
@@ -26,6 +46,7 @@ from nanotask.server import (
     generate_typescript_protocol,
     serve_ui,
 )
+from nanotask.server.mcp_bridge import build_bridge_toolkit, serve_mcp_stdio
 from nanotask.storage import SQLiteStore
 
 app = typer.Typer(
@@ -41,12 +62,15 @@ app.add_typer(debug_app, name="debug")
 def _build_provider_from_config(
     config_path: Path | None,
     *,
+    provider_kind: str | None = None,
     base_url: str | None = None,
     model: str | None = None,
     api_surface: str | None = None,
     reasoning: str | None = None,
 ) -> Any:
     cfg = load_config(config_path)
+    if provider_kind in {"openai", "anthropic", "antigravity", "gateway"}:
+        cfg.provider.kind = cast(ProviderKind, provider_kind)
     if base_url:
         cfg.provider.base_url = base_url
     if model:
@@ -61,28 +85,108 @@ def _build_provider_from_config(
         )
 
     secrets = create_secret_store(cfg.secret_backend)
-    api_key = secrets.get(cfg.provider.api_key_ref)
-    if cfg.provider.kind == "anthropic":
-        if not api_key:
-            raise typer.BadParameter(f"missing Anthropic API key for {cfg.provider.api_key_ref}")
-        return AnthropicProvider(
-            api_key=api_key,
-            model=cfg.provider.model,
-            base_url=cfg.provider.base_url,
-            timeout=cfg.provider.timeout,
-            stall_timeout=cfg.provider.stall_timeout,
-            max_retries=cfg.provider.max_retries,
-        )
-    return OpenAIProvider(
-        base_url=cfg.provider.base_url,
-        model=cfg.provider.model,
+    api_key = (
+        os.environ.get("NANOTASK_GATEWAY_TOKEN", "").strip()
+        or secrets.get(cfg.provider.api_key_ref)
+        or None
+    )
+    if cfg.provider.kind == "anthropic" and not api_key:
+        raise typer.BadParameter(f"missing Anthropic API key for {cfg.provider.api_key_ref}")
+    resolved_model = (
+        model or (cfg.provider.model if cfg.provider.model != "gpt-5.6-sol" else "gemini-4-neon-high")
+        if cfg.provider.kind == "antigravity"
+        else cfg.provider.model
+    )
+    resolved_url = (
+        base_url or "https://daily-cloudcode-pa.googleapis.com"
+        if cfg.provider.kind == "antigravity"
+        else cfg.provider.base_url
+    )
+    resolved_effort = (
+        cfg.provider.reasoning_effort
+        if (reasoning or cfg.provider.kind not in {"antigravity", "gateway"})
+        else "high"
+    )
+    return create_provider(
+        kind=cfg.provider.kind,
+        model=resolved_model,
+        base_url=resolved_url,
         api_key=api_key,
         api_surface=cfg.provider.api_surface,
-        reasoning_effort=cfg.provider.reasoning_effort,
+        reasoning_effort=resolved_effort,
         timeout=cfg.provider.timeout,
         stall_timeout=cfg.provider.stall_timeout,
         max_retries=cfg.provider.max_retries,
     )
+
+
+def _build_acp_bridge_servers(
+    workspace: Path, *, db_path: Path | None, scope: McpToolScope, expose: bool
+) -> tuple[McpServerStdio, ...]:
+    if not expose or scope == "none":
+        return ()
+    args = ["-m", "nanotask", "mcp-bridge", "--workspace", str(workspace), "--scope", scope]
+    if db_path is not None:
+        args.extend(["--db", str(db_path)])
+    return (McpServerStdio(name="nanotask", command=sys.executable, args=args),)
+
+
+def _build_cli_harness(
+    workspace: Path,
+    *,
+    store: SQLiteStore,
+    config_path: Path | None,
+    preset: str = "coding",
+    target: Any = None,
+    backend: str | None = None,
+    acp_profile: str | None = None,
+    acp_command: str | None = None,
+    permission_mode: str | None = None,
+    provider_kind: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    api_surface: str | None = None,
+    reasoning: str | None = None,
+    db_path: Path | None = None,
+) -> Any:
+    cfg = load_config(config_path)
+    mode = backend if backend in {"provider", "acp"} else cfg.execution_mode
+    if mode == "acp":
+        acp = cfg.acp
+        resolved_perm = (
+            permission_mode
+            if permission_mode in {"ask", "auto_read", "skip_all"}
+            else acp.permission_mode
+        )
+        return acp_harness(
+            workspace,
+            profile_id=acp_profile or acp.profile,
+            command=acp_command or acp.command,
+            extra_args=tuple(acp.args),
+            env=acp.env,
+            model=model or acp.model,
+            effort=reasoning or acp.effort,
+            auto_compact_override=acp.auto_compact_override,
+            init_timeout=acp.init_timeout,
+            mcp_servers=_build_acp_bridge_servers(
+                workspace, db_path=db_path, scope=acp.mcp_tool_scope, expose=acp.expose_nanotask_mcp
+            ),
+            permission_mode=cast(Literal["ask", "auto_read", "skip_all"], resolved_perm),
+            context_window_tokens=cfg.context.context_window_tokens,
+            store=store,
+            target=target,
+        )
+    provider = _build_provider_from_config(
+        config_path,
+        provider_kind=provider_kind,
+        base_url=base_url,
+        model=model,
+        api_surface=api_surface,
+        reasoning=reasoning,
+    )
+    if preset == "minimal":
+        return minimal_harness(workspace, provider=provider, target=target, store=store)
+    return coding_harness(workspace, provider=provider, target=target, store=store)
 
 
 @app.command()
@@ -91,6 +195,11 @@ def run(
     workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("."),
     preset: Annotated[str, typer.Option("--preset", help="minimal | coding")] = "coding",
     host_id: Annotated[str, typer.Option("--host", help="Host ID (local or ssh://<alias>)")] = "local",
+    backend: Annotated[str | None, typer.Option("--backend", help="provider | acp")] = None,
+    acp_profile: Annotated[str | None, typer.Option("--acp-profile", help="antigravity | claude_code | codex | opencode | custom_acp")] = None,
+    acp_command: Annotated[str | None, typer.Option("--acp-command", help="Override ACP executable command")] = None,
+    permission_mode: Annotated[str, typer.Option("--permission-mode", help="ACP headless permission policy: skip_all | auto_read | ask")] = "skip_all",
+    provider_kind: Annotated[str | None, typer.Option("--provider-kind", help="openai | anthropic | antigravity | gateway")] = None,
     base_url: Annotated[str | None, typer.Option("--base-url", help="Override provider base URL (e.g. http://127.0.0.1:8765/v1)")] = None,
     model: Annotated[str | None, typer.Option("--model", "-m")] = None,
     api_surface: Annotated[str | None, typer.Option("--api-surface", help="responses | chat")] = None,
@@ -103,16 +212,26 @@ def run(
     async def _exec() -> int:
         paths = resolve_app_paths()
         paths.ensure_dirs()
-        store = SQLiteStore(paths.data_dir / "nanotask_v2.sqlite3")
+        db_file = paths.data_dir / "nanotask_v2.sqlite3"
+        store = SQLiteStore(db_file)
         hosts = HostRegistry()
         target = hosts.create_execution_target(host_id, workspace=str(workspace))
-        provider = _build_provider_from_config(
-            config, base_url=base_url, model=model, api_surface=api_surface, reasoning=reasoning
-        )
-        harness = (
-            minimal_harness(workspace, provider=provider, target=target, store=store)
-            if preset == "minimal"
-            else coding_harness(workspace, provider=provider, target=target, store=store)
+        harness = _build_cli_harness(
+            workspace,
+            store=store,
+            config_path=config,
+            preset=preset,
+            target=target,
+            backend=backend,
+            acp_profile=acp_profile,
+            acp_command=acp_command,
+            permission_mode=permission_mode,
+            provider_kind=provider_kind,
+            base_url=base_url,
+            model=model,
+            api_surface=api_surface,
+            reasoning=reasoning,
+            db_path=db_file,
         )
         if output_format == "jsonl":
             harness.event_bus.add_listener(
@@ -130,11 +249,52 @@ def run(
     raise typer.Exit(asyncio.run(_exec()))
 
 
+def _build_supervised_ui_args(
+    *,
+    workspace: Path,
+    host: str,
+    port: int,
+    backend: str | None,
+    acp_profile: str | None,
+    acp_command: str | None,
+    provider_kind: str | None,
+    base_url: str | None,
+    model: str | None,
+    api_surface: str | None,
+    reasoning: str | None,
+    config: Path | None,
+    token: str | None,
+    db: Path | None,
+) -> list[str]:
+    args = ["--workspace", str(workspace), "--host", host, "--port", str(port)]
+    pairs = (
+        ("--backend", backend),
+        ("--acp-profile", acp_profile),
+        ("--acp-command", acp_command),
+        ("--provider-kind", provider_kind),
+        ("--base-url", base_url),
+        ("--model", model),
+        ("--api-surface", api_surface),
+        ("--reasoning", reasoning),
+        ("--config", str(config) if config else None),
+        ("--token", token),
+        ("--db", str(db) if db else None),
+    )
+    for flag, val in pairs:
+        if val:
+            args.extend([flag, val])
+    return args
+
+
 @app.command()
 def ui(
     workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("."),
     host: Annotated[str, typer.Option("--host", help="Bind address (default 0.0.0.0 for remote access)")] = "0.0.0.0",
     port: Annotated[int, typer.Option("--port", "-p", help="UI port (default 8787 to avoid CodeBuddy proxy 8765)")] = 8787,
+    backend: Annotated[str | None, typer.Option("--backend", help="provider | acp")] = None,
+    acp_profile: Annotated[str | None, typer.Option("--acp-profile")] = None,
+    acp_command: Annotated[str | None, typer.Option("--acp-command")] = None,
+    provider_kind: Annotated[str | None, typer.Option("--provider-kind", help="openai | anthropic | antigravity | gateway")] = None,
     base_url: Annotated[str | None, typer.Option("--base-url", help="Override provider base URL")] = None,
     model: Annotated[str | None, typer.Option("--model", "-m")] = None,
     api_surface: Annotated[str | None, typer.Option("--api-surface", help="responses | chat")] = None,
@@ -146,21 +306,22 @@ def ui(
 ) -> None:
     """Start the NanoTask V2 Web UI & AI Debug Bridge (binds 0.0.0.0 by default, no token required)."""
     if supervised and os.environ.get("NANOTASK_SUPERVISED") != "1":
-        child_args = ["--workspace", str(workspace), "--host", host, "--port", str(port)]
-        if base_url:
-            child_args.extend(["--base-url", base_url])
-        if model:
-            child_args.extend(["--model", model])
-        if api_surface:
-            child_args.extend(["--api-surface", api_surface])
-        if reasoning:
-            child_args.extend(["--reasoning", reasoning])
-        if config:
-            child_args.extend(["--config", str(config)])
-        if token:
-            child_args.extend(["--token", token])
-        if db:
-            child_args.extend(["--db", str(db)])
+        child_args = _build_supervised_ui_args(
+            workspace=workspace,
+            host=host,
+            port=port,
+            backend=backend,
+            acp_profile=acp_profile,
+            acp_command=acp_command,
+            provider_kind=provider_kind,
+            base_url=base_url,
+            model=model,
+            api_surface=api_surface,
+            reasoning=reasoning,
+            config=config,
+            token=token,
+            db=db,
+        )
         rc = run_supervised_ui(child_args, port=port, repo_root=workspace)
         raise typer.Exit(rc)
 
@@ -173,21 +334,37 @@ def ui(
     with lock_ctx:
         store = SQLiteStore(db_path)
         hosts = HostRegistry()
-        provider = _build_provider_from_config(
-            config, base_url=base_url, model=model, api_surface=api_surface, reasoning=reasoning
+        local_harness = _build_cli_harness(
+            workspace,
+            store=store,
+            config_path=config,
+            backend=backend,
+            acp_profile=acp_profile,
+            acp_command=acp_command,
+            provider_kind=provider_kind,
+            base_url=base_url,
+            model=model,
+            api_surface=api_surface,
+            reasoning=reasoning,
+            db_path=db_path,
         )
-        local_harness = coding_harness(workspace, provider=provider, store=store)
         hub = ControlPlaneHub(harness=local_harness, hosts=hosts)
         web_app, active_token = create_web_app(hub, token=token)
         suffix = f"/?token={active_token}" if active_token else "/"
         typer.echo(f"NanoTask V2 UI: http://{host}:{port}{suffix} (local: http://127.0.0.1:{port}{suffix})")
-        typer.echo(f"Provider: {provider.model} ({getattr(provider, 'api_surface', 'anthropic')})")
+        if local_harness.is_acp:
+            typer.echo(f"Backend: ACP ({hub.projection.snapshot.settings.acp.profile})")
+        else:
+            prov = local_harness.engine.provider
+            typer.echo(f"Provider: {prov.model} ({getattr(prov, 'api_surface', 'anthropic')})")
 
         async def _serve_until_stop() -> None:
             runner = web.AppRunner(web_app, shutdown_timeout=2.0)
             await runner.setup()
             site = web.TCPSite(runner, host=host, port=port)
             await site.start()
+            connect_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+            hub.set_hub_endpoint(f"http://{connect_host}:{port}", active_token)
             stop_event = asyncio.Event()
             if os.environ.get("NANOTASK_SUPERVISED") == "1":
                 hub.set_reload_trigger(stop_event.set)
@@ -431,6 +608,108 @@ def debug_ui_action(
     )
     resp.raise_for_status()
     typer.echo(json.dumps(resp.json(), ensure_ascii=False, indent=2))
+
+
+@app.command("gateway")
+def gateway_serve(
+    config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to gateway.toml / gateway.json")] = None,
+    host: Annotated[str | None, typer.Option("--host", help="Bind address (e.g. 0.0.0.0 for LAN)")] = None,
+    port: Annotated[int | None, typer.Option("--port", "-p", help="Gateway port (default 8766)")] = None,
+    antigravity: Annotated[bool, typer.Option("--antigravity/--no-antigravity", help="Expose local Antigravity OAuth upstream when --config is omitted")] = True,
+    openai_url: Annotated[str | None, typer.Option("--openai-url", help="Optional additional OpenAI-compatible upstream URL (e.g. http://127.0.0.1:8765/v1)")] = None,
+    client_entry: Annotated[list[str] | None, typer.Option("--client", help="Colleague token in 'user:token' format (repeatable)")] = None,
+    admin_token: Annotated[str | None, typer.Option("--admin-token", help="Bearer token for /admin/usage")] = None,
+    usage_log: Annotated[Path | None, typer.Option("--usage-log", help="Optional JSONL metadata-only usage log path")] = None,
+) -> None:
+    """Start the isolated LAN Model Gateway (LLM inference only; zero host file/shell access)."""
+    from aiohttp import web
+
+    if config is not None:
+        cfg = load_gateway_config(config)
+        if host is not None or port is not None:
+            cfg = cfg.model_copy(update={
+                **({"host": host} if host is not None else {}),
+                **({"port": port} if port is not None else {}),
+            })
+            GatewayConfig.model_validate(cfg.model_dump())
+    else:
+        upstreams: list[UpstreamConfig] = []
+        if antigravity:
+            upstreams.append(
+                UpstreamConfig(
+                    id="antigravity",
+                    kind="antigravity",
+                    models=["gemini-*", "claude-*"],
+                )
+            )
+        if openai_url:
+            upstreams.append(
+                UpstreamConfig(
+                    id="openai",
+                    kind="openai",
+                    base_url=openai_url,
+                    models=["*"],
+                )
+            )
+        if not upstreams:
+            raise typer.BadParameter("configure at least one upstream via --config, --antigravity, or --openai-url")
+        clients: list[ClientTokenConfig] = []
+        for entry in client_entry or ():
+            user, sep, tok = entry.partition(":")
+            if not sep or not user.strip() or not tok.strip():
+                raise typer.BadParameter(f"invalid --client {entry!r}; expected 'user:token'")
+            clients.append(ClientTokenConfig(user=user.strip(), token=tok.strip()))
+        cfg = GatewayConfig(
+            host=host or "127.0.0.1",
+            port=port or 8766,
+            admin_token=admin_token or "",
+            usage_log_path=str(usage_log) if usage_log else "",
+            upstreams=upstreams,
+            clients=clients,
+        )
+
+    router = GatewayRouter(cfg)
+    gw_app = create_gateway_app(router)
+    typer.echo(
+        f"NanoTask Model Gateway: http://{cfg.host}:{cfg.port}/ "
+        f"(upstreams={[u.id for u in cfg.upstreams]}, clients={len(cfg.clients)})"
+    )
+    web.run_app(gw_app, host=cfg.host, port=cfg.port, print=None)
+
+
+@app.command("mcp-bridge")
+def mcp_bridge(
+    workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("."),
+    scope: Annotated[str, typer.Option("--scope", help="remote_and_selfdev | all")] = "remote_and_selfdev",
+    read_only: Annotated[bool, typer.Option("--read-only")] = False,
+    db_path: Annotated[Path | None, typer.Option("--db")] = None,
+    hosts_json: Annotated[str, typer.Option("--hosts-json")] = "",
+    hub_url: Annotated[str, typer.Option("--hub-url")] = "",
+    deny_tool: Annotated[list[str] | None, typer.Option("--deny-tool")] = None,
+    redact_secrets: Annotated[bool, typer.Option("--redact-secrets/--no-redact-secrets")] = True,
+    self_dev: Annotated[bool, typer.Option("--self-dev/--no-self-dev")] = True,
+) -> None:
+    """Run NanoTask stdio MCP bridge for ACP agents (exposes SSH/SelfDev/Pack tools)."""
+    if scope not in {"remote_and_selfdev", "all"}:
+        raise typer.BadParameter(f"invalid bridge scope: {scope!r}")
+    hub_token = os.environ.get("NANOTASK_HUB_TOKEN", "")
+
+    async def _serve() -> None:
+        toolkit = await build_bridge_toolkit(
+            workspace=workspace,
+            scope=cast(McpToolScope, scope),
+            read_only=read_only,
+            db_path=db_path,
+            hosts_json=hosts_json,
+            deny_tools=tuple(deny_tool or ()),
+            redact_secrets=redact_secrets,
+            self_dev_enabled=self_dev,
+            hub_url=hub_url,
+            hub_token=hub_token,
+        )
+        await serve_mcp_stdio(toolkit)
+
+    asyncio.run(_serve())
 
 
 if __name__ == "__main__":

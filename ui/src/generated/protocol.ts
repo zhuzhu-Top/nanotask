@@ -18,14 +18,72 @@ export interface HostView {
   last_error: string;
 }
 
+export type ExecutionMode = "provider" | "acp";
+export type AcpMcpScope = "remote_and_selfdev" | "all" | "none";
+export type AcpPermissionMode = "ask" | "auto_read" | "skip_all";
+
 export interface ProviderSettingsView {
-  kind: "openai" | "anthropic";
+  kind: "openai" | "anthropic" | "antigravity" | "gateway";
   base_url: string;
   model: string;
   api_surface: ApiSurface;
   reasoning_effort: ReasoningEffort;
   available_models: string[];
   healthy: boolean;
+  last_error: string;
+}
+
+export interface AcpProfileView {
+  id: string;
+  display_name: string;
+  default_command: string;
+  supports_quota: boolean;
+  supports_auto_compact_override: boolean;
+}
+
+export interface AcpQuotaBucketView {
+  group: string;
+  id: string;
+  name: string;
+  window: string;
+  remaining_fraction: number;
+  reset_time: string;
+}
+
+export interface AcpModelVariantView {
+  effort: string;
+  label: string;
+  model_id: string;
+}
+
+export interface AcpModelFamilyView {
+  family_id: string;
+  display_name: string;
+  group: string;
+  quota_group: string;
+  default_model_id: string;
+  description: string;
+  variants: AcpModelVariantView[];
+}
+
+export interface AcpSettingsView {
+  profile: string;
+  command: string;
+  args: string[];
+  model: string;
+  effort: string;
+  auto_compact_override: string;
+  expose_nanotask_mcp: boolean;
+  mcp_tool_scope: AcpMcpScope;
+  permission_mode: AcpPermissionMode;
+  available_profiles: AcpProfileView[];
+  available_models: string[];
+  available_efforts: string[];
+  model_catalog: AcpModelFamilyView[];
+  quota_buckets: AcpQuotaBucketView[];
+  quota_summary: string;
+  healthy: boolean;
+  agent_version: string;
   last_error: string;
 }
 
@@ -67,8 +125,35 @@ export interface PolicySettingsView {
   self_dev_require_approval: boolean;
 }
 
+export interface GatewayClientView {
+  user: string;
+  token: string;
+  allowed_models: string[];
+  max_concurrent: number;
+  rpm: number;
+  requests: number;
+  input_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+}
+
+export interface GatewaySettingsView {
+  enabled: boolean;
+  running: boolean;
+  bind_host: string;
+  port: number;
+  lan_urls: string[];
+  expose_antigravity: boolean;
+  expose_current_provider: boolean;
+  clients: GatewayClientView[];
+  last_error: string;
+}
+
 export interface SettingsView {
+  execution_mode: ExecutionMode;
   provider: ProviderSettingsView;
+  acp: AcpSettingsView;
+  gateway: GatewaySettingsView;
   custom_system_prompt: string;
   skill_paths: string[];
   skills: SkillItemView[];
@@ -193,6 +278,7 @@ export interface RunView {
   background: boolean;
   host_id: string;
   workspace: string;
+  execution_mode: ExecutionMode;
   model: string;
   system_prompt: string;
   tools: string[];
@@ -204,6 +290,7 @@ export interface RunView {
   outcome: string | null;
   turn: number;
   streaming_text: string;
+  streaming_thought: string;
   final_text: string;
   error: string | null;
   pending_approval: ApprovalView | null;
@@ -298,6 +385,8 @@ export type ClientCommandType =
   | "cmd.context.pin"
   | "cmd.settings.update"
   | "cmd.settings.test_provider"
+  | "cmd.settings.test_acp"
+  | "cmd.acp.refresh_quota"
   | "cmd.mcp.upsert"
   | "cmd.mcp.delete"
   | "cmd.mcp.test"
@@ -306,6 +395,10 @@ export type ClientCommandType =
   | "cmd.skills.remove_path"
   | "cmd.skills.toggle"
   | "cmd.policy.update"
+  | "cmd.gateway.update"
+  | "cmd.gateway.client.create"
+  | "cmd.gateway.client.delete"
+  | "cmd.gateway.refresh_usage"
   | "debug.telemetry"
   | "debug.action_ack";
 

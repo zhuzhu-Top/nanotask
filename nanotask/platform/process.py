@@ -197,9 +197,11 @@ async def spawn_managed_process(
     stdout: Any = asyncio.subprocess.PIPE,
     stderr: Any = asyncio.subprocess.PIPE,
     stdin: Any = asyncio.subprocess.DEVNULL,
+    limit: int | None = None,
 ) -> ManagedProcess:
     merged_env = _env_with_venv_first(env)
     win_pg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    extra: dict[str, Any] = {"limit": limit} if limit is not None else {}
     if isinstance(command, str):
         proc = await asyncio.create_subprocess_shell(
             command,
@@ -210,6 +212,7 @@ async def spawn_managed_process(
             stderr=stderr,
             creationflags=win_pg if sys.platform == "win32" else 0,
             start_new_session=sys.platform != "win32",
+            **extra,
         )
     else:
         _validate_argv(command)
@@ -218,6 +221,8 @@ async def spawn_managed_process(
             if sys.platform == "win32"
             else {"start_new_session": True}
         )
+        if limit is not None:
+            kwargs["limit"] = limit
         proc = await asyncio.create_subprocess_exec(
             *command,
             cwd=cwd,

@@ -19,8 +19,10 @@ export function ApprovalBanner({
   onHumanRespond,
 }: Props) {
   const [reply, setReply] = useState("");
+  const [submittedApprovalId, setSubmittedApprovalId] = useState<string | null>(null);
 
   if (approval) {
+    const submitting = submittedApprovalId === approval.approval_id;
     return (
       <div
         role="alert"
@@ -32,21 +34,29 @@ export function ApprovalBanner({
             <div className="font-semibold text-ink">
               {t("Approval Required:")} <code className="font-mono text-accent">{approval.tool}</code> ({t("{risk} risk", { risk: approval.risk })})
             </div>
-            <div className="mt-0.5 text-xs text-ink-secondary">{approval.reason}</div>
+            <div className="mt-0.5 break-all text-xs text-ink-secondary">{approval.reason}</div>
           </div>
         </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => onApprove(approval.call_id)}
-            className="inline-flex items-center gap-1 rounded-lg bg-ok px-3.5 py-1.5 text-xs font-semibold text-white hover:opacity-90"
+            disabled={submitting}
+            onClick={() => {
+              setSubmittedApprovalId(approval.approval_id);
+              onApprove(approval.call_id);
+            }}
+            className="inline-flex items-center gap-1 rounded-lg bg-ok px-3.5 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
           >
             <Check className="h-3.5 w-3.5" /> {t("Approve")}
           </button>
           <button
             type="button"
-            onClick={() => onReject("Rejected by operator")}
-            className="inline-flex items-center gap-1 rounded-lg bg-bad px-3.5 py-1.5 text-xs font-semibold text-white hover:opacity-90"
+            disabled={submitting}
+            onClick={() => {
+              setSubmittedApprovalId(approval.approval_id);
+              onReject("Rejected by operator");
+            }}
+            className="inline-flex items-center gap-1 rounded-lg bg-bad px-3.5 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
           >
             <X className="h-3.5 w-3.5" /> {t("Reject")}
           </button>

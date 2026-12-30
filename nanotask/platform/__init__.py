@@ -31,6 +31,7 @@ from nanotask.platform.secrets import (
     SecretStore,
     SecretStoreError,
     create_secret_store,
+    read_os_generic_credential,
 )
 from nanotask.platform.snapshots import (
     RestoreFileImpact,
@@ -89,6 +90,7 @@ __all__ = [
     "local_shell_info",
     "parse_ssh_config",
     "pick_free_loopback_port",
+    "read_os_generic_credential",
     "resolve_app_paths",
     "run_command",
     "spawn_managed_process",

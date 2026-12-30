@@ -106,6 +106,7 @@ class OpenAIProvider:
         ephemeral_tail: Sequence[str] = (),
         cache_key: str | None = None,
         on_delta: DeltaCallback | None = None,
+        on_thought: DeltaCallback | None = None,
         cancel: CancellationToken | None = None,
     ) -> ProviderResponse:
         if self.api_surface == "responses":

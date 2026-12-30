@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type {
   AttachmentKind, RunEventView, RunSummary, RunView, ServerMessage, SettingsView, WorkspaceSnapshot,
 } from "../generated/protocol";
+import { resolveActiveBackend } from "./activeBackend";
 import { reduceRunEvent, summarizeTitle } from "./runProjection";
 
 export type PanelKind =
@@ -24,6 +25,7 @@ export interface ComposerAttachment {
 
 interface AppStoreState {
   snapshot: WorkspaceSnapshot;
+  snapshotEpoch: number;
   runDetails: Record<string, RunView>;
   selectedRunId: string;
   activePanel: PanelKind;
@@ -58,9 +60,47 @@ interface AppStoreState {
 }
 
 const DEFAULT_SETTINGS: SettingsView = {
+  execution_mode: "provider",
   provider: {
     kind: "openai", base_url: "http://127.0.0.1:8765/v1", model: "gpt-5.6-sol", api_surface: "responses",
     reasoning_effort: "off", available_models: [], healthy: false, last_error: "",
+  },
+  acp: {
+    profile: "antigravity",
+    command: "",
+    args: [],
+    model: "",
+    effort: "",
+    auto_compact_override: "",
+    expose_nanotask_mcp: true,
+    mcp_tool_scope: "remote_and_selfdev",
+    permission_mode: "skip_all",
+    available_profiles: [
+      { id: "antigravity", display_name: "Antigravity (agy)", default_command: "agy", supports_quota: true, supports_auto_compact_override: true },
+      { id: "claude_code", display_name: "Claude Code (ACP)", default_command: "claude-agent-acp", supports_quota: false, supports_auto_compact_override: false },
+      { id: "codex", display_name: "Codex CLI (ACP)", default_command: "codex-acp", supports_quota: false, supports_auto_compact_override: false },
+      { id: "opencode", display_name: "OpenCode (ACP)", default_command: "opencode", supports_quota: false, supports_auto_compact_override: false },
+      { id: "custom_acp", display_name: "Custom ACP Agent", default_command: "", supports_quota: false, supports_auto_compact_override: false },
+    ],
+    available_models: [],
+    available_efforts: [],
+    model_catalog: [],
+    quota_buckets: [],
+    quota_summary: "",
+    healthy: false,
+    agent_version: "",
+    last_error: "",
+  },
+  gateway: {
+    enabled: false,
+    running: false,
+    bind_host: "0.0.0.0",
+    port: 8766,
+    lan_urls: [],
+    expose_antigravity: true,
+    expose_current_provider: false,
+    clients: [],
+    last_error: "",
   },
   custom_system_prompt: "",
   skill_paths: [],
@@ -69,7 +109,7 @@ const DEFAULT_SETTINGS: SettingsView = {
   policy: {
     default_exec_policy: "allow", ask_tools: [], deny_tools: [], redact_secrets: true,
     max_turns: 0, max_seconds: 0, context_window_tokens: 128000, media_retention_turns: 3,
-    self_dev_enabled: false, self_dev_require_approval: true,
+    self_dev_enabled: false, self_dev_require_approval: false,
   },
 };
 
@@ -81,7 +121,7 @@ const EMPTY_SNAPSHOT: WorkspaceSnapshot = {
 };
 
 const initial = () => ({
-  snapshot: structuredClone(EMPTY_SNAPSHOT), runDetails: {}, selectedRunId: "",
+  snapshot: structuredClone(EMPTY_SNAPSHOT), snapshotEpoch: 0, runDetails: {}, selectedRunId: "",
   activePanel: "timeline" as PanelKind, selectedFilePath: "", composerDraft: "", composerAttachments: [],
   settingsOpen: false, connectionState: "disconnected" as ConnectionState, token: "", lastError: null,
   windowErrors: [], consoleErrors: [],
@@ -95,9 +135,10 @@ function fixtureRun(event: RunEventView, settings: SettingsView): RunView {
     parent_run_id: p.parent_run_id == null ? null : String(p.parent_run_id),
     role: String(p.role ?? ""), background: Boolean(p.background),
     host_id: String(p.host_id ?? "local"), workspace: String(p.workspace ?? "."),
-    model: queued ? String(p.model || settings.provider.model) : "", system_prompt: "", tools: [],
+    execution_mode: p.execution_mode === "acp" ? "acp" : "provider",
+    model: queued ? String(p.model || resolveActiveBackend(settings).modelId) : "", system_prompt: "", tools: [],
     user_prompt: "", checkpoint_snapshot_id: "", checkpoint_backend: "", status: queued ? "created" : "running",
-    can_resume: false, outcome: null, turn: 0, streaming_text: "", final_text: "", error: null, pending_approval: null, human_request_reason: "",
+    can_resume: false, outcome: null, turn: 0, streaming_text: "", streaming_thought: "", final_text: "", error: null, pending_approval: null, human_request_reason: "",
     context: { estimated_tokens: 0, total_tokens: 0, compactions: 0,
       context_window_tokens: settings.policy.context_window_tokens, last_real_input_tokens: 0,
       last_cached_tokens: 0, occupancy_pct: 0, cache_hit_pct: 0, decayed_images: 0, pinned_facts: [] },
@@ -178,10 +219,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   applyServerMessage: (msg) => get().applyServerMessages([msg]),
   applyServerMessages: (msgs) => set((s) => {
-    let { snapshot, runDetails, selectedRunId, lastError } = s;
+    let { snapshot, snapshotEpoch, runDetails, selectedRunId, lastError } = s;
     for (const msg of msgs) {
       if (msg.type === "state.snapshot") {
         snapshot = msg.payload;
+        snapshotEpoch += 1;
         runDetails = {};
         selectedRunId = "";
         lastError = null;
@@ -209,8 +251,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         lastError = String(msg.payload.message ?? "server error");
       }
     }
-    return snapshot === s.snapshot && runDetails === s.runDetails && selectedRunId === s.selectedRunId && lastError === s.lastError
-      ? s : { snapshot, runDetails, selectedRunId, lastError };
+    return snapshot === s.snapshot && snapshotEpoch === s.snapshotEpoch && runDetails === s.runDetails && selectedRunId === s.selectedRunId && lastError === s.lastError
+      ? s : { snapshot, snapshotEpoch, runDetails, selectedRunId, lastError };
   }),
   applyFixtureJsonl: (jsonlText) => set(projectFixture(jsonlText)),
   executeDebugAction: (action) => {

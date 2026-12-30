@@ -740,12 +740,15 @@ export function TimelinePanel({
                     )}
 
                     {entry.reasoning_summary && (
-                      <details className="mb-3 rounded-xl border border-line bg-codebg px-3.5 py-2.5 text-xs text-ink-secondary">
+                      <details open className="mb-3 rounded-xl border border-line bg-codebg px-3.5 py-2.5 text-xs text-ink-secondary">
                         <summary className="flex cursor-pointer items-center gap-1.5 font-medium text-ink">
                           <Brain className="h-4 w-4 text-accent" />
                           {t("Reasoning Summary")}
+                          <span className="font-mono text-[11px] font-normal text-ink-muted">
+                            ({entry.reasoning_summary.length})
+                          </span>
                         </summary>
-                        <pre className="nt-code mt-2 whitespace-pre-wrap break-words text-ink-secondary">
+                        <pre className="nt-code mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words text-ink-secondary">
                           {entry.reasoning_summary}
                         </pre>
                       </details>
@@ -768,6 +771,21 @@ export function TimelinePanel({
               {liveDisplays.map(({ tc, display }) => (
                 <LiveToolCard key={tc.call_id} display={display} startedAt={tc.started_at} />
               ))}
+
+              {run.streaming_thought && (
+                <div
+                  data-testid="live-streaming-thought"
+                  className="rounded-2xl border border-accent/30 bg-codebg px-4 py-3 text-xs text-ink-secondary"
+                >
+                  <div className="mb-1.5 flex items-center gap-2 font-medium text-accent">
+                    <Brain className="h-3.5 w-3.5 animate-pulse" />
+                    <span>{t("Reasoning Summary")} {elapsedSec > 0 ? `(${elapsedSec}s)` : ""}</span>
+                  </div>
+                  <pre className="nt-code max-h-60 overflow-y-auto whitespace-pre-wrap break-words text-ink-secondary">
+                    {run.streaming_thought}
+                  </pre>
+                </div>
+              )}
 
               {run.streaming_text && (
                 <div className="rounded-2xl border border-accent/35 bg-surface px-5 py-4 text-ink">
