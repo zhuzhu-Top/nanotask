@@ -193,3 +193,60 @@ async def test_antigravity_provider_auth_error_on_401() -> None:
         prov = AntigravityProvider(model="gemini-4-neon-low", access_token="bad-token", client=client)
         with pytest.raises(ProviderAuthError, match="HTTP 401"):
             await prov.complete("sys", [Message.user("hi")], [])
+
+
+@pytest.mark.asyncio
+async def test_antigravity_provider_switch_sanitizes_stale_openai_url_and_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nanotask.providers.base import ProviderCapabilities
+    from nanotask.server.protocol import ProviderSettingsView, SettingsView
+    from nanotask.server.provider_ops import test_provider_into
+
+    seen: dict[str, Any] = {}
+
+    async def fake_probe_provider(**kwargs: Any) -> tuple[ProviderCapabilities, str]:
+        seen.update(kwargs)
+        return (
+            ProviderCapabilities(
+                healthy=True,
+                models=("gemini-4-neon-xhigh",),
+                api_surface="antigravity",
+            ),
+            "",
+        )
+
+    monkeypatch.setattr("nanotask.server.provider_ops.probe_provider", fake_probe_provider)
+
+    settings = SettingsView(
+        provider=ProviderSettingsView(
+            kind="openai",
+            base_url="https://api.minimax.cn/v1",
+            model="MiniMax-M2.5",
+        )
+    )
+    res = await test_provider_into(
+        settings,
+        configured_key="minimax-secret-key",
+        payload={"kind": "antigravity", "base_url": "https://api.minimax.cn/v1"},
+    )
+    assert res["ok"] is True
+    assert seen["kind"] == "antigravity"
+    assert seen["base_url"] == "https://daily-cloudcode-pa.googleapis.com"
+    assert seen["api_key"] is None
+    assert settings.provider.kind == "antigravity"
+    assert settings.provider.base_url == "https://daily-cloudcode-pa.googleapis.com"
+    assert settings.provider.available_models == ["gemini-4-neon-xhigh"]
+
+
+def test_resolve_acp_command_finds_windows_gemini_bin(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nanotask.acp.pool import resolve_acp_command
+
+    fake_home = tmp_path / "home"
+    agy_exe = fake_home / ".gemini" / "bin" / "agy.exe"
+    agy_exe.parent.mkdir(parents=True)
+    agy_exe.write_bytes(b"")
+
+    monkeypatch.setattr("nanotask.acp.pool.shutil.which", lambda _cmd: None)
+    monkeypatch.setattr("nanotask.acp.pool.Path.home", classmethod(lambda _cls: fake_home))
+
+    assert resolve_acp_command("antigravity", "agy") == str(agy_exe)
+

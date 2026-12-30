@@ -5,12 +5,26 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
 from nanotask.acp.client import AcpClient
 from nanotask.acp.dialect import get_acp_dialect, get_acp_profile
 from nanotask.acp.protocol import AcpError
+
+
+def resolve_acp_command(profile_id: str, command: str = "") -> str:
+    profile = get_acp_profile(profile_id)
+    resolved = command.strip() or profile.default_command
+    if resolved == "agy" and shutil.which("agy") is None:
+        for candidate in (
+            Path.home() / ".gemini" / "bin" / "agy.exe",
+            Path.home() / ".gemini" / "bin" / "agy",
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return resolved
 
 
 def _env_digest(env: Mapping[str, str]) -> str:
@@ -38,7 +52,7 @@ class AcpSessionPool:
     ) -> AcpClient:
         profile = get_acp_profile(profile_id)
         dialect = get_acp_dialect(profile.dialect_id)
-        resolved_cmd = command.strip() or profile.default_command
+        resolved_cmd = resolve_acp_command(profile_id, command)
         if not resolved_cmd:
             raise AcpError(f"ACP profile {profile_id!r} requires a non-empty executable command")
 

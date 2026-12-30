@@ -147,7 +147,13 @@ async def test_provider_into(
         if raw_kind in {"openai", "anthropic", "antigravity", "gateway"}
         else prov.kind
     )
-    api_key = str(payload.get("api_key", "")).strip() or configured_key
+    if kind == "antigravity" and not any(h in base_url for h in ("googleapis.com", "127.0.0.1", "localhost")):
+        base_url = "https://daily-cloudcode-pa.googleapis.com"
+    api_key = (
+        str(payload.get("api_key", "")).strip() or None
+        if kind == "antigravity" and kind != prov.kind
+        else (str(payload.get("api_key", "")).strip() or configured_key)
+    )
 
     cap, err = await probe_provider(
         kind=kind,
@@ -158,8 +164,12 @@ async def test_provider_into(
         reasoning_effort=prov.reasoning_effort,
     )
     prov.healthy = cap.healthy
-    if cap.models or kind != "anthropic":
-        prov.available_models = list(cap.models)
+    if cap.healthy or kind == prov.kind:
+        prov.kind = kind
+        prov.base_url = base_url
+        prov.api_surface = api_surface
+        if cap.models or kind != "anthropic":
+            prov.available_models = list(cap.models)
     prov.last_error = err
     return {"ok": prov.healthy, "models": prov.available_models}
 

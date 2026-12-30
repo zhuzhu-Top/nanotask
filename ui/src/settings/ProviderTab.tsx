@@ -138,12 +138,16 @@ export function ProviderTab({
                 onChange={(next) => {
                   setProviderKind(next);
                   if (next === "antigravity") {
-                    if (!baseUrl || baseUrl.includes("127.0.0.1")) setBaseUrl("https://daily-cloudcode-pa.googleapis.com");
-                    if (!model || model === "gpt-5.6-sol") setModel("gemini-4-neon-high");
+                    if (!baseUrl || !baseUrl.includes("googleapis.com")) setBaseUrl("https://daily-cloudcode-pa.googleapis.com");
+                    if (!model || model === "gpt-5.6-sol" || model.startsWith("MiniMax")) setModel("gemini-4-neon-high");
                     if (reasoning === "off") setReasoning("high");
                   } else if (next === "gateway") {
-                    if (!baseUrl || baseUrl.includes("googleapis.com") || baseUrl.endsWith(":8765/v1")) setBaseUrl("http://127.0.0.1:8766");
+                    if (!baseUrl || baseUrl.includes("googleapis.com") || baseUrl.includes("minimax") || baseUrl.endsWith(":8765/v1")) setBaseUrl("http://127.0.0.1:8766");
                     if (reasoning === "off") setReasoning("high");
+                  } else if (next === "anthropic") {
+                    if (!baseUrl || baseUrl.includes("googleapis.com")) setBaseUrl("https://api.anthropic.com/v1");
+                  } else if (next === "openai") {
+                    if (!baseUrl || baseUrl.includes("googleapis.com")) setBaseUrl("http://127.0.0.1:8765/v1");
                   }
                 }}
               />

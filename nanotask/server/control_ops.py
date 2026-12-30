@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from nanotask.acp import get_acp_profile
+from nanotask.acp.pool import resolve_acp_command
 from nanotask.providers import infer_api_surface
 from nanotask.server.capabilities_ops import (
     parse_mcp_json_import,
@@ -49,8 +49,7 @@ async def handle_settings_command(hub: ControlPlaneHub, kind: str, p: dict[str, 
 async def refresh_acp_quota_command(hub: ControlPlaneHub) -> dict[str, Any]:
     acp = hub._settings.acp
     ws = hub.hosts.get_config("local").workspace
-    profile = get_acp_profile(acp.profile)
-    resolved_cmd = acp.command.strip() or profile.default_command
+    resolved_cmd = resolve_acp_command(acp.profile, acp.command)
     await refresh_acp_quota_into(acp, command=resolved_cmd, env={}, cwd=ws)
     hub.projection.set_settings(hub._settings)
     await hub._broadcast_snapshot()
@@ -115,6 +114,10 @@ async def update_settings_command(hub: ControlPlaneHub, p: dict[str, Any]) -> di
         prov.kind = prov_payload["kind"]
     if prov_payload.get("base_url"):
         prov.base_url = str(prov_payload["base_url"]).strip()
+    elif prov.kind == "antigravity" and not any(
+        h in prov.base_url for h in ("googleapis.com", "127.0.0.1", "localhost")
+    ):
+        prov.base_url = "https://daily-cloudcode-pa.googleapis.com"
     if prov_payload.get("model"):
         prov.model = str(prov_payload["model"]).strip()
     if prov_payload.get("api_surface") in {"responses", "chat"}:
@@ -137,7 +140,7 @@ async def update_settings_command(hub: ControlPlaneHub, p: dict[str, Any]) -> di
     key = (
         (str(prov_payload["api_key"] or "").strip() or None)
         if "api_key" in prov_payload
-        else current_key
+        else (None if old_kind != prov.kind and prov.kind == "antigravity" else current_key)
     )
     hub._apply_provider_settings(prov, key)
     hub._rebuild_root_harness_if_needed()

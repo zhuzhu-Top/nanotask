@@ -16,6 +16,8 @@ interface Props {
   occupancy?: number;
   placement: "above" | "below";
   onProvider: (payload: {
+    kind?: "openai" | "anthropic" | "antigravity" | "gateway";
+    base_url?: string;
     model?: string;
     reasoning_effort?: ReasoningEffort;
     api_surface?: ProviderSettingsView["api_surface"];
@@ -212,6 +214,41 @@ export function QuickModelBar({
                 </>
               ) : (
                 <>
+                  <div className="flex flex-wrap gap-1">
+                    {(
+                      [
+                        ["openai", "OpenAI"],
+                        ["anthropic", "Anthropic"],
+                        ["antigravity", "Antigravity"],
+                        ["gateway", "Gateway"],
+                      ] as const
+                    ).map(([kindId, label]) => (
+                      <button
+                        key={kindId}
+                        type="button"
+                        className={chip}
+                        aria-pressed={provider.kind === kindId}
+                        onClick={() =>
+                          onProvider(
+                            kindId === "antigravity"
+                              ? {
+                                  kind: "antigravity",
+                                  base_url: "https://daily-cloudcode-pa.googleapis.com",
+                                  model:
+                                    provider.model && !provider.model.startsWith("MiniMax") && provider.model !== "gpt-5.6-sol"
+                                      ? provider.model
+                                      : "gemini-4-neon-high",
+                                  reasoning_effort: provider.reasoning_effort === "off" ? "high" : provider.reasoning_effort,
+                                  refresh_models: true,
+                                }
+                              : { kind: kindId, refresh_models: true }
+                          )
+                        }
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                   <div className="flex gap-1">
                     <input
                       aria-label={t("Search or enter model")}
