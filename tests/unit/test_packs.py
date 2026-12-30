@@ -327,3 +327,53 @@ async def test_git_iso_pack_reads_status_and_diff(tmp_path: Path) -> None:
     assert "-v1" in diff_res.plain_text() and "+v2" in diff_res.plain_text()
     assert set(greg.tools.names()) == {"git_status", "git_diff"}
     assert (repo / "f.txt").read_text(encoding="utf-8") == "v2\n"
+
+
+async def test_shell_zero_polling_pubsub_live_streaming(tmp_path: Path) -> None:
+    """Background and foreground shell tasks push live chunks via OutputStreamBroker without polling."""
+    import asyncio
+    import sys
+
+    from nanotask.packs.shell.manager import BackgroundProcessManager
+
+    mgr = BackgroundProcessManager(tmp_path / "logs")
+    try:
+        # 1. Background job streams live chunks and EOF sentinel through Pub/Sub queue
+        job = await mgr.start([sys.executable, "-c", "print('bg-line-1', flush=True); print('bg-line-2', flush=True)"], cwd=tmp_path)
+        sub_id, snap, queue, closed, _ = job.stream.subscribe()
+        received = [snap]
+        if not closed:
+            while True:
+                chunk = await asyncio.wait_for(queue.get(), timeout=5.0)
+                if chunk is None:
+                    break
+                received.append(chunk)
+        job.stream.unsubscribe(sub_id)
+        joined = "".join(received)
+        assert "bg-line-1" in joined and "bg-line-2" in joined
+        assert job.stream.closed and job.stream.exit_code == 0
+
+        # 2. Foreground exec streams live chunks via on_output callback before completion
+        lt = LocalTarget(tmp_path)
+        tid = mgr.record_foreground_start("live-fg", cwd=str(tmp_path))
+        task = mgr.get_foreground_task(tid)
+        assert task is not None
+        fg_sub, fg_snap, fg_q, fg_closed, _ = task.stream.subscribe()
+        assert not fg_closed and "$ live-fg" in fg_snap
+        res = await lt.exec_command(
+            [sys.executable, "-c", "print('fg-live-hello', flush=True)"],
+            on_output=lambda c: mgr.record_foreground_output(tid, c),
+        )
+        mgr.record_foreground_finish(tid, exit_code=res.exit_code, stdout=res.stdout, stderr=res.stderr)
+        fg_chunks = [fg_snap]
+        while True:
+            item = await asyncio.wait_for(fg_q.get(), timeout=5.0)
+            if item is None:
+                break
+            fg_chunks.append(item)
+        task.stream.unsubscribe(fg_sub)
+        fg_text = "".join(fg_chunks)
+        assert "fg-live-hello" in fg_text
+        assert "[process exited with code 0]" in fg_text
+    finally:
+        await mgr.close()

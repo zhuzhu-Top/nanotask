@@ -23,6 +23,7 @@ dependencies = [
     "httpx>=0.28.0,<1.0.0",
     "typer>=0.15.0,<1.0.0",
     "asyncssh>=2.19.0,<3.0.0",
+    "cryptography>=42.0.0",
 ]
 
 [project.optional-dependencies]

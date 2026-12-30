@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +17,73 @@ from nanotask.platform import (
     format_command,
     spawn_managed_process,
 )
+
+_MAX_SCROLLBACK_CHARS = 200_000
+_SUBSCRIBER_QUEUE_MAX = 256
+
+
+class OutputStreamBroker:
+    """Event-driven Pub/Sub output buffer for live terminal streaming (zero polling)."""
+
+    def __init__(self, *, max_chars: int = _MAX_SCROLLBACK_CHARS) -> None:
+        self._max_chars = max_chars
+        self._scrollback = ""
+        self._subscribers: dict[int, asyncio.Queue[str | None]] = {}
+        self._next_sub_id = 1
+        self._closed = False
+        self._status = "running"
+        self._exit_code: int | None = None
+
+    @property
+    def scrollback(self) -> str:
+        return self._scrollback
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def exit_code(self) -> int | None:
+        return self._exit_code
+
+    def _push_queue(self, queue: asyncio.Queue[str | None], item: str | None) -> None:
+        if queue.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            queue.put_nowait(item)
+
+    def publish(self, chunk: str) -> None:
+        if not chunk:
+            return
+        combined = self._scrollback + chunk
+        if len(combined) > self._max_chars:
+            combined = combined[-self._max_chars :]
+        self._scrollback = combined
+        for queue in list(self._subscribers.values()):
+            self._push_queue(queue, chunk)
+
+    def close(self, status: str, exit_code: int | None, *, trailer: str = "") -> None:
+        if self._closed:
+            return
+        if trailer:
+            self.publish(trailer)
+        self._closed = True
+        self._status = status
+        self._exit_code = exit_code
+        for queue in list(self._subscribers.values()):
+            self._push_queue(queue, None)
+
+    def subscribe(self) -> tuple[int, str, asyncio.Queue[str | None], bool, int | None]:
+        sub_id = self._next_sub_id
+        self._next_sub_id += 1
+        queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=_SUBSCRIBER_QUEUE_MAX)
+        if not self._closed:
+            self._subscribers[sub_id] = queue
+        return sub_id, self._scrollback, queue, self._closed, self._exit_code
+
+    def unsubscribe(self, sub_id: int) -> None:
+        self._subscribers.pop(sub_id, None)
 
 
 @dataclass(slots=True)
@@ -30,6 +98,7 @@ class BackgroundJob:
     exit_code: int | None = None
     read_offset: int = 0
     encoding: str | None = None
+    stream: OutputStreamBroker = field(default_factory=OutputStreamBroker, repr=False)
     _managed: ManagedProcess | None = field(default=None, repr=False)
     _watcher: asyncio.Task[None] | None = field(default=None, repr=False)
     _started_mono: float = field(default_factory=time.monotonic, repr=False)
@@ -56,6 +125,8 @@ class ForegroundTask:
     status: str = "running"
     exit_code: int | None = None
     output: str = ""
+    stream: OutputStreamBroker = field(default_factory=OutputStreamBroker, repr=False)
+    _streamed: bool = field(default=False, repr=False)
     _started_mono: float = field(default_factory=time.monotonic, repr=False)
     _finished_mono: float | None = field(default=None, repr=False)
 
@@ -90,8 +161,8 @@ class BackgroundProcessManager:
         managed = await spawn_managed_process(
             command,
             cwd=cwd,
-            stdout=log_fh,
-            stderr=log_fh,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=subprocess.STDOUT,
         )
         job = BackgroundJob(
             id=proc_id,
@@ -102,9 +173,33 @@ class BackgroundProcessManager:
             started_at=utc_now_iso(),
             _managed=managed,
         )
+        job.stream.publish(
+            f"\x1b[90m$ {job.command}  (pid {job.pid}, cwd {job.cwd})\x1b[0m\n"
+        )
 
         async def _watch() -> None:
+            pending = b""
+            encoding: str | None = None
             try:
+                stdout = managed.process.stdout
+                if stdout is not None:
+                    while True:
+                        chunk = await stdout.read(4096)
+                        if not chunk:
+                            break
+                        log_fh.write(chunk)
+                        log_fh.flush()
+                        pending += chunk
+                        text, consumed, encoding = decode_stream_chunk(
+                            pending, final=False, encoding=encoding
+                        )
+                        pending = pending[consumed:]
+                        if text:
+                            job.stream.publish(text)
+                if pending:
+                    text, _, encoding = decode_stream_chunk(pending, final=True, encoding=encoding)
+                    if text:
+                        job.stream.publish(text)
                 rc = await managed.process.wait()
                 job.exit_code = rc
                 if job.status == "running":
@@ -113,6 +208,11 @@ class BackgroundProcessManager:
                 log_fh.close()
                 if managed.job is not None:
                     managed.job.close()
+                job.stream.close(
+                    job.status,
+                    job.exit_code,
+                    trailer=f"\n\x1b[90m[background process {job.status}, exit_code={job.exit_code}]\x1b[0m\n",
+                )
 
         job._watcher = asyncio.create_task(_watch())
         self._jobs[proc_id] = job
@@ -129,12 +229,16 @@ class BackgroundProcessManager:
 
     def record_foreground_start(self, command: str, *, cwd: str) -> str:
         task_id = new_id("exec")
+        header = f"$ {command}\n"
+        stream = OutputStreamBroker()
+        stream.publish(header)
         self._fg_tasks[task_id] = ForegroundTask(
             id=task_id,
             command=command,
             cwd=cwd,
             started_at=utc_now_iso(),
-            output=f"$ {command}\n",
+            output=header,
+            stream=stream,
         )
         # Keep the last 40 foreground tasks bounded in memory.
         while len(self._fg_tasks) > 40:
@@ -143,6 +247,17 @@ class BackgroundProcessManager:
                 break
             self._fg_tasks.pop(oldest, None)
         return task_id
+
+    def record_foreground_output(self, task_id: str, chunk: str) -> None:
+        task = self._fg_tasks.get(task_id)
+        if task is None or not chunk:
+            return
+        task._streamed = True
+        task.stream.publish(chunk)
+        combined = task.output + chunk
+        if len(combined) > _MAX_SCROLLBACK_CHARS:
+            combined = combined[-_MAX_SCROLLBACK_CHARS:]
+        task.output = combined
 
     def record_foreground_finish(
         self,
@@ -159,41 +274,30 @@ class BackgroundProcessManager:
         task.exit_code = exit_code
         task.status = "timeout" if timed_out else ("exited" if exit_code == 0 else "failed")
         task._finished_mono = time.monotonic()
-        chunks = [f"$ {task.command}\n"]
-        if stdout:
-            chunks.append(stdout)
-            if not stdout.endswith("\n"):
-                chunks.append("\n")
-        if stderr:
-            chunks.append(stderr)
-            if not stderr.endswith("\n"):
-                chunks.append("\n")
-        chunks.append(f"\n[process exited with code {exit_code}]\n")
-        task.output = "".join(chunks)
+        if not task._streamed:
+            extra: list[str] = []
+            if stdout:
+                extra.append(stdout if stdout.endswith("\n") else stdout + "\n")
+            if stderr:
+                extra.append(stderr if stderr.endswith("\n") else stderr + "\n")
+            body = "".join(extra)
+            if body:
+                task.stream.publish(body)
+                task.output += body
+        elif task.output and not task.output.endswith("\n"):
+            task.stream.publish("\n")
+            task.output += "\n"
+        trailer = f"\n[process exited with code {exit_code}]\n"
+        task.output += trailer
+        if len(task.output) > _MAX_SCROLLBACK_CHARS:
+            task.output = task.output[-_MAX_SCROLLBACK_CHARS:]
+        task.stream.close(task.status, exit_code, trailer=trailer)
 
     def get_foreground_task(self, task_id: str) -> ForegroundTask | None:
         return self._fg_tasks.get(task_id)
 
     def get_job(self, process_id: str) -> BackgroundJob | None:
         return self._jobs.get(process_id)
-
-    def read_chunk_at(
-        self, process_id: str, *, offset: int = 0, max_bytes: int = 65_536
-    ) -> tuple[str, int, str, int | None]:
-        """Non-destructive byte-offset read for live terminal viewers (does not mutate agent cursor)."""
-        job = self._jobs.get(process_id)
-        if job is None:
-            raise KeyError(f"unknown process_id: {process_id}")
-        if not job.log_path.exists():
-            return "", offset, job.status, job.exit_code
-        with job.log_path.open("rb") as fh:
-            fh.seek(offset)
-            chunk = fh.read(max_bytes)
-        if not chunk:
-            return "", offset, job.status, job.exit_code
-        final = job.status != "running" and len(chunk) < max_bytes
-        text, consumed, _ = decode_stream_chunk(chunk, final=final, encoding=job.encoding)
-        return text, offset + consumed, job.status, job.exit_code
 
     def read_output(self, process_id: str, *, max_bytes: int = 16_384, reset: bool = False) -> dict[str, Any]:
         job = self._jobs.get(process_id)

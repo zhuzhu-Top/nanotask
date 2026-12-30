@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shlex
 import sys
 import time
 from pathlib import Path, PurePosixPath
@@ -103,7 +102,19 @@ def test_secret_stores_and_redactor(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     store = EncryptedFileSecretStore(enc_path, passphrase="correct-horse-battery", iterations=1_000)
     store.set("provider_key", "sk-super-secret-value")
     assert store.get("provider_key") == "sk-super-secret-value"
-    assert "sk-super-secret-value" not in enc_path.read_text(encoding="utf-8")
+    raw_enc = enc_path.read_text(encoding="utf-8")
+    assert "sk-super-secret-value" not in raw_enc
+    envelope = json.loads(raw_enc)
+    assert envelope["v"] == 2 and envelope["alg"] == "aes-256-gcm"
+
+    # Tampering with AAD-bound envelope metadata must fail authentication.
+    tampered = dict(envelope, iter=999)
+    tampered_path = tmp_path / "tampered.enc"
+    tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(SecretStoreError):
+        EncryptedFileSecretStore(tampered_path, passphrase="correct-horse-battery", iterations=1_000).get(
+            "provider_key"
+        )
 
     wrong = EncryptedFileSecretStore(enc_path, passphrase="wrong-passphrase", iterations=1_000)
     with pytest.raises(SecretStoreError):
@@ -365,24 +376,86 @@ async def test_ssh_target_sftp_crud_and_atomic_write(monkeypatch: pytest.MonkeyP
         await ssh.read_bytes("native/renamed.m")
 
 
-def _glob_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[LocalTarget, SSHTarget, AsyncMock]:
+class _LocalBackedSFTPFile:
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    async def __aenter__(self) -> _LocalBackedSFTPFile:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    async def read(self, size: int | None = None) -> bytes:
+        data = self._path.read_bytes()
+        return data[:size] if size is not None else data
+
+
+class _LocalBackedSFTP:
+    """Maps /workspace POSIX paths onto a local tmp_path directory to test native SFTP glob & grep."""
+
+    def __init__(self, root: Path, workspace: str = "/workspace") -> None:
+        self._root = root
+        self._ws = PurePosixPath(workspace)
+        self.calls = 0
+
+    def _to_local(self, remote: str) -> Path:
+        rel = PurePosixPath(remote).relative_to(self._ws)
+        return self._root if rel == PurePosixPath(".") else self._root / Path(*rel.parts)
+
+    def open(self, path: str, mode: str, *, encoding: str | None = None) -> _LocalBackedSFTPFile:
+        assert encoding is None and "r" in mode
+        self.calls += 1
+        return _LocalBackedSFTPFile(self._to_local(path))
+
+    async def lstat(self, path: str) -> object:
+        from types import SimpleNamespace
+
+        import asyncssh
+
+        self.calls += 1
+        local = self._to_local(path)
+        try:
+            st = local.lstat()
+        except FileNotFoundError as exc:
+            raise asyncssh.SFTPNoSuchFile(path) from exc
+        return SimpleNamespace(permissions=st.st_mode, size=st.st_size)
+
+    async def readdir(self, path: str) -> list[object]:
+        import stat as stat_mod
+        from types import SimpleNamespace
+
+        import asyncssh
+
+        self.calls += 1
+        local = self._to_local(path)
+        if not local.exists():
+            raise asyncssh.SFTPNoSuchFile(path)
+        entries: list[object] = [
+            SimpleNamespace(filename=".", attrs=SimpleNamespace(permissions=stat_mod.S_IFDIR | 0o755, size=0)),
+            SimpleNamespace(filename="..", attrs=SimpleNamespace(permissions=stat_mod.S_IFDIR | 0o755, size=0)),
+        ]
+        with os.scandir(local) as it:
+            for entry in it:
+                st = entry.stat(follow_symlinks=False)
+                entries.append(
+                    SimpleNamespace(
+                        filename=entry.name,
+                        attrs=SimpleNamespace(permissions=st.st_mode, size=st.st_size),
+                    )
+                )
+        return entries
+
+
+def _glob_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[LocalTarget, SSHTarget, _LocalBackedSFTP, AsyncMock]:
     ssh = SSHTarget("test", "/workspace")
-
-    async def run_script(command: str) -> CommandResult:
-        python, isolated, flag, source, payload = shlex.split(command)
-        assert (python, isolated, flag) == ("python3", "-I", "-c")
-        root, workspace, outside, pattern = json.loads(payload)
-        relative = PurePosixPath(root).relative_to(workspace)
-        # Execute the real payload on this test filesystem, including on Windows.
-        proc = await run_command(
-            [sys.executable, isolated, flag, source, json.dumps((str(tmp_path / relative), str(tmp_path), outside, pattern))],
-            cwd=tmp_path,
-        )
-        return proc
-
-    transport = AsyncMock(side_effect=run_script)
-    monkeypatch.setattr(ssh, "_ssh_exec", transport)
-    return LocalTarget(tmp_path), ssh, transport
+    fake_sftp = _LocalBackedSFTP(tmp_path)
+    shell_exec = AsyncMock(side_effect=AssertionError("native SFTP glob must not invoke shell/python3"))
+    monkeypatch.setattr(ssh, "_sftp", AsyncMock(return_value=fake_sftp))
+    monkeypatch.setattr(ssh, "_ssh_exec", shell_exec)
+    return LocalTarget(tmp_path), ssh, fake_sftp, shell_exec
 
 
 async def test_target_glob_pathnames_and_braces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -394,7 +467,7 @@ async def test_target_glob_pathnames_and_braces(tmp_path: Path, monkeypatch: pyt
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
-    local, ssh, transport = _glob_targets(tmp_path, monkeypatch)
+    local, ssh, fake_sftp, shell_exec = _glob_targets(tmp_path, monkeypatch)
     cases = [
         ("src/*.py", ".", ["src/.hidden.py", "src/a.py"]),
         ("src/**/*.py", ".", ["src/.hidden.py", "src/a.py", deep, "src/lib/b.py"]),
@@ -408,21 +481,23 @@ async def test_target_glob_pathnames_and_braces(tmp_path: Path, monkeypatch: pyt
         ("nonexistent/*", ".", []),
     ]
     for pattern, root, expected in cases:
-        transport.reset_mock()
+        before = fake_sftp.calls
         assert await local.glob(pattern, root=root) == expected
         assert await ssh.glob(pattern, root=root) == expected
-        transport.assert_awaited_once()
+        assert fake_sftp.calls > before
+    shell_exec.assert_not_awaited()
 
 
 async def test_target_glob_rejects_unsafe_patterns_and_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    local, ssh, transport = _glob_targets(tmp_path, monkeypatch)
+    local, ssh, fake_sftp, shell_exec = _glob_targets(tmp_path, monkeypatch)
     for target in (local, ssh):
         for pattern in ("/etc/*", "{*.py,../*}", "src/../*.py", "C:*.py", "bad\x00name", "{a,b}" * 9):
             with pytest.raises(ValueError):
                 await target.glob(pattern)
         with pytest.raises(SandboxViolationError):
             await target.glob("*", root="..")
-    transport.assert_not_awaited()
+    assert fake_sftp.calls == 0
+    shell_exec.assert_not_awaited()
 
 
 async def test_target_glob_skips_symlinks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -437,55 +512,51 @@ async def test_target_glob_skips_symlinks(tmp_path: Path, monkeypatch: pytest.Mo
         (workspace / "alias.txt").symlink_to(workspace / "safe.txt")
     except (OSError, NotImplementedError):
         pytest.skip("symlink creation unavailable")
-    local, ssh, transport = _glob_targets(workspace, monkeypatch)
+    local, ssh, fake_sftp, shell_exec = _glob_targets(workspace, monkeypatch)
     for target in (local, ssh):
         assert await target.glob("*") == ["safe.txt"]
         with pytest.raises(SandboxViolationError):
             await target.glob("*", root="escape")
-    assert transport.await_count == 2
+    assert fake_sftp.calls > 0
+    shell_exec.assert_not_awaited()
 
 
-@pytest.mark.parametrize("result, error", [
-    (CommandResult(127, "", "python3: not found"), OSError),
-    (CommandResult(0, "not JSON", ""), OSError),
-    (CommandResult(0, '["ok", 1]', ""), OSError),
-    (CommandResult(0, "[]", "", timed_out=True), TimeoutError),
-])
-async def test_ssh_glob_fails_without_fallback(
-    monkeypatch: pytest.MonkeyPatch, result: CommandResult, error: type[Exception],
+async def test_remote_grep_rg_json_fast_path_and_sftp_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    target = SSHTarget("test", "/workspace")
-    transport = AsyncMock(return_value=result)
-    monkeypatch.setattr(target, "_ssh_exec", transport)
-    with pytest.raises(error):
-        await target.glob("*.txt")
-    transport.assert_awaited_once()
-    assert shlex.split(transport.call_args.args[0])[0] == "python3"
+    from nanotask.platform.grep import grep_target
 
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("alpha\nneedle = 42\nomega\n", encoding="utf-8")
+    (tmp_path / "src" / "bin.dat").write_bytes(b"\x00needle\x01")
 
-async def test_ssh_remote_scripts_are_python38_compatible(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Remote SSH python3 payloads (glob & grep) must work on macOS system Python 3.9."""
-    import ast
+    ssh = SSHTarget("test", "/workspace")
+    fake_sftp = _LocalBackedSFTP(tmp_path)
+    monkeypatch.setattr(ssh, "_sftp", AsyncMock(return_value=fake_sftp))
 
-    from nanotask.platform import grep as grep_mod
+    # 1. Fast path: remote rg --json succeeds
+    rg_event = json.dumps({
+        "type": "match",
+        "data": {
+            "path": {"text": "./src/app.py"},
+            "lines": {"text": "needle = 42\n"},
+            "line_number": 2,
+        },
+    })
+    rg_exec = AsyncMock(return_value=CommandResult(0, rg_event + "\n", ""))
+    monkeypatch.setattr(ssh, "exec_command", rg_exec)
+    out_rg = await grep_target(ssh, "needle", "*.py")
+    assert out_rg == "src/app.py:2:needle = 42"
+    assert rg_exec.call_args.args[0][0] == "rg"
+    assert "--json" in rg_exec.call_args.args[0]
 
-    target = SSHTarget("mac", "/Users/dev/repo")
-    captured: list[str] = []
-
-    async def fake_exec(cmd: str, **_: object) -> CommandResult:
-        captured.append(cmd)
-        return CommandResult(0, "[]", "")
-
-    monkeypatch.setattr(target, "_ssh_exec", fake_exec)
-    assert await target.glob("{a,b}/*.py") == []
-    assert captured
-    argv = shlex.split(captured[0])
-    glob_source = argv[3]
-    tree = ast.parse(glob_source)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "zip":
-            assert not any(kw.arg == "strict" for kw in node.keywords), "zip(strict=...) breaks Python 3.9"
-    assert ".removesuffix(" not in grep_mod._REMOTE_SEARCH
+    # 2. Fallback path: remote host has neither rg nor python3 -> pure SFTP streaming search
+    no_rg = AsyncMock(return_value=CommandResult(127, "", "rg: not found"))
+    monkeypatch.setattr(ssh, "exec_command", no_rg)
+    out_sftp = await grep_target(ssh, "needle", "*.py")
+    assert out_sftp == "src/app.py:2:needle = 42"
+    # Binary files with NUL bytes are skipped even under '*'
+    assert "bin.dat" not in await grep_target(ssh, "needle", "*")
 
 
 def _pid_is_alive(pid: int) -> bool:

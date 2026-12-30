@@ -4,16 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fnmatch
-import inspect
-import json
 import os
-import re
 import shlex
 import stat
-import sys
-from collections.abc import Mapping, Sequence
-from functools import cache
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -23,7 +17,8 @@ import asyncssh
 from nanotask.core import ExecutionTarget, ToolContext
 from nanotask.core.cancellation import CancellationToken, RunCancelledError, cancellation_slot
 from nanotask.core.protocols import CommandResult, FileStat
-from nanotask.platform.encoding import decode_output
+from nanotask.platform.encoding import decode_output, decode_stream_chunk
+from nanotask.platform.globbing import glob_patterns, glob_walk, sftp_glob_walk
 from nanotask.platform.process import run_command
 from nanotask.platform.sandbox import PathSandbox, SandboxViolationError
 from nanotask.platform.ssh import SSHEndpoint, get_ssh_pool
@@ -31,121 +26,6 @@ from nanotask.platform.ssh import SSHEndpoint, get_ssh_pool
 _SSH_CONCURRENCY = 3
 _SSH_SLOTS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str, int | None], asyncio.Semaphore]
 _SSH_SLOTS = WeakValueDictionary()
-
-
-def _glob_brace_group(pattern: str) -> tuple[int, int, list[int]] | None:
-    stack: list[tuple[int, list[int]]] = []
-    group = None
-    # Treat a glob character class as opaque; its braces and commas are literal.
-    for token in re.finditer(r"\[!?\]?[^\]]*\]|[{},]", pattern):
-        char = token.group()
-        if char == "{":
-            stack.append((token.start(), []))
-        elif char == "," and stack:
-            stack[-1][1].append(token.start())
-        elif char == "}" and stack:
-            start, commas = stack.pop()
-            if commas and (group is None or start < group[0]):
-                group = (start, token.start(), commas)
-    return group
-
-
-def _glob_patterns(pattern: str) -> set[tuple[str, ...]]:
-    if "\x00" in pattern or len(pattern) > 4096:
-        raise ValueError("glob pattern contains NUL or exceeds 4096 characters")
-    pending = [pattern]
-    expanded = 1
-    paths: set[tuple[str, ...]] = set()
-    while pending:
-        branch = pending.pop()
-        group = _glob_brace_group(branch)
-        if group is not None:
-            start, end, commas = group
-            expanded += len(commas)
-            if expanded > 256:
-                raise ValueError("glob brace expansion exceeds 256 alternatives")
-            cuts = [start, *commas, end]
-            pending.extend(
-                branch[:start] + branch[a + 1:b] + branch[end + 1:]
-                for a, b in zip(cuts, cuts[1:])  # noqa: B905 - shipped to remote Python 3.8+/3.9 hosts
-            )
-            continue
-        if branch.startswith(("/", "\\")) or re.match(r"^[a-zA-Z]:", branch) or ".." in branch.split("/"):
-            raise ValueError("glob pattern must be relative to its root and cannot contain '..' components")
-        parts = tuple(part for part in branch.split("/") if part not in {"", "."})
-        if parts:
-            paths.add(parts if "/" in branch else ("**", *parts))
-    return paths
-
-
-def _glob_step(states: set[tuple[str, ...]], name: str) -> set[tuple[str, ...]]:
-    next_states = set()
-    for state in states:
-        while state and state[0] == "**":
-            next_states.add(state)  # Consume one component and keep recursing.
-            state = state[1:]  # Or consume zero components.
-        if state and fnmatch.fnmatchcase(name, state[0]):
-            next_states.add(state[1:])
-    return next_states
-
-
-def _glob_walk(base: Path, workspace: Path, patterns: set[tuple[str, ...]]) -> list[str]:
-    """Walk a canonical root without following or returning symlinks or junctions."""
-    if not base.is_dir():
-        raise NotADirectoryError(str(base))
-    try:
-        prefix = base.relative_to(workspace)
-    except ValueError:
-        prefix = base  # Explicitly permitted outside root: return absolute paths.
-    pending = [(base, prefix, patterns)] if patterns else []
-    matches = set()
-    while pending:
-        directory, rel, states = pending.pop()
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                next_states = _glob_step(states, entry.name)
-                if not next_states:
-                    continue
-                try:
-                    info = entry.stat(follow_symlinks=False)
-                except FileNotFoundError:
-                    continue  # Entry disappeared since scandir.
-                if stat.S_ISLNK(info.st_mode) or (
-                    sys.platform == "win32"
-                    and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                ):
-                    continue
-                path = rel / entry.name
-                if any(all(part == "**" for part in tail) for tail in next_states):
-                    matches.add(path.as_posix())
-                if stat.S_ISDIR(info.st_mode) and any(next_states):
-                    pending.append((directory / entry.name, path, next_states))
-    return sorted(matches)
-
-
-@cache
-def _ssh_glob_script() -> str:
-    # Ship the same traversal and matcher, not a second implementation requiring NanoTask on the host.
-    return (
-        "from __future__ import annotations\n"
-        "import fnmatch, json, os, re, stat, sys\nfrom pathlib import Path\n"
-        + "\n".join(inspect.getsource(function) for function in (
-            _glob_brace_group, _glob_patterns, _glob_step, _glob_walk,
-        ))
-        + """
-root, workspace, outside, pattern = json.loads(sys.argv[1])
-try:
-    workspace = Path(workspace).resolve()
-    base = Path(root).resolve(strict=True)
-except FileNotFoundError:
-    sys.exit(40)
-if not outside and base != workspace and workspace not in base.parents:
-    sys.exit(41)
-if not base.is_dir():
-    sys.exit(42)
-print(json.dumps(_glob_walk(base, workspace, _glob_patterns(pattern))))
-"""
-    )
 
 
 class LocalTarget:
@@ -270,9 +150,9 @@ class LocalTarget:
         return await asyncio.to_thread(_list)
 
     async def glob(self, pattern: str, *, root: str = ".") -> list[str]:
-        patterns = _glob_patterns(pattern)
+        patterns = glob_patterns(pattern)
         base = self.sandbox.resolve(root, write=False, must_exist=True)
-        return await asyncio.to_thread(_glob_walk, base, self.sandbox.root, patterns)
+        return await asyncio.to_thread(glob_walk, base, self.sandbox.root, patterns)
 
     async def exec_command(
         self,
@@ -282,9 +162,12 @@ class LocalTarget:
         timeout: float = 60.0,
         env: Mapping[str, str] | None = None,
         cancel: CancellationToken | None = None,
+        on_output: Callable[[str], None] | None = None,
     ) -> CommandResult:
         resolved_cwd = self.sandbox.resolve(cwd, write=False, must_exist=True)
-        return await run_command(command, cwd=resolved_cwd, timeout=timeout, env=env, cancel=cancel)
+        return await run_command(
+            command, cwd=resolved_cwd, timeout=timeout, env=env, cancel=cancel, on_output=on_output
+        )
 
     async def close(self) -> None:
         return None
@@ -388,6 +271,10 @@ class SSHTarget:
     async def _sftp(self) -> asyncssh.SFTPClient:
         return await get_ssh_pool().acquire_sftp(self.endpoint)
 
+    async def open_sftp(self) -> asyncssh.SFTPClient:
+        """Return the pooled SFTP client for this SSH endpoint."""
+        return await self._sftp()
+
     def resolve_remote_path(self, path: str = ".", *, write: bool = False) -> str:
         if "\x00" in path:
             raise SandboxViolationError("remote path contains NUL byte")
@@ -440,6 +327,7 @@ class SSHTarget:
         timeout: float = 60.0,
         cancel: CancellationToken | None = None,
         stdin_data: bytes | None = None,
+        on_output: Callable[[str], None] | None = None,
     ) -> CommandResult:
         if cancel is not None:
             cancel.raise_if_cancelled()
@@ -462,7 +350,13 @@ class SSHTarget:
             proc.stdin.write_eof()
 
             async def _collect() -> tuple[bytes, bytes, int]:
-                out_b, err_b = await asyncio.gather(proc.stdout.read(), proc.stderr.read())
+                if on_output is None:
+                    out_b, err_b = await asyncio.gather(proc.stdout.read(), proc.stderr.read())
+                else:
+                    out_b, err_b = await asyncio.gather(
+                        _drain_ssh_stream(proc.stdout, on_output),
+                        _drain_ssh_stream(proc.stderr, on_output),
+                    )
                 await proc.wait()
                 code = proc.returncode if proc.returncode is not None else -1
                 return out_b, err_b, code
@@ -514,6 +408,7 @@ class SSHTarget:
         timeout: float = 60.0,
         cancel: CancellationToken | None = None,
         stdin_data: bytes | None = None,
+        on_output: Callable[[str], None] | None = None,
     ) -> CommandResult:
         # Workspace-specific targets still share one connection budget per SSH endpoint.
         key = (asyncio.get_running_loop(), self.host.rsplit("@", 1)[-1].casefold(), self.port)
@@ -522,7 +417,11 @@ class SSHTarget:
             slots = _SSH_SLOTS[key] = asyncio.Semaphore(_SSH_CONCURRENCY)
         async with cancellation_slot(slots, cancel):
             return await self._run_remote_process(
-                remote_cmd, timeout=timeout, cancel=cancel, stdin_data=stdin_data
+                remote_cmd,
+                timeout=timeout,
+                cancel=cancel,
+                stdin_data=stdin_data,
+                on_output=on_output,
             )
 
     async def probe(self, *, timeout: float = 10.0) -> tuple[bool, str, str, str]:
@@ -643,27 +542,48 @@ class SSHTarget:
         return items
 
     async def glob(self, pattern: str, *, root: str = ".") -> list[str]:
-        _glob_patterns(pattern)
+        patterns = glob_patterns(pattern)
         remote = self.resolve_remote_path(root, write=False)
-        request = json.dumps((remote, self.workspace, self.allow_outside_read, pattern))
-        res = await self._ssh_exec(shlex.join(["python3", "-I", "-c", _ssh_glob_script(), request]))
-        if res.timed_out:
-            raise TimeoutError(f"remote glob timed out ({remote})")
-        if res.exit_code == 40:
-            raise FileNotFoundError(remote)
-        if res.exit_code == 41:
-            raise SandboxViolationError(f"remote glob root escapes workspace: {root}")
-        if res.exit_code == 42:
-            raise NotADirectoryError(remote)
-        if res.exit_code != 0:
-            raise OSError(f"remote glob requires working python3 ({remote}): {res.stderr.strip()}")
+        sftp = await self._sftp()
+        await self._check_glob_root(sftp, remote, root_label=root)
+        if not patterns:
+            return []
         try:
-            matches = json.loads(res.stdout)
-        except ValueError as exc:
-            raise OSError(f"invalid remote glob response ({remote})") from exc
-        if not isinstance(matches, list) or not all(isinstance(match, str) for match in matches):
-            raise OSError(f"invalid remote glob response ({remote})")
-        return matches
+            rel_prefix = PurePosixPath(remote).relative_to(PurePosixPath(self.workspace))
+            prefix = "" if rel_prefix == PurePosixPath(".") else rel_prefix.as_posix()
+        except ValueError:
+            prefix = remote.rstrip("/")
+        return await sftp_glob_walk(sftp, remote, prefix, patterns)
+
+    async def _check_glob_root(
+        self, sftp: asyncssh.SFTPClient, remote: str, *, root_label: str,
+    ) -> None:
+        ws = PurePosixPath(self.workspace)
+        target_path = PurePosixPath(remote)
+        if target_path.is_relative_to(ws):
+            rel = target_path.relative_to(ws)
+            current = ws
+            for part in rel.parts:
+                current = current / part
+                try:
+                    attrs = await sftp.lstat(current.as_posix())
+                except asyncssh.SFTPNoSuchFile as exc:
+                    raise FileNotFoundError(remote) from exc
+                except asyncssh.SFTPError as exc:
+                    raise _map_sftp_error(exc, current.as_posix(), "glob") from exc
+                if stat.S_ISLNK(attrs.permissions or 0):
+                    raise SandboxViolationError(f"remote glob root escapes workspace: {root_label}")
+        try:
+            root_attrs = await sftp.lstat(remote)
+        except asyncssh.SFTPNoSuchFile as exc:
+            raise FileNotFoundError(remote) from exc
+        except asyncssh.SFTPError as exc:
+            raise _map_sftp_error(exc, remote, "glob") from exc
+        mode = root_attrs.permissions or 0
+        if stat.S_ISLNK(mode):
+            raise SandboxViolationError(f"remote glob root escapes workspace: {root_label}")
+        if not stat.S_ISDIR(mode):
+            raise NotADirectoryError(remote)
 
     async def exec_command(
         self,
@@ -673,6 +593,7 @@ class SSHTarget:
         timeout: float = 60.0,
         env: Mapping[str, str] | None = None,
         cancel: CancellationToken | None = None,
+        on_output: Callable[[str], None] | None = None,
     ) -> CommandResult:
         remote_cwd = self.resolve_remote_path(cwd, write=False)
         cmd_str = command if isinstance(command, str) else shlex.join(command)
@@ -685,6 +606,7 @@ class SSHTarget:
             timeout=timeout,
             cancel=cancel,
             stdin_data=(full + "\n").encode("utf-8"),
+            on_output=on_output,
         )
 
     async def close(self) -> None:
@@ -698,6 +620,29 @@ def _kill_ssh_process(proc: asyncssh.SSHClientProcess[bytes]) -> None:
         proc.kill()
     with contextlib.suppress(Exception):
         proc.close()
+
+
+async def _drain_ssh_stream(
+    reader: asyncssh.SSHReader[bytes], on_output: Callable[[str], None]
+) -> bytes:
+    raw = bytearray()
+    pending = b""
+    encoding: str | None = None
+    while True:
+        chunk = await reader.read(4096)
+        if not chunk:
+            break
+        raw.extend(chunk)
+        pending += chunk
+        text, consumed, encoding = decode_stream_chunk(pending, final=False, encoding=encoding)
+        pending = pending[consumed:]
+        if text:
+            on_output(text)
+    if pending:
+        text, _, _ = decode_stream_chunk(pending, final=True, encoding=encoding)
+        if text:
+            on_output(text)
+    return bytes(raw)
 
 
 def _normalize_posix(path: PurePosixPath) -> str:

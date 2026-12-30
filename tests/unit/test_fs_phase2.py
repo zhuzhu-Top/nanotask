@@ -189,9 +189,25 @@ async def test_grep_does_not_search_outside_workspace(
     assert await grep_target(target, "not in workspace") == "(no matches)"
 
 
-async def test_ssh_grep_uses_one_remote_command(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_ssh_grep_uses_rg_json_fast_path_and_enforces_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import stat as stat_mod
+    from types import SimpleNamespace
+
     target = SSHTarget("test", "/workspace")
-    ssh = AsyncMock(return_value=CommandResult(0, '["sub with space/a.txt:1:--grep!"]', ""))
+    fake_sftp = SimpleNamespace(
+        lstat=AsyncMock(return_value=SimpleNamespace(permissions=stat_mod.S_IFDIR | 0o755, size=0)),
+    )
+    monkeypatch.setattr(target, "open_sftp", AsyncMock(return_value=fake_sftp))
+    rg_line = json.dumps({
+        "type": "match",
+        "data": {
+            "path": {"text": "./a.txt"},
+            "lines": {"text": "--grep!\n"},
+            "line_number": 1,
+        },
+    })
+    ssh = AsyncMock(return_value=CommandResult(0, rg_line + "\n", ""))
     monkeypatch.setattr(target, "_ssh_exec", ssh)
     assert await grep_target(target, "--grep!", "*.txt", root="sub with space") == "sub with space/a.txt:1:--grep!"
     assert ssh.await_args is not None
@@ -199,8 +215,7 @@ async def test_ssh_grep_uses_one_remote_command(monkeypatch: pytest.MonkeyPatch)
     stdin_data = ssh.await_args.kwargs["stdin_data"]
     assert isinstance(stdin_data, bytes)
     command = shlex.split(stdin_data.decode("utf-8"))
-    assert command[:5] == ["cd", "/workspace", "&&", "python3", "-c"]
-    assert '"sub with space", "--grep!", "*.txt"' in command[-1]
+    assert command[:5] == ["cd", "/workspace/sub with space", "&&", "rg", "--json"]
     with pytest.raises(SandboxViolationError):
         await grep_target(target, "anything", root="../outside")
     with pytest.raises(SandboxViolationError):
@@ -210,21 +225,35 @@ async def test_ssh_grep_uses_one_remote_command(monkeypatch: pytest.MonkeyPatch)
     assert ssh.await_count == 1
 
 
-@pytest.mark.parametrize(("result", "error"), [
-    (CommandResult(3, "", "symlink"), SandboxViolationError),
-    (CommandResult(-1, "", "", timed_out=True), TimeoutError),
-    (CommandResult(127, "", ""), FileNotFoundError),
-    (CommandResult(2, "", "IO error"), OSError),
-])
-async def test_ssh_grep_is_fail_fast(
-    monkeypatch: pytest.MonkeyPatch, result: CommandResult, error: type[Exception],
-) -> None:
+async def test_ssh_grep_is_fail_fast_on_symlink_missing_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    import asyncssh
+
     target = SSHTarget("test", "/workspace")
-    ssh = AsyncMock(return_value=result)
-    monkeypatch.setattr(target, "_ssh_exec", ssh)
-    with pytest.raises(error):
+    # 1. Symlink root rejected via SFTP lstat without running remote commands
+    sym_sftp = SimpleNamespace(
+        lstat=AsyncMock(return_value=SimpleNamespace(permissions=stat_mod.S_IFLNK | 0o777, size=0)),
+    )
+    monkeypatch.setattr(target, "open_sftp", AsyncMock(return_value=sym_sftp))
+    with pytest.raises(SandboxViolationError):
+        await grep_target(target, "needle", root="escape")
+
+    # 2. Missing root raises FileNotFoundError via SFTPNoSuchFile
+    missing_sftp = SimpleNamespace(lstat=AsyncMock(side_effect=asyncssh.SFTPNoSuchFile("missing")))
+    monkeypatch.setattr(target, "open_sftp", AsyncMock(return_value=missing_sftp))
+    with pytest.raises(FileNotFoundError):
+        await grep_target(target, "needle", root="does-not-exist")
+
+    # 3. Remote rg timeout propagates TimeoutError
+    dir_sftp = SimpleNamespace(
+        lstat=AsyncMock(return_value=SimpleNamespace(permissions=stat_mod.S_IFDIR | 0o755, size=0)),
+    )
+    monkeypatch.setattr(target, "open_sftp", AsyncMock(return_value=dir_sftp))
+    monkeypatch.setattr(target, "_ssh_exec", AsyncMock(return_value=CommandResult(-1, "", "", timed_out=True)))
+    with pytest.raises(TimeoutError):
         await grep_target(target, "needle")
-    assert ssh.await_count == 1
 
 
 async def test_ssh_targets_share_endpoint_capacity(monkeypatch: pytest.MonkeyPatch) -> None:

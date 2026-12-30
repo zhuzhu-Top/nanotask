@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import queue
 import sqlite3
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -92,14 +95,21 @@ def _canonical_json(value: Any) -> str:
 
 
 class SQLiteStore:
-    """Thread-safe, non-blocking (via asyncio.to_thread) 6-table SQLite durability store."""
+    """WAL-concurrent 6-table SQLite store with reader/writer separation and monotonic event seq cache."""
 
-    def __init__(self, path: str | Path = ":memory:", *, max_active_checkpoints: int = 5) -> None:
+    def __init__(
+        self,
+        path: str | Path = ":memory:",
+        *,
+        max_active_checkpoints: int = 5,
+        reader_pool_size: int = 4,
+    ) -> None:
         self.path = str(path)
         self._max_active_checkpoints = max(1, max_active_checkpoints)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._run_seqs: dict[str, int] = {}
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock, self._conn:
@@ -108,10 +118,42 @@ class SQLiteStore:
             self._conn.execute("PRAGMA synchronous = NORMAL")
             self._conn.execute("PRAGMA busy_timeout = 5000")
             self._conn.executescript(SCHEMA_V2)
+        self._read_conns: list[sqlite3.Connection] = []
+        self._read_pool: queue.LifoQueue[sqlite3.Connection] | None = None
+        if self.path != ":memory:" and reader_pool_size > 0:
+            pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=reader_pool_size)
+            for _ in range(reader_pool_size):
+                rc = sqlite3.connect(self.path, check_same_thread=False)
+                rc.row_factory = sqlite3.Row
+                rc.execute("PRAGMA query_only = ON")
+                rc.execute("PRAGMA busy_timeout = 5000")
+                rc.execute("PRAGMA synchronous = NORMAL")
+                self._read_conns.append(rc)
+                pool.put(rc)
+            self._read_pool = pool
+
+    @contextlib.contextmanager
+    def _reader(self) -> Iterator[sqlite3.Connection]:
+        """Borrow a dedicated read-only WAL connection without blocking on the writer lock."""
+        if self._read_pool is None:
+            with self._lock:
+                yield self._conn
+            return
+        conn = self._read_pool.get()
+        try:
+            yield conn
+        finally:
+            self._read_pool.put(conn)
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+            for rc in self._read_conns:
+                with contextlib.suppress(Exception):
+                    rc.close()
+            self._read_conns.clear()
+            self._read_pool = None
+            self._run_seqs.clear()
 
     # -- Workspace & Thread management --------------------------------------
 
@@ -144,8 +186,8 @@ class SQLiteStore:
 
     async def list_workspaces(self) -> list[dict[str, Any]]:
         def _op() -> list[dict[str, Any]]:
-            with self._lock:
-                rows = self._conn.execute("SELECT * FROM workspaces ORDER BY created_at, rowid").fetchall()
+            with self._reader() as conn:
+                rows = conn.execute("SELECT * FROM workspaces ORDER BY created_at, rowid").fetchall()
             return [
                 {
                     "id": r["id"],
@@ -201,11 +243,11 @@ class SQLiteStore:
 
     async def list_threads(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
         def _op() -> list[dict[str, Any]]:
-            with self._lock:
+            with self._reader() as conn:
                 if workspace_id is None:
-                    rows = self._conn.execute("SELECT * FROM threads ORDER BY updated_at DESC, rowid DESC").fetchall()
+                    rows = conn.execute("SELECT * FROM threads ORDER BY updated_at DESC, rowid DESC").fetchall()
                 else:
-                    rows = self._conn.execute(
+                    rows = conn.execute(
                         "SELECT * FROM threads WHERE workspace_id = ? ORDER BY updated_at DESC, rowid DESC",
                         (workspace_id,),
                     ).fetchall()
@@ -235,6 +277,7 @@ class SQLiteStore:
                     self._conn.execute("DELETE FROM events WHERE run_id = ?", (rid,))
                     self._conn.execute("DELETE FROM checkpoints WHERE run_id = ?", (rid,))
                     self._conn.execute("DELETE FROM runs WHERE id = ?", (rid,))
+                    self._run_seqs.pop(rid, None)
 
         await asyncio.to_thread(_op)
 
@@ -248,6 +291,7 @@ class SQLiteStore:
                     rid = str(row["id"])
                     self._conn.execute("DELETE FROM events WHERE run_id = ?", (rid,))
                     self._conn.execute("DELETE FROM checkpoints WHERE run_id = ?", (rid,))
+                    self._run_seqs.pop(rid, None)
                 self._conn.execute("DELETE FROM runs WHERE thread_id = ?", (thread_id,))
                 self._conn.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
 
@@ -262,23 +306,27 @@ class SQLiteStore:
             now = utc_now_iso()
             encoded = json.dumps(payload, ensure_ascii=False)
             with self._lock, self._conn:
-                row = self._conn.execute(
-                    "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE run_id = ?",
-                    (run_id,),
-                ).fetchone()
-                next_seq = int(row["max_seq"]) + 1
+                cur_seq = self._run_seqs.get(run_id)
+                if cur_seq is None:
+                    row = self._conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE run_id = ?",
+                        (run_id,),
+                    ).fetchone()
+                    cur_seq = int(row["max_seq"])
+                next_seq = cur_seq + 1
                 self._conn.execute(
                     "INSERT INTO events (run_id, seq, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
                     (run_id, next_seq, kind.value, encoded, now),
                 )
+                self._run_seqs[run_id] = next_seq
             return RunEvent(run_id=run_id, seq=next_seq, kind=kind, payload=payload, timestamp=now)
 
         return await asyncio.to_thread(_op)
 
     async def list_events(self, run_id: str, *, after_seq: int = 0) -> list[RunEvent]:
         def _op() -> list[RunEvent]:
-            with self._lock:
-                rows = self._conn.execute(
+            with self._reader() as conn:
+                rows = conn.execute(
                     "SELECT run_id, seq, kind, payload_json, created_at FROM events "
                     "WHERE run_id = ? AND seq > ? ORDER BY seq ASC",
                     (run_id, after_seq),
@@ -335,8 +383,8 @@ class SQLiteStore:
 
     async def load_latest_checkpoint(self, run_id: str) -> Checkpoint | None:
         def _op() -> Checkpoint | None:
-            with self._lock:
-                row = self._conn.execute(
+            with self._reader() as conn:
+                row = conn.execute(
                     "SELECT * FROM checkpoints WHERE run_id = ? ORDER BY turn DESC LIMIT 1",
                     (run_id,),
                 ).fetchone()
@@ -398,24 +446,25 @@ class SQLiteStore:
                         """,
                         (state.run_id, state.run_id),
                     )
+                    self._run_seqs.pop(state.run_id, None)
 
         await asyncio.to_thread(_op)
 
     async def get_run_summary(self, run_id: str) -> dict[str, Any] | None:
         def _op() -> dict[str, Any] | None:
-            with self._lock:
-                row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            with self._reader() as conn:
+                row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
             return dict(row) if row is not None else None
 
         return await asyncio.to_thread(_op)
 
     async def list_runs(self, thread_id: str | None = None) -> list[dict[str, Any]]:
         def _op() -> list[dict[str, Any]]:
-            with self._lock:
+            with self._reader() as conn:
                 if thread_id is None:
-                    rows = self._conn.execute("SELECT * FROM runs ORDER BY created_at DESC, rowid DESC").fetchall()
+                    rows = conn.execute("SELECT * FROM runs ORDER BY created_at DESC, rowid DESC").fetchall()
                 else:
-                    rows = self._conn.execute(
+                    rows = conn.execute(
                         "SELECT * FROM runs WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC",
                         (thread_id,),
                     ).fetchall()
@@ -440,8 +489,8 @@ class SQLiteStore:
         self, scope_type: str, scope_id: str, pack_name: str, key: str
     ) -> tuple[int, dict[str, Any]] | None:
         def _op() -> tuple[int, dict[str, Any]] | None:
-            with self._lock:
-                row = self._conn.execute(
+            with self._reader() as conn:
+                row = conn.execute(
                     "SELECT version, value_json FROM pack_state "
                     "WHERE scope_type = ? AND scope_id = ? AND pack_name = ? AND key = ?",
                     (scope_type, scope_id, pack_name, key),
@@ -500,10 +549,10 @@ class SQLiteStore:
 
     async def stats(self) -> dict[str, int]:
         def _op() -> dict[str, int]:
-            with self._lock:
+            with self._reader() as conn:
                 counts = {}
                 for tbl in ("workspaces", "threads", "runs", "events", "checkpoints", "pack_state"):
-                    row = self._conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()
+                    row = conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()
                     counts[tbl] = int(row["c"])
                 return counts
 

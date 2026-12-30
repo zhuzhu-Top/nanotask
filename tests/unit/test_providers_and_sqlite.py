@@ -532,3 +532,30 @@ async def test_openai_responses_replays_reasoning_items_and_supports_max_effort(
     restored = restore_run(Checkpoint("r_mm", state.turn, state.last_event_seq, state.status, snap, {}))
     assistant_msgs = [m for m in restored.messages if m.role == "assistant"]
     assert assistant_msgs[0].metadata["responses_reasoning_items"] == replayed
+
+
+async def test_sqlite_wal_reader_pool_and_monotonic_seq_cache(tmp_path: Path) -> None:
+    """File-backed SQLiteStore serves reads from query_only WAL readers without blocking on writer lock."""
+    import asyncio
+
+    db = SQLiteStore(tmp_path / "wal_test.db", reader_pool_size=2)
+    try:
+        assert len(db._read_conns) == 2
+        # Write events and verify monotonic seq cache
+        ev1 = await db.append_event("run_seq", EventKind.RUN_STARTED, {"n": 1})
+        ev2 = await db.append_event("run_seq", EventKind.MODEL_DELTA, {"n": 2})
+        assert (ev1.seq, ev2.seq) == (1, 2)
+        assert db._run_seqs["run_seq"] == 2
+
+        # Hold the writer lock on the current thread and verify concurrent reads still complete via reader pool
+        with db._lock:
+            events = await asyncio.wait_for(db.list_events("run_seq"), timeout=2.0)
+            assert [e.seq for e in events] == [1, 2]
+
+        # Deleting run clears seq cache and allows clean reuse
+        await db.delete_runs(["run_seq"])
+        assert "run_seq" not in db._run_seqs
+        ev_new = await db.append_event("run_seq", EventKind.RUN_STARTED, {"n": 1})
+        assert ev_new.seq == 1
+    finally:
+        db.close()

@@ -37,6 +37,10 @@ class HubHostDirectory:
     def record_exec_start(self, host_id: str, command: str, cwd: str) -> str | None:
         return self._hub.processes.record_foreground_start(f"[{host_id}] {command}", cwd=cwd)
 
+    def record_exec_output(self, task_id: str | None, chunk: str) -> None:
+        if task_id is not None:
+            self._hub.processes.record_foreground_output(task_id, chunk)
+
     def record_exec_finish(
         self,
         task_id: str | None,

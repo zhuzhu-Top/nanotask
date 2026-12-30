@@ -9,11 +9,13 @@ from typing import Protocol
 
 from nanotask.core import ExecutionTarget, PackRegistrar, ToolContext, ToolResult, tool
 from nanotask.packs.shell.manager import BackgroundProcessManager
-from nanotask.platform.target import LocalTarget, active_worktree_target
+from nanotask.platform.target import LocalTarget, SSHTarget, active_worktree_target
 
 
 class ExecRecorder(Protocol):
     def record_exec_start(self, host_id: str, command: str, cwd: str) -> str | None: ...
+
+    def record_exec_output(self, task_id: str, chunk: str) -> None: ...
 
     def record_exec_finish(
         self, task_id: str, *, exit_code: int, stdout: str, stderr: str, timed_out: bool,
@@ -53,17 +55,38 @@ class ShellPack:
         bounded = max(1.0, min(float(timeout), self.max_timeout))
         recorder = self.exec_recorder
         if recorder is not None and (host or self.bg is None):
-            fg_id, finish = recorder.record_exec_start(target.name, command, cwd), recorder.record_exec_finish
+            fg_id = recorder.record_exec_start(target.name, command, cwd)
+            emit_output: Callable[[str, str], None] | None = recorder.record_exec_output
+            finish = recorder.record_exec_finish
         elif self.bg is not None:
             label = f"[{target.name}] {command}" if host else command
             fg_id = self.bg.record_foreground_start(label, cwd=cwd)
+            emit_output = self.bg.record_foreground_output
             finish = self.bg.record_foreground_finish
         else:
-            fg_id, finish = None, None
+            fg_id, emit_output, finish = None, None, None
+        on_output: Callable[[str], None] | None = None
+        if fg_id is not None and emit_output is not None:
+            bound_id = fg_id
+            bound_cb = emit_output
+
+            def _emit_chunk(chunk: str) -> None:
+                bound_cb(bound_id, chunk)
+
+            on_output = _emit_chunk
         try:
-            res = await target.exec_command(
-                command, cwd=cwd, timeout=bounded, cancel=ctx.cancel if ctx else None,
-            )
+            if isinstance(target, (LocalTarget, SSHTarget)):
+                res = await target.exec_command(
+                    command,
+                    cwd=cwd,
+                    timeout=bounded,
+                    cancel=ctx.cancel if ctx else None,
+                    on_output=on_output,
+                )
+            else:
+                res = await target.exec_command(
+                    command, cwd=cwd, timeout=bounded, cancel=ctx.cancel if ctx else None,
+                )
         except BaseException as exc:
             if finish is not None and fg_id is not None:
                 finish(fg_id, exit_code=-1, stdout="", stderr=str(exc), timed_out=False)

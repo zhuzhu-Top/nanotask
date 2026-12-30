@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import ctypes
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -14,6 +13,9 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Literal, Protocol
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 SecretBackendKind = Literal["keyring", "env", "encrypted_file"]
 
@@ -115,9 +117,15 @@ class EnvSecretStore:
 
 
 class EncryptedFileSecretStore:
-    """Stdlib authenticated-encryption file store (PBKDF2-HMAC-SHA256 + SHA256-CTR + HMAC)."""
+    """Authenticated-encryption file store (PBKDF2-HMAC-SHA256 + AES-256-GCM AEAD)."""
 
-    _ITERATIONS = 200_000
+    _VERSION = 2
+    _ALG = "aes-256-gcm"
+    _KDF = "pbkdf2-sha256"
+    _ITERATIONS = 600_000
+    _SALT_BYTES = 16
+    _NONCE_BYTES = 12
+    _KEY_BYTES = 32
 
     def __init__(self, path: str | Path, *, passphrase: str, iterations: int = _ITERATIONS) -> None:
         if not passphrase:
@@ -146,65 +154,103 @@ class EncryptedFileSecretStore:
             del data[reference]
             self._save_map(data)
 
-    def _derive_keys(self, salt: bytes) -> tuple[bytes, bytes]:
-        material = hashlib.pbkdf2_hmac("sha256", self._passphrase, salt, self._iterations, dklen=64)
-        return material[:32], material[32:]
+    def _derive_key(self, salt: bytes, iterations: int) -> bytes:
+        return hashlib.pbkdf2_hmac(
+            "sha256",
+            self._passphrase,
+            salt,
+            iterations,
+            dklen=self._KEY_BYTES,
+        )
 
-    @staticmethod
-    def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
-        out = bytearray()
-        counter = 0
-        while len(out) < length:
-            block = hmac.new(enc_key, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest()
-            out.extend(block)
-            counter += 1
-        return bytes(out[:length])
+    @classmethod
+    def _build_aad(cls, *, version: int, alg: str, kdf: str, iterations: int) -> bytes:
+        return json.dumps(
+            {"alg": alg, "iter": iterations, "kdf": kdf, "v": version},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
 
     def _load_map(self) -> dict[str, str]:
         if not self.path.exists():
             return {}
         try:
             envelope = json.loads(self.path.read_text(encoding="utf-8"))
-            salt = base64.b64decode(envelope["salt"])
-            nonce = base64.b64decode(envelope["nonce"])
-            ct = base64.b64decode(envelope["ct"])
-            tag = base64.b64decode(envelope["tag"])
+            if not isinstance(envelope, dict):
+                raise ValueError("envelope must be a JSON object")
+            version = int(envelope["v"])
+            alg = str(envelope["alg"])
+            kdf = str(envelope["kdf"])
+            iterations = int(envelope["iter"])
+            if version != self._VERSION or alg != self._ALG or kdf != self._KDF or iterations < 1:
+                raise ValueError("unsupported encrypted secret envelope")
+            salt = base64.b64decode(envelope["salt"], validate=True)
+            nonce = base64.b64decode(envelope["nonce"], validate=True)
+            ct = base64.b64decode(envelope["ct"], validate=True)
+            if len(salt) != self._SALT_BYTES or len(nonce) != self._NONCE_BYTES:
+                raise ValueError("invalid salt or nonce length")
         except Exception as exc:
             raise SecretStoreError("corrupted encrypted secret file") from exc
 
-        enc_key, mac_key = self._derive_keys(salt)
-        expected = hmac.new(mac_key, salt + nonce + ct, hashlib.sha256).digest()
-        if not hmac.compare_digest(tag, expected):
-            raise SecretStoreError("invalid passphrase or tampered encrypted secret file")
+        key = self._derive_key(salt, iterations)
+        aad = self._build_aad(version=version, alg=alg, kdf=kdf, iterations=iterations)
+        try:
+            pt = AESGCM(key).decrypt(nonce, ct, aad)
+        except InvalidTag as exc:
+            raise SecretStoreError("invalid passphrase or tampered encrypted secret file") from exc
+        except Exception as exc:
+            raise SecretStoreError("corrupted encrypted secret file") from exc
 
-        stream = self._keystream(enc_key, nonce, len(ct))
-        pt = bytes(a ^ b for a, b in zip(ct, stream, strict=True))
-        loaded = json.loads(pt.decode("utf-8"))
+        try:
+            loaded = json.loads(pt.decode("utf-8"))
+        except Exception as exc:
+            raise SecretStoreError("invalid decrypted secret payload") from exc
         if not isinstance(loaded, dict):
             raise SecretStoreError("invalid decrypted secret payload")
         return {str(k): str(v) for k, v in loaded.items()}
 
     def _save_map(self, data: dict[str, str]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        salt = secrets.token_bytes(16)
-        nonce = secrets.token_bytes(16)
-        enc_key, mac_key = self._derive_keys(salt)
+        salt = secrets.token_bytes(self._SALT_BYTES)
+        nonce = secrets.token_bytes(self._NONCE_BYTES)
+        key = self._derive_key(salt, self._iterations)
+        aad = self._build_aad(
+            version=self._VERSION,
+            alg=self._ALG,
+            kdf=self._KDF,
+            iterations=self._iterations,
+        )
         pt = json.dumps(data, sort_keys=True).encode("utf-8")
-        stream = self._keystream(enc_key, nonce, len(pt))
-        ct = bytes(a ^ b for a, b in zip(pt, stream, strict=True))
-        tag = hmac.new(mac_key, salt + nonce + ct, hashlib.sha256).digest()
+        ct = AESGCM(key).encrypt(nonce, pt, aad)
         envelope = {
-            "v": 1,
+            "v": self._VERSION,
+            "alg": self._ALG,
+            "kdf": self._KDF,
+            "iter": self._iterations,
             "salt": base64.b64encode(salt).decode("ascii"),
             "nonce": base64.b64encode(nonce).decode("ascii"),
             "ct": base64.b64encode(ct).decode("ascii"),
-            "tag": base64.b64encode(tag).decode("ascii"),
         }
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
-        if os.name != "nt":
-            os.chmod(tmp, 0o600)
-        tmp.replace(self.path)
+        payload = json.dumps(envelope, indent=2).encode("utf-8")
+        tmp = self.path.with_name(f".{self.path.name}.{secrets.token_hex(6)}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(tmp, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if os.name != "nt":
+                os.chmod(tmp, 0o600)
+            os.replace(tmp, self.path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
 
 def read_os_generic_credential(target_name: str) -> bytes | None:

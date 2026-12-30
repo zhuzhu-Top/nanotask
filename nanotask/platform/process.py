@@ -12,14 +12,14 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from nanotask.core.cancellation import CancellationToken, RunCancelledError
 from nanotask.core.protocols import CommandResult
-from nanotask.platform.encoding import decode_output
+from nanotask.platform.encoding import decode_output, decode_stream_chunk
 
 # Win32 JobObject constants
 _JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
@@ -239,6 +239,49 @@ async def spawn_managed_process(
     return ManagedProcess(process=proc, job=job)
 
 
+async def _drain_pipe_stream(
+    stream: asyncio.StreamReader | None, on_output: Callable[[str], None]
+) -> bytes:
+    if stream is None:
+        return b""
+    raw = bytearray()
+    pending = b""
+    encoding: str | None = None
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            break
+        raw.extend(chunk)
+        pending += chunk
+        text, consumed, encoding = decode_stream_chunk(pending, final=False, encoding=encoding)
+        pending = pending[consumed:]
+        if text:
+            on_output(text)
+    if pending:
+        text, _, _ = decode_stream_chunk(pending, final=True, encoding=encoding)
+        if text:
+            on_output(text)
+    return bytes(raw)
+
+
+async def _collect_streaming_process(
+    managed: ManagedProcess,
+    *,
+    stdin_data: bytes | None,
+    on_output: Callable[[str], None],
+) -> tuple[bytes, bytes]:
+    if stdin_data is not None and managed.process.stdin is not None:
+        managed.process.stdin.write(stdin_data)
+        await managed.process.stdin.drain()
+        managed.process.stdin.close()
+    out_b, err_b = await asyncio.gather(
+        _drain_pipe_stream(managed.process.stdout, on_output),
+        _drain_pipe_stream(managed.process.stderr, on_output),
+    )
+    await managed.process.wait()
+    return out_b, err_b
+
+
 async def run_command(
     command: str | Sequence[str],
     *,
@@ -247,6 +290,7 @@ async def run_command(
     env: Mapping[str, str] | None = None,
     cancel: CancellationToken | None = None,
     stdin_data: bytes | None = None,
+    on_output: Callable[[str], None] | None = None,
 ) -> CommandResult:
     """Execute one command to completion with guaranteed process-tree cleanup on timeout or cancel."""
     started = time.monotonic()
@@ -256,7 +300,11 @@ async def run_command(
         env=env,
         stdin=asyncio.subprocess.PIPE if stdin_data is not None else asyncio.subprocess.DEVNULL,
     )
-    comm_task = asyncio.create_task(managed.process.communicate(input=stdin_data))
+    comm_task = asyncio.create_task(
+        _collect_streaming_process(managed, stdin_data=stdin_data, on_output=on_output)
+        if on_output is not None
+        else managed.process.communicate(input=stdin_data)
+    )
     cancel_task = asyncio.create_task(cancel.wait()) if cancel is not None else None
 
     try:

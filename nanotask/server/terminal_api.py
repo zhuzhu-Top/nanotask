@@ -13,6 +13,7 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 from nanotask.core import new_id, utc_now_iso
+from nanotask.packs.shell.manager import OutputStreamBroker
 from nanotask.platform import (
     SSHEndpoint,
     TerminalSession,
@@ -465,71 +466,44 @@ async def _serve_pty_ws(ws: web.WebSocketResponse, entry: TerminalEntry) -> None
         entry.session.unsubscribe(sub_id)
 
 
+async def _serve_stream_ws(ws: web.WebSocketResponse, stream: OutputStreamBroker) -> None:
+    sub_id, snapshot, queue, already_closed, exit_code = stream.subscribe()
+    try:
+        if snapshot:
+            await ws.send_json({"type": "output", "data": _normalize_crlf(snapshot)})
+        if already_closed:
+            await ws.send_json({"type": "exit", "exit_code": exit_code})
+            return
+
+        async def _writer() -> None:
+            while not ws.closed:
+                chunk = await queue.get()
+                if chunk is None:
+                    await ws.send_json({"type": "exit", "exit_code": stream.exit_code})
+                    return
+                await ws.send_json({"type": "output", "data": _normalize_crlf(chunk)})
+
+        writer_task = asyncio.create_task(_writer())
+        try:
+            async for _ in ws:
+                pass
+        finally:
+            writer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await writer_task
+    finally:
+        stream.unsubscribe(sub_id)
+
+
 async def _serve_bg_job_ws(ws: web.WebSocketResponse, hub: ControlPlaneHub, proc_id: str) -> None:
     job = hub.processes.get_job(proc_id)
     if job is None:
         return
-    await ws.send_json({
-        "type": "output",
-        "data": _normalize_crlf(f"\x1b[90m$ {job.command}  (pid {job.pid}, cwd {job.cwd})\x1b[0m\n"),
-    })
-    offset = 0
-
-    async def _tail() -> None:
-        nonlocal offset
-        while not ws.closed:
-            try:
-                text, next_offset, status, exit_code = hub.processes.read_chunk_at(
-                    proc_id, offset=offset
-                )
-            except KeyError:
-                return
-            offset = next_offset
-            if text:
-                await ws.send_json({"type": "output", "data": _normalize_crlf(text)})
-            if status != "running" and not text:
-                await ws.send_json({
-                    "type": "output",
-                    "data": _normalize_crlf(f"\n\x1b[90m[background process {status}, exit_code={exit_code}]\x1b[0m\n"),
-                })
-                await ws.send_json({"type": "exit", "exit_code": exit_code})
-                return
-            await asyncio.sleep(0.15)
-
-    tail_task = asyncio.create_task(_tail())
-    try:
-        async for _ in ws:
-            pass
-    finally:
-        tail_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await tail_task
+    await _serve_stream_ws(ws, job.stream)
 
 
 async def _serve_fg_task_ws(ws: web.WebSocketResponse, hub: ControlPlaneHub, task_id: str) -> None:
-    sent_len = 0
-
-    async def _watch() -> None:
-        nonlocal sent_len
-        while not ws.closed:
-            task = hub.processes.get_foreground_task(task_id)
-            if task is None:
-                return
-            cur = task.output
-            if len(cur) > sent_len:
-                delta = cur[sent_len:]
-                sent_len = len(cur)
-                await ws.send_json({"type": "output", "data": _normalize_crlf(delta)})
-            if task.status != "running":
-                await ws.send_json({"type": "exit", "exit_code": task.exit_code})
-                return
-            await asyncio.sleep(0.15)
-
-    watch_task = asyncio.create_task(_watch())
-    try:
-        async for _ in ws:
-            pass
-    finally:
-        watch_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await watch_task
+    task = hub.processes.get_foreground_task(task_id)
+    if task is None:
+        return
+    await _serve_stream_ws(ws, task.stream)
