@@ -57,6 +57,10 @@ htmlcov/
 node_modules
 ui/dist/
 nanotask/ui_dist/
+desktop/dist/
+desktop/release/
+desktop/sidecar-dist/*
+!desktop/sidecar-dist/.keep
 *.tsbuildinfo
 
 # Logs

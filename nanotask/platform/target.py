@@ -15,6 +15,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from functools import cache
 from pathlib import Path, PurePosixPath
+from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from nanotask.core import ExecutionTarget, ToolContext
@@ -378,6 +379,7 @@ class SSHTarget:
         *,
         timeout: float = 60.0,
         cancel: CancellationToken | None = None,
+        stdin_data: bytes | None = None,
     ) -> CommandResult:
         argv = [
             *build_ssh_base_args(
@@ -400,6 +402,7 @@ class SSHTarget:
                 timeout=timeout,
                 env=build_ssh_auth_env(self.password),
                 cancel=cancel,
+                stdin_data=stdin_data,
             )
 
     async def probe(self, *, timeout: float = 10.0) -> tuple[bool, str, str, str]:
@@ -428,12 +431,15 @@ class SSHTarget:
     async def write_bytes(self, path: str, data: bytes) -> None:
         remote = self.resolve_remote_path(path, write=True)
         parent = str(PurePosixPath(remote).parent)
-        b64 = base64.b64encode(data).decode("ascii")
+        tmp_remote = f"{remote}.nttmp.{uuid4().hex[:8]}"
+        q_parent = shlex.quote(parent)
+        q_tmp = shlex.quote(tmp_remote)
+        q_remote = shlex.quote(remote)
         cmd = (
-            f"mkdir -p -- {shlex.quote(parent)} && "
-            f"printf '%s' {shlex.quote(b64)} | base64 -d > {shlex.quote(remote)}"
+            f"mkdir -p -- {q_parent} && "
+            f"(cat > {q_tmp} && mv -f -- {q_tmp} {q_remote} || {{ rm -f -- {q_tmp}; exit 1; }})"
         )
-        res = await self._ssh_exec(cmd)
+        res = await self._ssh_exec(cmd, stdin_data=data)
         if res.exit_code != 0:
             raise OSError(f"remote write failed ({remote}): {res.stderr.strip()}")
 
@@ -526,7 +532,12 @@ class SSHTarget:
         if env:
             env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items()) + " "
         full = f"cd {shlex.quote(remote_cwd)} && {env_prefix}{cmd_str}"
-        return await self._ssh_exec(full, timeout=timeout, cancel=cancel)
+        return await self._ssh_exec(
+            "sh -s",
+            timeout=timeout,
+            cancel=cancel,
+            stdin_data=(full + "\n").encode("utf-8"),
+        )
 
     async def close(self) -> None:
         return None

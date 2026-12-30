@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
-import { GlobalErrorBoundary } from "./ErrorBoundary";
+import { GlobalErrorBoundary } from "./shared/ErrorBoundary";
 import { initLocale } from "./i18n";
 import { useAppStore } from "./store/useAppStore";
 import "./styles/theme.css";

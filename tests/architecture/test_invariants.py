@@ -26,6 +26,7 @@ NON_PROJECTED_EVENT_KINDS = frozenset({
 
 MAX_CORE_FILES = 12
 MAX_CORE_CODE_LINES = 1800
+MAX_MODULE_CODE_LINES = 650
 
 ALLOWED_LAYER_IMPORTS: dict[str, set[str]] = {
     "core": {"core"},
@@ -338,4 +339,14 @@ def test_rule_8_no_raw_provider_reads_in_projection() -> None:
         "nanotask/server/projection.py must use SettingsView.active_model()/active_healthy() "
         "instead of hardcoding .settings.provider"
     )
+
+
+def test_rule_9_module_size_budget() -> None:
+    """Keep every Python module concise and maintainable (<= 650 code lines)."""
+    offenders: list[str] = []
+    for path in _python_files():
+        lines = _inspect_module(path).code_lines
+        if lines > MAX_MODULE_CODE_LINES:
+            offenders.append(f"{path.relative_to(ROOT)}: {lines} code lines (limit {MAX_MODULE_CODE_LINES})")
+    assert not offenders, "\n".join(offenders)
 

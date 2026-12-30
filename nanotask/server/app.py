@@ -14,7 +14,9 @@ from aiohttp.typedefs import Handler
 from nanotask.app import Harness, HostRegistry, RunSupervisor
 from nanotask.core import new_id
 from nanotask.platform import list_filesystem_roots, list_quick_dirs
+from nanotask.server.git_api import register_git_routes
 from nanotask.server.hub import ControlPlaneHub
+from nanotask.server.inline_edit_api import register_inline_edit_routes
 from nanotask.server.protocol import ServerMessage
 from nanotask.server.terminal_api import register_terminal_routes
 from nanotask.server.workspace_api import register_workspace_routes
@@ -58,6 +60,8 @@ def create_web_app(
         web.post("/api/debug/ui-action", _make_debug_action_handler(hub, enable_debug_actions)),
     ])
     register_workspace_routes(app, hub)
+    register_inline_edit_routes(app, hub)
+    register_git_routes(app, hub)
     register_terminal_routes(app, hub)
     _mount_static_ui(app, Path(ui_dist_dir) if ui_dist_dir is not None else _default_ui_dist())
 
@@ -297,10 +301,12 @@ def _extract_token(request: web.Request) -> str:
 
 
 def _default_ui_dist() -> Path | None:
-    candidates = (
+    env_dist = os.environ.get("NANOTASK_UI_DIST", "").strip()
+    candidates = [
+        *( [Path(env_dist)] if env_dist else [] ),
         Path(__file__).resolve().parents[2] / "ui" / "dist",
         Path(__file__).resolve().parents[1] / "ui_dist",
-    )
+    ]
     for candidate in candidates:
         if (candidate / "index.html").is_file():
             return candidate

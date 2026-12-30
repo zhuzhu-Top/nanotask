@@ -1,9 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RunView, ToolCallView } from "../generated/protocol";
-import { SubagentPanel } from "../panels/SubagentPanel";
-import { TimelinePanel } from "../panels/TimelinePanel";
-import { ToolCallCard } from "../panels/ToolCallCard";
+import { SubagentPanel } from "../chat/SubagentPanel";
+import { TimelinePanel } from "../chat/TimelinePanel";
+import { ToolCallCard } from "../chat/ToolCallCard";
 import { summarizeRun, useAppStore } from "../store/useAppStore";
 
 const defaults = { preview: "", durationMs: 16, isError: false, turn: 1, seq: 2 };

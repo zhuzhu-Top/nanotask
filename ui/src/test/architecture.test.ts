@@ -7,19 +7,31 @@ import { useAppStore } from "../store/useAppStore";
  * Only these files are permitted to read backend-specific `settings.provider` or `settings.acp` directly:
  * - `store/activeBackend.ts`: the single canonical active-backend selector
  * - `store/useAppStore.ts`: initial DEFAULT_SETTINGS definition
- * - `panels/SettingsModal.tsx` & `panels/QuickModelBar.tsx`: dedicated backend configuration editors
+ * - `settings/*` & `chat/QuickModelBar.tsx`: dedicated backend configuration editors
  */
 const ALLOWED_RAW_BACKEND_FILES = new Set([
   "store/activeBackend.ts",
   "store/useAppStore.ts",
-  "panels/SettingsModal.tsx",
-  "panels/QuickModelBar.tsx",
+  "settings/SettingsModal.tsx",
+  "settings/ProviderTab.tsx",
+  "settings/AcpConfigSection.tsx",
+  "chat/QuickModelBar.tsx",
 ]);
+
+const MAX_UI_FILE_LINES = 450;
 
 const uiSources = import.meta.glob<string>(
   ["../**/*.ts", "../**/*.tsx", "!../**/*.test.*", "!../test/**", "!../generated/**"],
   { query: "?raw", import: "default", eager: true },
 );
+
+function importedDomain(specifier: string, fromDomain: string): string | null {
+  if (!specifier.startsWith(".")) return null;
+  const parts = specifier.split("/");
+  if (parts[0] === ".") return fromDomain;
+  if (parts[0] === ".." && parts[1]) return parts[1];
+  return null;
+}
 
 describe("UI architectural invariants", () => {
   it("forbids direct settings.provider / settings.acp reads outside canonical selector and backend editors", () => {
@@ -34,6 +46,52 @@ describe("UI architectural invariants", () => {
       }
     }
     expect(offenders).toEqual([]);
+  });
+
+  it("enforces single-file size ceiling (<= 450 lines) across domain modules", () => {
+    const oversized: string[] = [];
+    for (const [rawPath, src] of Object.entries(uiSources)) {
+      const rel = rawPath.replace(/^\.\.\//, "");
+      // i18n/locales.ts is a pure translation dictionary data table.
+      if (rel === "i18n/locales.ts") continue;
+      const lineCount = src.split("\n").length;
+      if (lineCount > MAX_UI_FILE_LINES) {
+        oversized.push(`${rel} (${lineCount} lines)`);
+      }
+    }
+    expect(oversized).toEqual([]);
+  });
+
+  it("enforces clean domain dependency boundaries (no upward foundation imports or cross-feature imports)", () => {
+    const violations: string[] = [];
+    const foundation = new Set(["theme", "i18n", "generated"]);
+    const featureDomains = new Set(["chat", "editor", "git", "settings", "terminal"]);
+
+    for (const [rawPath, src] of Object.entries(uiSources)) {
+      const rel = rawPath.replace(/^\.\.\//, "");
+      const slash = rel.indexOf("/");
+      if (slash === -1) continue;
+      const domain = rel.slice(0, slash);
+
+      const matches = src.matchAll(/^\s*import\s+(?:type\s+)?[\s\S]*?\s+from\s+["']([^"']+)["']/gm);
+      for (const m of matches) {
+        const target = importedDomain(m[1], domain);
+        if (!target || target === domain) continue;
+
+        if (foundation.has(domain) && (featureDomains.has(target) || target === "workbench" || target === "shared" || target === "store" || target === "transport")) {
+          violations.push(`${rel} -> ${target}`);
+        } else if (domain === "transport" && (featureDomains.has(target) || target === "workbench" || target === "shared")) {
+          violations.push(`${rel} -> ${target}`);
+        } else if (domain === "store" && (featureDomains.has(target) || target === "workbench" || target === "shared")) {
+          violations.push(`${rel} -> ${target}`);
+        } else if (domain === "shared" && (featureDomains.has(target) || target === "workbench")) {
+          violations.push(`${rel} -> ${target}`);
+        } else if (featureDomains.has(domain) && featureDomains.has(target)) {
+          violations.push(`${rel} -> ${target}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
   });
 
   it("resolves active backend consistently for both provider and ACP modes", () => {

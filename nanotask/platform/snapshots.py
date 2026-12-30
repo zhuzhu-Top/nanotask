@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from nanotask.core import ExecutionTarget, new_id, utc_now_iso
 from nanotask.platform.paths import resolve_app_paths
+from nanotask.platform.snapshot_diff import cas_diff_between, git_diff_between, git_restore_paths
 from nanotask.platform.target import LocalTarget
 
 SnapshotBackend = Literal["git", "cas"]
@@ -160,6 +161,88 @@ class WorkspaceSnapshotManager:
             mod, rest, dele = await self._git_restore(target, rec.ref_or_path)
         else:
             mod, rest, dele = await self._cas_restore(target, Path(rec.ref_or_path))
+        return RestoreOutcome(
+            restored_snapshot_id=snapshot_id,
+            undo_snapshot_id=undo_rec.snapshot_id,
+            backend=rec.backend,
+            modified_count=mod,
+            restored_count=rest,
+            deleted_count=dele,
+        )
+
+    async def diff_from_snapshot(
+        self,
+        target: ExecutionTarget,
+        base_snapshot_id: str,
+        *,
+        head_snapshot_id: str | None = None,
+        infer_language: Any = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        lang_fn = infer_language or (lambda _: "")
+        base_rec = self._require_record(base_snapshot_id)
+        if base_rec.backend == "git":
+            if not await self._is_git_repo(target):
+                raise RuntimeError("workspace is not a Git repository")
+            if head_snapshot_id:
+                head_rec = self._require_record(head_snapshot_id)
+                head_ref = head_rec.ref_or_path
+            else:
+                head_ref = await self._git_write_shadow_tree(target)
+            files = await git_diff_between(
+                target, base_rec.ref_or_path, head_ref, infer_language=lang_fn
+            )
+            return "git", files
+
+        head_manifest = (
+            Path(self._require_record(head_snapshot_id).ref_or_path)
+            if head_snapshot_id
+            else None
+        )
+        files = await cas_diff_between(
+            target,
+            Path(base_rec.ref_or_path),
+            head_manifest,
+            self._cas_blobs_dir(),
+            lambda t: self._scan_non_git_workspace(t, store_blobs=False),
+            lang_fn,
+        )
+        return "cas", files
+
+    async def restore_snapshot_paths(
+        self, target: ExecutionTarget, snapshot_id: str, paths: list[str]
+    ) -> RestoreOutcome:
+        rec = self._require_record(snapshot_id)
+        undo_rec = await self.create_snapshot(
+            target,
+            host_id=rec.host_id,
+            label=f"pre-restore-files before {snapshot_id}",
+            snapshot_id=new_id("undo"),
+        )
+        if rec.backend == "git":
+            mod, rest, dele = await git_restore_paths(
+                target, rec.ref_or_path, paths, self._git_preview_restore
+            )
+        else:
+            manifest = json.loads(Path(rec.ref_or_path).read_text(encoding="utf-8"))
+            snap_files: dict[str, dict[str, Any]] = dict(manifest.get("files", {}))
+            wanted = {p.replace("\\", "/").strip() for p in paths if p.strip()}
+            impacts = [
+                i for i in await self._cas_preview_restore(target, Path(rec.ref_or_path))
+                if i.path in wanted
+            ]
+            blobs_dir = self._cas_blobs_dir()
+            mod = rest = dele = 0
+            for item in impacts:
+                if item.action == "delete":
+                    await target.delete_path(item.path)
+                    dele += 1
+                else:
+                    blob_path = blobs_dir / str(snap_files[item.path]["sha256"])
+                    await target.write_bytes(item.path, blob_path.read_bytes())
+                    if item.action == "modify":
+                        mod += 1
+                    else:
+                        rest += 1
         return RestoreOutcome(
             restored_snapshot_id=snapshot_id,
             undo_snapshot_id=undo_rec.snapshot_id,

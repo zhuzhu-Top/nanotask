@@ -47,6 +47,12 @@ export function setLocale(locale: LocaleId): void {
   } catch {
     // ignore storage errors
   }
+  try {
+    const bridge = (window as unknown as { nanotaskDesktop?: { savePreferences?: (p: { locale: string }) => Promise<unknown> } }).nanotaskDesktop;
+    void bridge?.savePreferences?.({ locale });
+  } catch {
+    // ignore
+  }
   document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
   for (const listener of listeners) {
     listener();

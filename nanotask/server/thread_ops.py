@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from nanotask.core import Message
-from nanotask.server.protocol import MissionView, RunView, UIStateSnapshot
+from nanotask.core import Message, new_id
+from nanotask.server.protocol import MissionView, RunView, ThreadView, UIStateSnapshot
+from nanotask.storage import SQLiteStore
+
+if TYPE_CHECKING:
+    from nanotask.server.hub import ControlPlaneHub
 
 
 def extract_run_history(run: RunView, at_turn: int | None = None) -> list[Message]:
@@ -59,3 +63,65 @@ def collect_thread_context(
         mission = run.mission or mission
         facts = run.context.pinned_facts or facts
     return history, mission, list(facts)
+
+
+async def handle_thread_command(hub: ControlPlaneHub, kind: str, p: dict[str, Any]) -> dict[str, Any]:
+    if kind == "cmd.thread.create":
+        host_id = str(p.get("host_id") or hub.projection.snapshot.active_host_id or "local")
+        ws = str(p.get("workspace") or hub.hosts.get_config(host_id).workspace)
+        tid = new_id("thread")
+        thread = hub.projection.upsert_thread(
+            tid,
+            host_id=host_id,
+            workspace=ws,
+            title=str(p.get("title") or "New Session"),
+            select=True,
+        )
+        hub.projection.snapshot.active_run_id = ""
+        hub._show_workspace(host_id, ws)
+        await persist_thread_workspace(hub, thread)
+        await hub._broadcast_snapshot()
+        return {"ok": True, "thread_id": tid}
+    if kind == "cmd.thread.select":
+        tid = str(p.get("thread_id", ""))
+        run_id = str(p.get("run_id", ""))
+        thread = hub.projection.snapshot.threads[tid]
+        if run_id and run_id not in thread.run_ids:
+            raise ValueError(f"run {run_id} does not belong to thread {tid}")
+        hub.projection.select_thread(tid)
+        if run_id:
+            hub.projection.snapshot.active_run_id = run_id
+        hub._show_workspace(thread.host_id, thread.workspace)
+        await hub._broadcast_snapshot()
+        return {"ok": True, "thread_id": tid}
+    if kind == "cmd.thread.rename":
+        tid = str(p.get("thread_id", ""))
+        title = str(p.get("title", "")).strip()
+        hub.projection.rename_thread(tid, title)
+        await persist_thread_workspace(hub, hub.projection.snapshot.threads[tid])
+        await hub._broadcast_snapshot()
+        return {"ok": True, "thread_id": tid, "title": title}
+    if kind == "cmd.thread.delete":
+        tid = str(p.get("thread_id", ""))
+        hub._fork_contexts.pop(tid, None)
+        hub.projection.delete_thread(tid)
+        if isinstance(hub.harness.store, SQLiteStore):
+            await hub.harness.store.delete_thread_and_runs(tid)
+        active = hub.projection.snapshot.threads.get(hub.projection.snapshot.active_thread_id)
+        if active is not None:
+            hub._show_workspace(active.host_id, active.workspace)
+        await hub._broadcast_snapshot()
+        return {"ok": True}
+    raise ValueError(f"unsupported thread command: {kind}")
+
+
+async def persist_thread_workspace(hub: ControlPlaneHub, thread: ThreadView) -> None:
+    store = hub.harness.store
+    if isinstance(store, SQLiteStore):
+        workspace_id = f"{thread.host_id}:{thread.workspace}"
+        await store.upsert_workspace(
+            workspace_id, name=thread.workspace, root_path=thread.workspace, host_id=thread.host_id,
+        )
+        fork = hub._fork_contexts.get(thread.thread_id)
+        config = {"host_id": thread.host_id, "workspace": thread.workspace, "fork": fork} if fork is not None else None
+        await store.upsert_thread(thread.thread_id, workspace_id=workspace_id, title=thread.title, config=config)

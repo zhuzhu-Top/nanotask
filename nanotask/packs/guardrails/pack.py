@@ -71,9 +71,13 @@ class AntiThrashHook(BaseHook):
             tracker["repeat_count"] = 1
 
         if result.is_error:
-            tracker["error_streak"] = int(tracker["error_streak"]) + 1
+            # Count at most +1 per turn so a parallel batch of N failing calls does not burn the streak at once.
+            if tracker.get("last_error_turn") != state.turn:
+                tracker["error_streak"] = int(tracker["error_streak"]) + 1
+                tracker["last_error_turn"] = state.turn
         else:
             tracker["error_streak"] = 0
+            tracker["last_error_turn"] = 0
 
         repeats = int(tracker["repeat_count"])
         err_streak = int(tracker["error_streak"])
@@ -85,7 +89,7 @@ class AntiThrashHook(BaseHook):
             )
         elif err_streak == self.max_consecutive_errors - 1:
             tracker["pending_nudge"] = (
-                f"[Guardrail] {err_streak} consecutive tool errors occurred. "
+                f"[Guardrail] {err_streak} consecutive turns had tool errors. "
                 "Inspect the failure cause carefully before retrying."
             )
         return HookDecision.allow()
@@ -99,12 +103,18 @@ class AntiThrashHook(BaseHook):
         sig = f"{call.name}:{json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)}"
 
         if sig == tracker.get("last_sig") and repeats >= self.max_repeat_actions:
+            tracker["repeat_count"] = 0
+            tracker["error_streak"] = 0
+            tracker["last_error_turn"] = 0
             return HookDecision.need_human(
                 f"Agent repeated '{call.name}' with identical arguments {repeats} times without progress."
             )
         if err_streak >= self.max_consecutive_errors:
+            tracker["error_streak"] = 0
+            tracker["repeat_count"] = 0
+            tracker["last_error_turn"] = 0
             return HookDecision.need_human(
-                f"Agent encountered {err_streak} consecutive tool errors; human intervention requested."
+                f"Agent encountered {err_streak} consecutive turns with tool errors; human intervention requested."
             )
         return HookDecision.allow()
 

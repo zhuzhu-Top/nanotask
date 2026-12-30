@@ -1,4 +1,10 @@
 import "@testing-library/jest-dom";
+import { beforeEach } from "vitest";
+import { useWorkbenchStore } from "../store/useWorkbenchStore";
+
+beforeEach(() => {
+  useWorkbenchStore.getState().reset();
+});
 
 // JSDOM does not implement scrollIntoView
 Element.prototype.scrollIntoView = () => {};

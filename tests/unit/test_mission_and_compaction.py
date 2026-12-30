@@ -272,6 +272,27 @@ async def test_stagnation_nudge_reminds_without_aborting() -> None:
     assert any("Progress Check" in line for line in ctx.ephemeral_tail)
 
 
+async def test_anti_thrash_counts_errors_per_turn_and_resets_after_need_human() -> None:
+    from nanotask.core import ToolCall, ToolResult
+
+    hook = AntiThrashHook(max_consecutive_errors=2)
+    state = RunState(run_id="r_thrash", thread_id="t_thrash")
+    state.turn = 1
+    # 4 parallel failing calls in Turn 1 must count as 1 failing turn, not 4!
+    for i in range(4):
+        await hook.after_tool(state, ToolCall(f"c{i}", "edit", {"n": i}), ToolResult.error("boom"))
+    assert state.pack_data["guardrails"]["error_streak"] == 1
+    assert (await hook.before_tool(state, ToolCall("c_next", "apply_patch", {}))).action.value == "allow"
+
+    # Second consecutive failing turn hits threshold -> need_human AND resets streak so resume works!
+    state.turn = 2
+    await hook.after_tool(state, ToolCall("c_t2", "apply_patch", {}), ToolResult.error("boom2"))
+    paused = await hook.before_tool(state, ToolCall("c_t3", "apply_patch", {}))
+    assert paused.action.value == "need_human"
+    assert state.pack_data["guardrails"]["error_streak"] == 0
+    assert (await hook.before_tool(state, ToolCall("c_resume", "apply_patch", {}))).action.value == "allow"
+
+
 async def test_richer_context_defaults_keep_working_memory_and_multi_turn_tail(tmp_path: Path) -> None:
     from nanotask.packs.context import ContextPack
 

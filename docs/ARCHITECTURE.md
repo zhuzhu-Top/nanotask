@@ -7,9 +7,10 @@ NanoTask V2 is a cross-platform, microkernel, SDK-first AI agent harness built a
 Dependencies point strictly downward:
 
 ```text
-ui/ (React 19 + Tailwind v4 + Zustand)
-  └── generated/protocol.ts  <── `nanotask codegen`
-server/ & cli/ (Layer 4: thin WS Hub, Projection, AI Debug Bridge, CLI)
+desktop/ (Electron Desktop Shell: frameless chrome, native folder dialog, managed Python sidecar)
+  └── ui/ (React 19 + Monaco Editor + Tailwind v4 + Zustand, domain-split <= 450 lines/file)
+        └── generated/protocol.ts  <── `nanotask codegen`
+server/ & cli/ (Layer 4: thin WS Hub, Projection, Workspace/Git/Terminal/InlineEdit APIs, CLI)
   └── app/ (Layer 3: HarnessBuilder, HarnessProfile, RunHandle, RunSupervisor, HostRegistry)
         └── packs/ (Layer 2: 9 zero-cross-coupling capability packs)
               ├── providers/ & storage/ (Layer 1: LLM clients, Memory/JSONL/6-table SQLite)
@@ -23,8 +24,9 @@ server/ & cli/ (Layer 4: thin WS Hub, Projection, AI Debug Bridge, CLI)
 2. **Microkernel Budget**: `nanotask/core/` is pure Python stdlib, ≤ 12 files, ≤ 1,800 non-empty code lines.
 3. **Single Platform Boundary**: `os.name`, `sys.platform`, `msvcrt`, `fcntl`, `ctypes.windll` are restricted strictly to `nanotask/platform/`.
 4. **Zero Cross-Pack Imports**: `nanotask/packs/<A>` may never import `nanotask/packs/<B>` or upper layers.
-5. **UI = render(ServerState)**: `server/projection.py` computes the authoritative `UIStateSnapshot`; `ui/` holds one Zustand store and zero scattered CSS files.
+5. **UI = render(ServerState)**: `server/projection.py` computes the authoritative `UIStateSnapshot`; `ui/` holds domain-separated components (`chat/`, `editor/`, `git/`, `settings/`, `terminal/`, `workbench/`, `shared/`, `store/`, `transport/`, `theme/`), ≤ 450 lines/file, with strict downward/no-cross-feature dependency boundaries.
 6. **Zero-Friction Remote Access + Opt-In Auth**: Binds `0.0.0.0` by default with zero mandatory token friction for LAN/remote use (`--token` remains opt-in), explicit secret backends (`keyring` / `env` / `encrypted_file`) with zero plaintext fallback, and redacted Debug Bridge telemetry.
+7. **Backend Module Size Budget (Rule 9)**: Every Python module in `nanotask/` stays ≤ 650 non-empty code lines.
 
 ## Key Subsystems
 

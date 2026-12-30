@@ -39,7 +39,52 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: npm install
+      - run: npm ci
       - run: npm run typecheck
-      - run: npm test
+      - run: npm test -- --run
       - run: npm run build
+
+  desktop-windows:
+    needs: [python, ui]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Python runtime & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all]" pyinstaller
+      - name: Build WebUI bundle
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+      - name: Build standalone Windows Python sidecar
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --onedir --console --name nanotask-sidecar `
+            --distpath desktop/_pyi_dist --workpath desktop/_pyi_build --specpath desktop/_pyi_build `
+            --collect-all winpty --collect-submodules nanotask nanotask/cli/main.py
+          Copy-Item -Recurse -Force desktop/_pyi_dist/nanotask-sidecar/* desktop/sidecar-dist/
+          Remove-Item -Recurse -Force desktop/_pyi_dist, desktop/_pyi_build
+      - name: Build Electron Windows installer & portable exe
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npx electron-builder --win --publish never
+      - name: Upload Windows packaging artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanotask-ide-windows-x64
+          path: |
+            desktop/release/*.exe
+            desktop/release/*.blockmap
+          if-no-files-found: error

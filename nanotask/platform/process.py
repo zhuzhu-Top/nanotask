@@ -200,7 +200,10 @@ async def spawn_managed_process(
     limit: int | None = None,
 ) -> ManagedProcess:
     merged_env = _env_with_venv_first(env)
-    win_pg = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    win_flags = (
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
     extra: dict[str, Any] = {"limit": limit} if limit is not None else {}
     if isinstance(command, str):
         proc = await asyncio.create_subprocess_shell(
@@ -210,14 +213,14 @@ async def spawn_managed_process(
             stdin=stdin,
             stdout=stdout,
             stderr=stderr,
-            creationflags=win_pg if sys.platform == "win32" else 0,
+            creationflags=win_flags if sys.platform == "win32" else 0,
             start_new_session=sys.platform != "win32",
             **extra,
         )
     else:
         _validate_argv(command)
         kwargs: dict[str, Any] = (
-            {"creationflags": win_pg}
+            {"creationflags": win_flags}
             if sys.platform == "win32"
             else {"start_new_session": True}
         )
@@ -243,11 +246,17 @@ async def run_command(
     timeout: float = 60.0,
     env: Mapping[str, str] | None = None,
     cancel: CancellationToken | None = None,
+    stdin_data: bytes | None = None,
 ) -> CommandResult:
     """Execute one command to completion with guaranteed process-tree cleanup on timeout or cancel."""
     started = time.monotonic()
-    managed = await spawn_managed_process(command, cwd=cwd, env=env)
-    comm_task = asyncio.create_task(managed.process.communicate())
+    managed = await spawn_managed_process(
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=asyncio.subprocess.PIPE if stdin_data is not None else asyncio.subprocess.DEVNULL,
+    )
+    comm_task = asyncio.create_task(managed.process.communicate(input=stdin_data))
     cancel_task = asyncio.create_task(cancel.wait()) if cancel is not None else None
 
     try:

@@ -321,4 +321,10 @@ export function saveAppearance(config: AppearanceConfig): void {
   } catch {
     // ignore storage errors
   }
+  try {
+    const bridge = (window as unknown as { nanotaskDesktop?: { savePreferences?: (p: { appearance: AppearanceConfig }) => Promise<unknown> } }).nanotaskDesktop;
+    void bridge?.savePreferences?.({ appearance: config });
+  } catch {
+    // ignore
+  }
 }

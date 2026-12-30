@@ -327,3 +327,69 @@ async def test_reload_drains_through_durable_finish(tmp_path: Path) -> None:
         proceed.set()
         await hub.close()
         store.close()
+
+
+async def test_human_respond_resumes_need_human_run_after_hub_restart(tmp_path: Path) -> None:
+    from nanotask.core import BaseHook, HookDecision, RunState
+
+    class PauseOnceHook(BaseHook):
+        name = "pause_once"
+
+        def __init__(self) -> None:
+            self.paused = False
+
+        async def before_tool(self, state: RunState, call: ToolCall) -> HookDecision:
+            if not self.paused:
+                self.paused = True
+                state.pack_data["guardrails"] = {"error_streak": 5, "repeat_count": 4, "last_error_turn": 1}
+                return HookDecision.need_human("needs operator")
+            return HookDecision.allow()
+
+    @tool(name="noop")
+    async def noop() -> str:
+        return "ok"
+
+    store = SQLiteStore(tmp_path / "human_restart.sqlite3")
+    hook = PauseOnceHook()
+    h1 = (
+        HarnessBuilder()
+        .with_store(store)
+        .with_tool(noop)
+        .with_hook(hook)
+        .with_provider(ReplayProvider([ProviderResponse(tool_calls=(ToolCall("c1", "noop"),))]))
+        .build()
+    )
+    hub1 = ControlPlaneHub(harness=h1, harness_factory=lambda _h, _w, _r: h1)
+    try:
+        started = await hub1.handle_command(cmd("cmd.run.start", prompt="do work"))
+        rid = str(started["run_id"])
+        handle1 = hub1.supervisor.get(rid)
+        assert handle1 is not None
+        res1 = await handle1.wait()
+        assert res1.status.value == "need_human"
+    finally:
+        await hub1.close()
+
+    h2 = (
+        HarnessBuilder()
+        .with_store(store)
+        .with_tool(noop)
+        .with_hook(hook)
+        .with_provider(ReplayProvider([ProviderResponse(text="resumed after restart")]))
+        .build()
+    )
+    hub2 = ControlPlaneHub(harness=h2, harness_factory=lambda _h, _w, _r: h2)
+    try:
+        await hub2.hydrate_from_store()
+        assert hub2.supervisor.get(rid) is None
+        assert hub2.projection.snapshot.runs[rid].status == "need_human"
+        await hub2.handle_command(cmd("cmd.human.respond", run_id=rid, text="Continue"))
+        handle2 = hub2.supervisor.get(rid)
+        assert handle2 is not None
+        res2 = await handle2.wait()
+        assert res2.status.value == "completed"
+        assert res2.final_text == "resumed after restart"
+        assert handle2.state.pack_data["guardrails"]["error_streak"] == 0
+    finally:
+        await hub2.close()
+        store.close()

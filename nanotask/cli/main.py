@@ -11,7 +11,6 @@ import sys
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
-import httpx
 import typer
 
 from nanotask.acp import McpServerStdio
@@ -23,16 +22,10 @@ from nanotask.app import (
     load_config,
     minimal_harness,
 )
+from nanotask.cli.debug_cmd import debug_app
+from nanotask.cli.gateway_cmd import gateway_serve, mcp_bridge
 from nanotask.cli.supervisor_proc import RELOAD_EXIT_CODE, run_supervised_ui
 from nanotask.core import EventKind, RunEvent
-from nanotask.gateway import (
-    ClientTokenConfig,
-    GatewayConfig,
-    GatewayRouter,
-    UpstreamConfig,
-    create_gateway_app,
-    load_gateway_config,
-)
 from nanotask.platform import DirectoryLock, create_secret_store, resolve_app_paths
 from nanotask.providers import (
     ProviderKind,
@@ -46,7 +39,6 @@ from nanotask.server import (
     generate_typescript_protocol,
     serve_ui,
 )
-from nanotask.server.mcp_bridge import build_bridge_toolkit, serve_mcp_stdio
 from nanotask.storage import SQLiteStore
 
 app = typer.Typer(
@@ -55,8 +47,9 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
-debug_app = typer.Typer(help="AI Debug Bridge diagnostics against a live NanoTask server.")
 app.add_typer(debug_app, name="debug")
+app.command("gateway")(gateway_serve)
+app.command("mcp-bridge")(mcp_bridge)
 
 
 def _build_provider_from_config(
@@ -125,7 +118,8 @@ def _build_acp_bridge_servers(
 ) -> tuple[McpServerStdio, ...]:
     if not expose or scope == "none":
         return ()
-    args = ["-m", "nanotask", "mcp-bridge", "--workspace", str(workspace), "--scope", scope]
+    prefix = [] if getattr(sys, "frozen", False) else ["-m", "nanotask"]
+    args = [*prefix, "mcp-bridge", "--workspace", str(workspace), "--scope", scope]
     if db_path is not None:
         args.extend(["--db", str(db_path)])
     return (McpServerStdio(name="nanotask", command=sys.executable, args=args),)
@@ -571,145 +565,6 @@ def db(
             store.close()
 
     asyncio.run(_run())
-
-
-@debug_app.command("ui-state")
-def debug_ui_state(
-    url: Annotated[str, typer.Option("--url")] = "http://127.0.0.1:8787",
-    token: Annotated[str | None, typer.Option("--token", envvar="NANOTASK_TOKEN")] = None,
-    diff: Annotated[bool, typer.Option("--diff")] = False,
-) -> None:
-    """Query the live AI Debug Bridge for authoritative projection, frontend telemetry, and state diff."""
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    resp = httpx.get(
-        f"{url.rstrip('/')}/api/debug/ui-state",
-        params={"diff": "1" if diff else "0"},
-        headers=headers,
-        timeout=10.0,
-    )
-    resp.raise_for_status()
-    typer.echo(json.dumps(resp.json(), ensure_ascii=False, indent=2))
-
-
-@debug_app.command("ui-action")
-def debug_ui_action(
-    action_json: Annotated[str, typer.Argument(help="JSON object describing semantic UI store action.")],
-    url: Annotated[str, typer.Option("--url")] = "http://127.0.0.1:8787",
-    token: Annotated[str | None, typer.Option("--token", envvar="NANOTASK_TOKEN")] = None,
-) -> None:
-    """Dispatch a semantic action to the connected UI store via AI Debug Bridge."""
-    payload = json.loads(action_json)
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    resp = httpx.post(
-        f"{url.rstrip('/')}/api/debug/ui-action",
-        json=payload,
-        headers=headers,
-        timeout=10.0,
-    )
-    resp.raise_for_status()
-    typer.echo(json.dumps(resp.json(), ensure_ascii=False, indent=2))
-
-
-@app.command("gateway")
-def gateway_serve(
-    config: Annotated[Path | None, typer.Option("--config", "-c", help="Path to gateway.toml / gateway.json")] = None,
-    host: Annotated[str | None, typer.Option("--host", help="Bind address (e.g. 0.0.0.0 for LAN)")] = None,
-    port: Annotated[int | None, typer.Option("--port", "-p", help="Gateway port (default 8766)")] = None,
-    antigravity: Annotated[bool, typer.Option("--antigravity/--no-antigravity", help="Expose local Antigravity OAuth upstream when --config is omitted")] = True,
-    openai_url: Annotated[str | None, typer.Option("--openai-url", help="Optional additional OpenAI-compatible upstream URL (e.g. http://127.0.0.1:8765/v1)")] = None,
-    client_entry: Annotated[list[str] | None, typer.Option("--client", help="Colleague token in 'user:token' format (repeatable)")] = None,
-    admin_token: Annotated[str | None, typer.Option("--admin-token", help="Bearer token for /admin/usage")] = None,
-    usage_log: Annotated[Path | None, typer.Option("--usage-log", help="Optional JSONL metadata-only usage log path")] = None,
-) -> None:
-    """Start the isolated LAN Model Gateway (LLM inference only; zero host file/shell access)."""
-    from aiohttp import web
-
-    if config is not None:
-        cfg = load_gateway_config(config)
-        if host is not None or port is not None:
-            cfg = cfg.model_copy(update={
-                **({"host": host} if host is not None else {}),
-                **({"port": port} if port is not None else {}),
-            })
-            GatewayConfig.model_validate(cfg.model_dump())
-    else:
-        upstreams: list[UpstreamConfig] = []
-        if antigravity:
-            upstreams.append(
-                UpstreamConfig(
-                    id="antigravity",
-                    kind="antigravity",
-                    models=["gemini-*", "claude-*"],
-                )
-            )
-        if openai_url:
-            upstreams.append(
-                UpstreamConfig(
-                    id="openai",
-                    kind="openai",
-                    base_url=openai_url,
-                    models=["*"],
-                )
-            )
-        if not upstreams:
-            raise typer.BadParameter("configure at least one upstream via --config, --antigravity, or --openai-url")
-        clients: list[ClientTokenConfig] = []
-        for entry in client_entry or ():
-            user, sep, tok = entry.partition(":")
-            if not sep or not user.strip() or not tok.strip():
-                raise typer.BadParameter(f"invalid --client {entry!r}; expected 'user:token'")
-            clients.append(ClientTokenConfig(user=user.strip(), token=tok.strip()))
-        cfg = GatewayConfig(
-            host=host or "127.0.0.1",
-            port=port or 8766,
-            admin_token=admin_token or "",
-            usage_log_path=str(usage_log) if usage_log else "",
-            upstreams=upstreams,
-            clients=clients,
-        )
-
-    router = GatewayRouter(cfg)
-    gw_app = create_gateway_app(router)
-    typer.echo(
-        f"NanoTask Model Gateway: http://{cfg.host}:{cfg.port}/ "
-        f"(upstreams={[u.id for u in cfg.upstreams]}, clients={len(cfg.clients)})"
-    )
-    web.run_app(gw_app, host=cfg.host, port=cfg.port, print=None)
-
-
-@app.command("mcp-bridge")
-def mcp_bridge(
-    workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("."),
-    scope: Annotated[str, typer.Option("--scope", help="remote_and_selfdev | all")] = "remote_and_selfdev",
-    read_only: Annotated[bool, typer.Option("--read-only")] = False,
-    db_path: Annotated[Path | None, typer.Option("--db")] = None,
-    hosts_json: Annotated[str, typer.Option("--hosts-json")] = "",
-    hub_url: Annotated[str, typer.Option("--hub-url")] = "",
-    deny_tool: Annotated[list[str] | None, typer.Option("--deny-tool")] = None,
-    redact_secrets: Annotated[bool, typer.Option("--redact-secrets/--no-redact-secrets")] = True,
-    self_dev: Annotated[bool, typer.Option("--self-dev/--no-self-dev")] = True,
-) -> None:
-    """Run NanoTask stdio MCP bridge for ACP agents (exposes SSH/SelfDev/Pack tools)."""
-    if scope not in {"remote_and_selfdev", "all"}:
-        raise typer.BadParameter(f"invalid bridge scope: {scope!r}")
-    hub_token = os.environ.get("NANOTASK_HUB_TOKEN", "")
-
-    async def _serve() -> None:
-        toolkit = await build_bridge_toolkit(
-            workspace=workspace,
-            scope=cast(McpToolScope, scope),
-            read_only=read_only,
-            db_path=db_path,
-            hosts_json=hosts_json,
-            deny_tools=tuple(deny_tool or ()),
-            redact_secrets=redact_secrets,
-            self_dev_enabled=self_dev,
-            hub_url=hub_url,
-            hub_token=hub_token,
-        )
-        await serve_mcp_stdio(toolkit)
-
-    asyncio.run(_serve())
 
 
 if __name__ == "__main__":

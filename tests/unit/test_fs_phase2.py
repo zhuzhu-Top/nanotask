@@ -195,7 +195,10 @@ async def test_ssh_grep_uses_one_remote_command(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(target, "_ssh_exec", ssh)
     assert await grep_target(target, "--grep!", "*.txt", root="sub with space") == "sub with space/a.txt:1:--grep!"
     assert ssh.await_args is not None
-    command = shlex.split(ssh.await_args.args[0])
+    assert ssh.await_args.args[0] == "sh -s"
+    stdin_data = ssh.await_args.kwargs["stdin_data"]
+    assert isinstance(stdin_data, bytes)
+    command = shlex.split(stdin_data.decode("utf-8"))
     assert command[:5] == ["cd", "/workspace", "&&", "python3", "-c"]
     assert '"sub with space", "--grep!", "*.txt"' in command[-1]
     with pytest.raises(SandboxViolationError):

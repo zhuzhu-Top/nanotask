@@ -1,0 +1,30 @@
+appId: com.nanotask.ide
+productName: NanoTask IDE
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+extraResources:
+  - from: ../ui/dist
+    to: ui-dist
+  - from: sidecar-dist
+    to: sidecar
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: NanoTask-IDE-${version}-win-${arch}-${target}.${ext}
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+mac:
+  target:
+    - dir
+linux:
+  target:
+    - dir

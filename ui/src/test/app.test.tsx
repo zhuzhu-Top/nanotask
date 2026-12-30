@@ -449,7 +449,7 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
 
     // Bottom docked Terminal is open by default with drag resizer, device selector, and Running Tasks rail
     expect(screen.getByRole("separator", { name: /Resize bottom terminal/i })).toBeInTheDocument();
-    const deviceSelect = screen.getByLabelText(/Target device for new terminal/i) as HTMLSelectElement;
+    const deviceSelect = screen.getByRole("button", { name: /Target device for new terminal/i });
     expect(deviceSelect).toBeInTheDocument();
     expect(screen.getByText(/Running Tasks \(0\)/i)).toBeInTheDocument();
 
@@ -481,8 +481,9 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
         },
       });
     });
-    fireEvent.change(deviceSelect, { target: { value: "ssh://mac" } });
-    expect(deviceSelect.value).toBe("ssh://mac");
+    fireEvent.click(deviceSelect);
+    fireEvent.click(screen.getByRole("option", { name: "ssh://mac" }));
+    expect(deviceSelect).toHaveTextContent("ssh://mac");
 
     // Execution Targets panel supports adding SSH remotes directly in UI
     fireEvent.click(screen.getByRole("button", { name: /Sessions \(1\)/i }));

@@ -504,6 +504,18 @@ const zh: Record<string, string> = {
   "Enable NanoTask Self-Dev Tools (worktree / trace / reload)": "启用自我迭代工具（worktree / trace / reload）",
   "Exposes isolated `worktree`, `read_lints`, `inspect_run_trace`, `ui_state_inspect`, and `selfdev_reload` (also via MCP in ACP mode).": "暴露隔离的 `worktree`、`read_lints`、`inspect_run_trace`、`ui_state_inspect` 与 `selfdev_reload`（ACP 模式也通过 MCP 注入）。",
   "Launch with `nanotask ui --supervised` to enable automatic hot-reload and rollback for `selfdev_reload`.": "请使用 `nanotask ui --supervised` 启动，以开启 `selfdev_reload` 自动热重载与失败回滚。",
+  "Task Changes": "本次任务变更",
+  "Keep All": "保留全部",
+  "Revert Task": "撤回本次任务",
+  "Cancel & Revert": "取消并撤回",
+  "Confirm Revert Task": "确认撤回全部",
+  "Task Changes Audited & Kept": "本次任务变更已审阅保留",
+  "Future tasks will only audit newly modified files.": "下次新任务将仅审计新修改的文件。",
+  "Inspect This Task": "重新查看本次 Diff",
+  "View Git HEAD": "查看 Git HEAD",
+  "No File Changes in This Task": "本次任务未修改任何文件",
+  "This task has not modified any workspace files compared to its pre-run checkpoint.": "相较于任务开始前的工作区检查点，本次任务尚未改动任何文件。",
+  "Select task to audit": "选择要审计的任务",
 };
 
 export const DICTIONARIES: Record<LocaleId, Record<string, string>> = {

@@ -48,8 +48,7 @@ describe("i18n locale switching & dictionary", () => {
     fireEvent.click(screen.getByRole("button", { name: /Appearance & Theme/i }));
     expect(screen.getByText("Theme Preset (Extensible Token Registry)")).toBeInTheDocument();
 
-    const langSelect = screen.getByDisplayValue("English") as HTMLSelectElement;
-    fireEvent.change(langSelect, { target: { value: "zh" } });
+    fireEvent.click(screen.getByRole("button", { name: "简体中文" }));
 
     expect(getLocale()).toBe("zh");
     expect(document.documentElement.lang).toBe("zh-CN");
@@ -58,12 +57,14 @@ describe("i18n locale switching & dictionary", () => {
     // Modal stays open on the Appearance tab and re-renders immediately in Chinese!
     expect(screen.getByText("外观与主题")).toBeInTheDocument();
     expect(screen.getByText("主题预设（可扩展 Token 注册表）")).toBeInTheDocument();
-    expect(screen.getByText("紧凑 (13px)")).toBeInTheDocument();
+    expect(screen.getByText("宽松 (15px)")).toBeInTheDocument();
     expect(screen.getByText("均衡 (920px)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "字体大小与密度" }));
+    expect(screen.getByRole("option", { name: "紧凑 (13px)" })).toBeInTheDocument();
     expect(t("Settings")).toBe("设置");
 
     // Switching back to English works in-place too
-    fireEvent.change(screen.getByDisplayValue("简体中文"), { target: { value: "en" } });
+    fireEvent.click(screen.getByRole("button", { name: "English" }));
     expect(getLocale()).toBe("en");
     expect(document.documentElement.lang).toBe("en");
     expect(screen.getByText("Appearance & Theme")).toBeInTheDocument();

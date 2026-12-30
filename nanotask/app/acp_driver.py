@@ -6,20 +6,28 @@ import asyncio
 import contextlib
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from nanotask.acp import (
     AcpClient,
-    AcpConfigOption,
     AcpError,
     AcpSessionPool,
     ElicitationRequestParams,
     McpServerStdio,
-    PermissionOption,
     PermissionRequestParams,
     SessionHandlers,
+)
+from nanotask.app.acp_helpers import (
+    ActiveTurnState,
+    ApprovalDecision,
+    apply_session_options,
+    build_mission_from_steps,
+    build_prompt_blocks,
+    extract_chunk_text,
+    extract_latest_user,
+    select_permission_outcome,
+    usage_from_acp,
 )
 from nanotask.core import (
     ApprovalRequest,
@@ -27,7 +35,6 @@ from nanotask.core import (
     Checkpoint,
     EventBus,
     EventKind,
-    ImagePart,
     Message,
     RunCancelledError,
     RunEvent,
@@ -36,35 +43,12 @@ from nanotask.core import (
     RunState,
     RunStatus,
     Store,
-    TextPart,
-    TokenUsage,
     ToolCall,
     new_id,
 )
 from nanotask.core.checkpoint import snapshot_run
-from nanotask.providers import encode_image_part
 
 PermissionMode = Literal["ask", "auto_read", "skip_all"]
-
-
-@dataclass(slots=True)
-class _ApprovalDecision:
-    approve: bool
-    call_id: str
-    reason: str = ""
-
-
-@dataclass(slots=True)
-class _ActiveTurnState:
-    text_chunks: list[str]
-    thought_chunks: list[str]
-    started_tools: set[str]
-    completed_tools: set[str]
-    tool_names: dict[str, str]
-    tool_args: dict[str, dict[str, Any]] = field(default_factory=dict)
-    tool_started_at: dict[str, float] = field(default_factory=dict)
-    active_session_id: str = ""
-    last_mission_sig: tuple[tuple[str, str], ...] = ()
 
 
 class AcpRunDriver:
@@ -116,10 +100,10 @@ class AcpRunDriver:
         self._owns_pool = owns_pool
 
         self._active_clients: dict[str, tuple[AcpClient, str]] = {}
-        self._pending_approvals: dict[str, asyncio.Future[_ApprovalDecision]] = {}
+        self._pending_approvals: dict[str, asyncio.Future[ApprovalDecision]] = {}
         self._pending_humans: dict[str, asyncio.Future[str]] = {}
         self._interaction_locks: dict[str, asyncio.Lock] = {}
-        self._turn_states: dict[str, _ActiveTurnState] = {}
+        self._turn_states: dict[str, ActiveTurnState] = {}
 
     async def run(
         self,
@@ -129,7 +113,7 @@ class AcpRunDriver:
         approved_call_ids: set[str] | None = None,
     ) -> RunResult:
         token = cancel or CancellationToken()
-        prompt_text, display_prompt, attachments = _extract_latest_user(state)
+        prompt_text, display_prompt, attachments = extract_latest_user(state)
         if state.pending_approval is not None:
             approved = approved_call_ids == {state.pending_approval.tool_call.id}
             call_name = state.pending_approval.tool_call.name
@@ -196,7 +180,7 @@ class AcpRunDriver:
             )
             await self._save_checkpoint(state)
 
-            turn_ctx = _ActiveTurnState(
+            turn_ctx = ActiveTurnState(
                 text_chunks=[],
                 thought_chunks=[],
                 started_tools=set(),
@@ -214,7 +198,7 @@ class AcpRunDriver:
                 ),
             )
 
-            blocks = _build_prompt_blocks(
+            blocks = build_prompt_blocks(
                 state,
                 prompt_text=prompt_text,
                 system_prompt=self.system_prompt if is_fresh else "",
@@ -225,7 +209,7 @@ class AcpRunDriver:
             )
             prompt_res = await self._run_prompt_with_cancel(client, session_id, blocks, token)
             final_text = "".join(turn_ctx.text_chunks)
-            usage = _usage_from_acp(prompt_res.usage)
+            usage = usage_from_acp(prompt_res.usage)
             state.usage = state.usage.add(usage)
             if usage.input_tokens:
                 state.last_input_tokens = usage.input_tokens
@@ -328,7 +312,7 @@ class AcpRunDriver:
         fut = self._pending_approvals.get(run_id)
         if fut is None or fut.done():
             return False
-        fut.set_result(_ApprovalDecision(approve=approve, call_id=call_id or "", reason=reason))
+        fut.set_result(ApprovalDecision(approve=approve, call_id=call_id or "", reason=reason))
         return True
 
     def resolve_human_input(self, run_id: str, text: str) -> bool:
@@ -367,33 +351,17 @@ class AcpRunDriver:
                 self.workspace,
                 mcp_servers=self.mcp_servers,
             )
-            await self._apply_session_options(client, loaded.session_id, loaded.config_options)
+            await apply_session_options(
+                client, loaded.session_id, loaded.config_options, model=self.model, effort=self.effort
+            )
             return loaded.session_id, False
 
         created = await client.new_session(self.workspace, mcp_servers=self.mcp_servers)
         state.pack_data["acp"] = {"session_id": created.session_id, "profile": self.profile_id}
-        await self._apply_session_options(client, created.session_id, created.config_options)
+        await apply_session_options(
+            client, created.session_id, created.config_options, model=self.model, effort=self.effort
+        )
         return created.session_id, True
-
-    async def _apply_session_options(
-        self,
-        client: AcpClient,
-        session_id: str,
-        config_options: Sequence[AcpConfigOption],
-    ) -> None:
-        if self.model:
-            await client.set_model(session_id, self.model)
-        if not self.effort:
-            return
-        for opt in config_options:
-            if opt.category in {"thought_level", "reasoning_effort"} or opt.id in {
-                "effort",
-                "reasoning_effort",
-                "thinking_level",
-            }:
-                if any(val.value == self.effort for val in opt.options):
-                    await client.set_config_option(session_id, opt.id, self.effort)
-                break
 
     async def _run_prompt_with_cancel(
         self,
@@ -429,12 +397,12 @@ class AcpRunDriver:
         self,
         state: RunState,
         client: AcpClient,
-        turn_ctx: _ActiveTurnState,
+        turn_ctx: ActiveTurnState,
         update: dict[str, Any],
     ) -> None:
         kind = str(update.get("sessionUpdate") or "")
         if kind == "agent_message_chunk":
-            text = _extract_chunk_text(update)
+            text = extract_chunk_text(update)
             if text:
                 notice = client.dialect.classify_notice(text)
                 if notice is not None:
@@ -448,7 +416,7 @@ class AcpRunDriver:
             return
 
         if kind == "agent_thought_chunk":
-            text = _extract_chunk_text(update)
+            text = extract_chunk_text(update)
             if text:
                 turn_ctx.thought_chunks.append(text)
                 await self._emit(state, EventKind.MODEL_DELTA, {"turn": state.turn, "thought": text})
@@ -527,44 +495,13 @@ class AcpRunDriver:
     async def _maybe_emit_mission_from_steps(
         self,
         state: RunState,
-        turn_ctx: _ActiveTurnState,
+        turn_ctx: ActiveTurnState,
         raw_steps: Any,
     ) -> None:
-        if not isinstance(raw_steps, list):
-            return
-        status_map = {
-            "done": "completed",
-            "completed": "completed",
-            "in_progress": "in_progress",
-            "running": "in_progress",
-            "active": "in_progress",
-            "skipped": "skipped",
-            "cancelled": "skipped",
-        }
-        phases: list[dict[str, str]] = []
-        sig_items: list[tuple[str, str]] = []
-        for idx, item in enumerate(raw_steps, start=1):
-            if not isinstance(item, Mapping):
-                continue
-            title = str(item.get("title") or "").strip()
-            if not title:
-                continue
-            raw_st = str(item.get("status") or "pending").strip().casefold()
-            phase_status = status_map[raw_st] if raw_st in status_map else "planned"
-            phases.append({
-                "id": f"step_{idx}",
-                "title": title,
-                "status": phase_status,
-                "objective": "",
-                "outcome": "",
-            })
-            sig_items.append((title, phase_status))
-        sig = tuple(sig_items)
-        if not phases or sig == turn_ctx.last_mission_sig:
+        sig, mission_data = build_mission_from_steps(state, raw_steps, turn_ctx.last_mission_sig)
+        if mission_data is None:
             return
         turn_ctx.last_mission_sig = sig
-        _, disp, _ = _extract_latest_user(state)
-        goal = disp.strip().splitlines()[0][:120] if disp.strip() else "Mission Plan"
         await self._emit(
             state,
             EventKind.ARTIFACT_CREATED,
@@ -573,14 +510,7 @@ class AcpRunDriver:
                 "kind": "mission",
                 "title": "Mission Plan",
                 "path": "",
-                "data": {
-                    "goal": goal,
-                    "phases": phases,
-                    "discoveries": [],
-                    "dead_ends": [],
-                    "open_questions": [],
-                    "replan_log": [],
-                },
+                "data": mission_data,
             },
         )
 
@@ -596,15 +526,15 @@ class AcpRunDriver:
         options = tuple(req.options)
 
         if tool_name in self.deny_tools:
-            return _select_permission_outcome(options, allow=False)
+            return select_permission_outcome(options, allow=False)
         if self.permission_mode == "skip_all":
-            return _select_permission_outcome(options, allow=True)
+            return select_permission_outcome(options, allow=True)
         if (
             self.permission_mode == "auto_read"
             and norm.kind in {"read", "search"}
             and tool_name not in self.ask_tools
         ):
-            return _select_permission_outcome(options, allow=True)
+            return select_permission_outcome(options, allow=True)
 
         warning = client.dialect.extract_permission_warning(options)
         cmd_arg = norm.arguments.get("command")
@@ -652,7 +582,7 @@ class AcpRunDriver:
             await self._save_checkpoint(state)
 
             loop = asyncio.get_running_loop()
-            fut: asyncio.Future[_ApprovalDecision] = loop.create_future()
+            fut: asyncio.Future[ApprovalDecision] = loop.create_future()
             self._pending_approvals[state.run_id] = fut
             try:
                 decision = await fut
@@ -676,7 +606,7 @@ class AcpRunDriver:
             )
             if not state.is_terminal:
                 await self._save_checkpoint(state)
-            return _select_permission_outcome(options, allow=decision.approve)
+            return select_permission_outcome(options, allow=decision.approve)
 
     async def _on_elicitation(
         self, state: RunState, ereq: ElicitationRequestParams
@@ -735,81 +665,3 @@ class AcpRunDriver:
             EventKind.CHECKPOINT_SAVED,
             {"turn": cp.turn, "event_seq": cp.event_seq, "status": cp.status.value},
         )
-
-
-def _extract_latest_user(state: RunState) -> tuple[str, str, list[Any]]:
-    user_msgs = [m for m in state.messages if m.role == "user"]
-    latest = user_msgs[-1] if user_msgs else None
-    if latest is None:
-        return "", "", []
-    prompt_text = latest.plain_text()
-    display_prompt = str(latest.metadata.get("display_prompt") or prompt_text)
-    raw_att = latest.metadata.get("attachments")
-    attachments = list(raw_att) if isinstance(raw_att, list) else []
-    return prompt_text, display_prompt, attachments
-
-
-def _build_prompt_blocks(
-    state: RunState,
-    *,
-    prompt_text: str,
-    system_prompt: str,
-    supports_image: bool,
-) -> list[dict[str, Any]]:
-    sections: list[str] = []
-    if system_prompt.strip():
-        sections.append(f"[System Instructions]\n{system_prompt.strip()}")
-    prior = [
-        f"{m.role.upper()}: {m.plain_text()}"
-        for m in state.messages[:-1]
-        if m.plain_text().strip()
-    ]
-    if prior and system_prompt.strip():
-        sections.append("[Prior Thread Context]\n" + "\n\n".join(prior[-12:]))
-    if prompt_text.strip():
-        sections.append(prompt_text.strip())
-    blocks: list[dict[str, Any]] = []
-    if sections:
-        blocks.append({"type": "text", "text": "\n\n".join(sections)})
-
-    latest_user = next((m for m in reversed(state.messages) if m.role == "user"), None)
-    if latest_user is not None:
-        for part in latest_user.parts:
-            if isinstance(part, ImagePart) and supports_image:
-                mime, data_b64 = encode_image_part(part)
-                blocks.append({"type": "image", "mimeType": mime, "data": data_b64})
-            elif isinstance(part, TextPart) and not sections:
-                blocks.append({"type": "text", "text": part.text})
-    return blocks or [{"type": "text", "text": "Continue."}]
-
-
-def _extract_chunk_text(update: Mapping[str, Any]) -> str:
-    content = update.get("content")
-    if isinstance(content, Mapping) and content.get("type") == "text":
-        val = content.get("text")
-        return str(val) if isinstance(val, str) else ""
-    return ""
-
-
-def _usage_from_acp(report: Any) -> TokenUsage:
-    if report is None:
-        return TokenUsage()
-    return TokenUsage(
-        input_tokens=int(report.input_tokens),
-        output_tokens=int(report.output_tokens),
-        cached_tokens=int(report.cached_read_tokens),
-        reasoning_tokens=int(report.thought_tokens),
-    )
-
-
-def _select_permission_outcome(
-    options: tuple[PermissionOption, ...], *, allow: bool
-) -> dict[str, Any]:
-    preferred = ("allow_once", "allow_always") if allow else ("reject_once", "reject_always")
-    for kind in preferred:
-        for opt in options:
-            if opt.kind == kind:
-                return {"outcome": {"outcome": "selected", "optionId": opt.option_id}}
-    if allow and options:
-        return {"outcome": {"outcome": "selected", "optionId": options[0].option_id}}
-    return {"outcome": {"outcome": "cancelled"}}

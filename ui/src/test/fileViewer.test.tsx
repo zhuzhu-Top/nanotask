@@ -1,28 +1,36 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FileViewerPanel } from "../panels/FileViewerPanel";
+import { EditorGroupView } from "../editor/EditorGroupView";
+import { useWorkbenchStore } from "../store/useWorkbenchStore";
 
 function openFile(path: string, content: string, flags = {}) {
   const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
     Response.json({ path, content, size: content.length, truncated: false, is_binary: false, ...flags }),
   );
   const onAttachRange = vi.fn();
-  const view = () => render(
-    <FileViewerPanel
-      hostId="local"
-      filePath={path}
-      token=""
-      onAttachRange={onAttachRange}
-      onFileSaved={vi.fn()}
-      onOpenChanges={vi.fn()}
-    />,
-  );
-  return { ...view(), reopen: view, fetchMock, onAttachRange };
+  useWorkbenchStore.getState().reset();
+  useWorkbenchStore.getState().openFileTab({ hostId: "local", path });
+  const renderNow = () => {
+    const { editorGroups, activeGroupId } = useWorkbenchStore.getState();
+    return render(
+      <EditorGroupView
+        group={editorGroups[0]}
+        isActiveGroup={editorGroups[0].id === activeGroupId}
+        canSplit={false}
+        canCloseGroup={false}
+        token=""
+        onAttachRange={onAttachRange}
+        onFileSaved={vi.fn()}
+        onOpenChanges={vi.fn()}
+      />,
+    );
+  };
+  return { ...renderNow(), reopen: renderNow, fetchMock, onAttachRange };
 }
 
 const switchTo = (name: "Source" | "Preview") => fireEvent.click(screen.getByRole("button", { name }));
 
-describe("Markdown file preview", () => {
+describe("Markdown file preview & Monaco EditorGroupView", () => {
   beforeEach(() => localStorage.clear());
   afterEach(() => vi.restoreAllMocks());
 
@@ -68,13 +76,17 @@ describe("Markdown file preview", () => {
   });
 
   it("keeps the truncation warning in both views and renders repository content safely", async () => {
-    const { container } = openFile("README.md", [
-      "| Name |\n| --- |\n| NanoTask |",
-      "- [x] Ready",
-      "![Diagram](https://example.com/image.png)",
-      '<iframe src="https://example.com/embed"></iframe>',
-      "[Relative](./other.md) [External](https://example.com/docs) [Protocol relative](//example.com)",
-    ].join("\n\n"), { truncated: true });
+    const { container } = openFile(
+      "README.md",
+      [
+        "| Name |\n| --- |\n| NanoTask |",
+        "- [x] Ready",
+        "![Diagram](https://example.com/image.png)",
+        '<iframe src="https://example.com/embed"></iframe>',
+        "[Relative](./other.md) [External](https://example.com/docs) [Protocol relative](//example.com)",
+      ].join("\n\n"),
+      { truncated: true },
+    );
     const notice = /only part of this file was loaded/i;
     expect(await screen.findByText(notice)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();

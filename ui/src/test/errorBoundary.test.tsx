@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ErrorBoundary, GlobalErrorBoundary } from "../ErrorBoundary";
+import { ErrorBoundary, GlobalErrorBoundary } from "../shared/ErrorBoundary";
 import { useAppStore } from "../store/useAppStore";
 
 function View({ crashes }: { crashes: boolean }) {

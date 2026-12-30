@@ -1,0 +1,69 @@
+import { useEffect } from "react";
+import type { HostView } from "../generated/protocol";
+import { useWorkbenchStore } from "../store/useWorkbenchStore";
+
+export function useWorkbenchShortcuts({
+  activeHostId,
+  hosts,
+  openFolderPicker,
+}: {
+  activeHostId: string;
+  hosts: HostView[];
+  openFolderPicker: (hostId: string, path: string) => Promise<void>;
+}) {
+  const toggleBottomDock = useWorkbenchStore((s) => s.toggleBottomDock);
+  const setPaletteMode = useWorkbenchStore((s) => s.setPaletteMode);
+  const setSidebarView = useWorkbenchStore((s) => s.setSidebarView);
+  const closeActiveTab = useWorkbenchStore((s) => s.closeActiveTab);
+  const setInlineEditOpen = useWorkbenchStore((s) => s.setInlineEditOpen);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (mod && e.key === "`") {
+        e.preventDefault();
+        toggleBottomDock();
+      } else if (mod && e.shiftKey && key === "p") {
+        e.preventDefault();
+        setPaletteMode("commands");
+      } else if (mod && !e.shiftKey && key === "p") {
+        e.preventDefault();
+        setPaletteMode("files");
+      } else if (mod && e.shiftKey && key === "f") {
+        e.preventDefault();
+        setSidebarView("search");
+      } else if (mod && !e.shiftKey && key === "k") {
+        e.preventDefault();
+        setInlineEditOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    const unsubMenu = window.nanotaskDesktop?.onMenuCommand?.((commandId) => {
+      if (commandId === "workbench.commandPalette") setPaletteMode("commands");
+      else if (commandId === "workbench.quickOpen") setPaletteMode("files");
+      else if (commandId === "workbench.globalSearch") setSidebarView("search");
+      else if (commandId === "terminal.toggle") toggleBottomDock();
+      else if (commandId === "editor.closeActiveTab") closeActiveTab();
+      else if (commandId === "editor.saveActive") window.dispatchEvent(new CustomEvent("nanotask:saveActiveEditor"));
+      else if (commandId === "ai.inlineEdit") setInlineEditOpen(true);
+      else if (commandId === "workspace.openFolder") {
+        const curHost = hosts.find((h) => h.id === activeHostId);
+        void openFolderPicker(activeHostId, curHost?.workspace ?? ".");
+      }
+    });
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      unsubMenu?.();
+    };
+  }, [
+    toggleBottomDock,
+    setPaletteMode,
+    setSidebarView,
+    closeActiveTab,
+    setInlineEditOpen,
+    openFolderPicker,
+    activeHostId,
+    hosts,
+  ]);
+}

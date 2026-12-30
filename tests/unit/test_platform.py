@@ -245,6 +245,24 @@ async def test_local_target_exec_command(tmp_path: Path) -> None:
     assert cmd_res.stdout.strip() == "ok"
 
 
+async def test_ssh_target_write_bytes_streams_large_payload_via_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    ssh = SSHTarget("test", "/workspace")
+    captured: dict[str, object] = {}
+
+    async def fake_ssh_exec(remote_cmd: str, *, stdin_data: bytes | None = None, **kwargs: object) -> CommandResult:
+        captured["cmd"] = remote_cmd
+        captured["stdin"] = stdin_data
+        return CommandResult(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ssh, "_ssh_exec", fake_ssh_exec)
+    big_payload = b"A" * 60_000  # Exceeds Windows 32KB CreateProcessW command-line limit
+    await ssh.write_bytes("native/large.m", big_payload)
+    assert isinstance(captured["cmd"], str)
+    assert len(captured["cmd"]) < 512
+    assert "cat >" in captured["cmd"] and "mv -f --" in captured["cmd"]
+    assert captured["stdin"] == big_payload
+
+
 def _glob_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[LocalTarget, SSHTarget, AsyncMock]:
     ssh = SSHTarget("test", "/workspace")
 

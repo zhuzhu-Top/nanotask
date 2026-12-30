@@ -1,5 +1,6 @@
 import type { ClientCommand, ServerMessage } from "../generated/protocol";
 import { useAppStore } from "../store/useAppStore";
+import { wsUrl } from "./apiClient";
 
 export class NanoTaskWSClient {
   private ws: WebSocket | null = null;
@@ -21,10 +22,7 @@ export class NanoTaskWSClient {
     const store = useAppStore.getState();
     store.setConnectionState("connecting");
 
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = new URL("/ws", `${proto}//${window.location.host}`);
-    if (this.token) url.searchParams.set("token", this.token);
-
+    const url = wsUrl("/ws", this.token);
     const ws = new WebSocket(url);
     this.ws = ws;
 
@@ -123,7 +121,7 @@ export class NanoTaskWSClient {
     this.send({
       type: "debug.telemetry",
       payload: {
-        url: window.location.href,
+        url: typeof window !== "undefined" ? window.location.href : "",
         active_panel: s.activePanel,
         active_run_id: s.snapshot.active_run_id,
         client_seq: s.snapshot.seq,
