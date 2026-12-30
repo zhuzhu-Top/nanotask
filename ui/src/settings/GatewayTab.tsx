@@ -201,48 +201,60 @@ export function GatewayTab({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
-          <input
-            value={newUser}
-            onChange={(e) => setNewUser(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") handleAddClient();
-            }}
-            placeholder="同事名字（如 alice）"
-            className="rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-ink placeholder-ink-muted focus:border-accent focus:outline-none sm:col-span-3"
-          />
-          <input
-            value={newModels}
-            onChange={(e) => setNewModels(e.target.value)}
-            placeholder="允许模型（* 或 gemini-*,claude-*）"
-            className="rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-ink placeholder-ink-muted focus:border-accent focus:outline-none sm:col-span-4"
-          />
-          <input
-            type="number"
-            min={1}
-            value={newMaxConc}
-            onChange={(e) => setNewMaxConc(e.target.value)}
-            title="最大并发"
-            placeholder="并发"
-            className="rounded-lg border border-line-strong bg-surface px-2 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none sm:col-span-1"
-          />
-          <input
-            type="number"
-            min={1}
-            value={newRpm}
-            onChange={(e) => setNewRpm(e.target.value)}
-            title="每分钟请求上限 (RPM)"
-            placeholder="RPM"
-            className="rounded-lg border border-line-strong bg-surface px-2 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none sm:col-span-1"
-          />
-          <button
-            type="button"
-            disabled={!newUser.trim()}
-            onClick={handleAddClient}
-            className="inline-flex items-center justify-center gap-1 rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-50 sm:col-span-3"
-          >
-            <Plus className="h-3.5 w-3.5" /> 生成 Token
-          </button>
+        <div className="space-y-2">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <label className="space-y-1">
+              <span className="block text-[11px] text-ink-muted">同事名字</span>
+              <input
+                value={newUser}
+                onChange={(e) => setNewUser(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") handleAddClient();
+                }}
+                placeholder="例如 alice"
+                className="w-full rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[11px] text-ink-muted">允许模型（* 或通配）</span>
+              <input
+                value={newModels}
+                onChange={(e) => setNewModels(e.target.value)}
+                placeholder="* 或 gemini-*,claude-*"
+                className="w-full rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="space-y-1">
+              <span className="block text-[11px] text-ink-muted">最大并发</span>
+              <input
+                type="number"
+                min={1}
+                value={newMaxConc}
+                onChange={(e) => setNewMaxConc(e.target.value)}
+                className="w-24 rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="block text-[11px] text-ink-muted">每分钟上限 (RPM)</span>
+              <input
+                type="number"
+                min={1}
+                value={newRpm}
+                onChange={(e) => setNewRpm(e.target.value)}
+                className="w-28 rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+              />
+            </label>
+            <button
+              type="button"
+              disabled={!newUser.trim()}
+              onClick={handleAddClient}
+              className="ml-auto inline-flex items-center justify-center gap-1 rounded-lg bg-accent px-4 py-1.5 text-xs font-semibold text-accent-ink hover:bg-accent-hover disabled:opacity-50"
+            >
+              <Plus className="h-3.5 w-3.5" /> 生成 Token
+            </button>
+          </div>
         </div>
 
         {gateway.clients.length === 0 ? (
