@@ -11,6 +11,7 @@ import stat
 from collections.abc import AsyncIterator
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import asyncssh
 
@@ -52,6 +53,18 @@ def _parse_rg_json_hits(stdout: str, *, prefix: str, cap: int) -> list[str]:
     return hits
 
 
+def _split_globs(glob_pattern: str) -> tuple[str, ...]:
+    parts = tuple(p.strip() for p in glob_pattern.split(",") if p.strip())
+    return parts or ("*",)
+
+
+def _rg_glob_args(glob_pattern: str) -> list[str] | None:
+    parts = _split_globs(glob_pattern)
+    if any(p.startswith("!") for p in parts):
+        return None
+    return [f"--glob={p}" for p in parts]
+
+
 async def _remote_ripgrep(
     target: SSHTarget,
     pattern: str,
@@ -59,14 +72,18 @@ async def _remote_ripgrep(
     cap: int,
     rel_root: str,
     cancel: CancellationToken | None,
+    *,
+    case_sensitive: bool = True,
 ) -> list[str] | None:
-    if glob_pattern.startswith("!"):
+    glob_args = _rg_glob_args(glob_pattern)
+    if glob_args is None:
         return None
     argv = [
         "rg", "--json", "--no-config", "--no-follow", "--no-ignore", "--hidden",
         "--sort=path", "--path-separator=/",
         "--max-filesize", str(_MAX_FILE_BYTES), "--max-count", str(cap),
-        "--glob=" + glob_pattern,
+        *([] if case_sensitive else ["--ignore-case"]),
+        *glob_args,
         *(f"--iglob=!{name}" if "/" not in name else f"--iglob=!**/{name}" for name in _exclusions(rel_root)),
         "-e", pattern, "--", ".",
     ]
@@ -203,6 +220,8 @@ async def _remote_grep(
     cap: int,
     root: str,
     cancel: CancellationToken | None,
+    *,
+    case_sensitive: bool = True,
 ) -> list[str]:
     workspace = PurePosixPath(target.workspace)
     requested = PurePosixPath(target.resolve_remote_path(root))
@@ -238,7 +257,9 @@ async def _remote_grep(
     if not (is_file or is_dir):
         raise ValueError(f"grep target is not a regular file or directory: {root}")
     if is_dir:
-        rg_hits = await _remote_ripgrep(target, pattern, glob_pattern, cap, rel_root, cancel)
+        rg_hits = await _remote_ripgrep(
+            target, pattern, glob_pattern, cap, rel_root, cancel, case_sensitive=case_sensitive,
+        )
         if rg_hits is not None:
             return rg_hits
     return await _sftp_grep(
@@ -287,18 +308,21 @@ async def _grep_root(target: ExecutionTarget, root: str) -> tuple[str, bool]:
 async def _ripgrep(
     target: ExecutionTarget, pattern: str, glob_pattern: str, cap: int, root: str,
     cancel: CancellationToken | None,
+    *,
+    case_sensitive: bool = True,
 ) -> list[str] | None:
     # Custom targets do not necessarily enforce the same sandbox/cwd semantics.
     if not isinstance(target, LocalTarget):
         return None
-    if glob_pattern.startswith("!"):
-        # In the tool this is a filename pattern, not an rg override/exclusion.
+    glob_args = _rg_glob_args(glob_pattern)
+    if glob_args is None:
         return None
     argv = [
         "rg", "--no-config", "--no-follow", "--no-ignore", "--hidden", "--color=never",
         "--no-heading", "--with-filename", "--line-number", "--sort=path", "--path-separator=/",
         "--max-filesize", str(_MAX_FILE_BYTES), "--max-count", str(cap),
-        "--glob=" + glob_pattern,
+        *([] if case_sensitive else ["--ignore-case"]),
+        *glob_args,
         *(f"--iglob=!{name}" if "/" not in name else f"--iglob=!**/{name}" for name in _exclusions(root)),
         "-e", pattern, "--", ".",
     ]
@@ -354,7 +378,11 @@ async def _fallback_paths(
 
 
 def _matches_glob(path: str, pattern: str) -> bool:
-    return fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(PurePosixPath(path).name, pattern)
+    name = PurePosixPath(path).name
+    return any(
+        fnmatch.fnmatchcase(path, part) or fnmatch.fnmatchcase(name, part)
+        for part in _split_globs(pattern)
+    )
 
 
 async def _python_grep(
@@ -408,3 +436,60 @@ async def grep_target(
             target, regex, glob_pattern, max_matches, root, cancel, single_file=single_file,
         )
     return _render(hits, max_matches)
+
+
+async def grep_target_matches(
+    target: ExecutionTarget,
+    query: str,
+    *,
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    include_glob: str = "*",
+    max_matches: int = 200,
+    root: str = ".",
+    cancel: CancellationToken | None = None,
+) -> list[dict[str, Any]]:
+    """Structured workspace search reusing ripgrep / native SFTP fast paths."""
+    if max_matches < 1:
+        raise ValueError("max_matches must be positive")
+    if "\0" in query or "\0" in include_glob:
+        raise ValueError("grep arguments must not contain NUL")
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+    pattern = query if is_regex else re.escape(query)
+    flags = 0 if case_sensitive else re.IGNORECASE
+    regex = re.compile(pattern, flags)
+    glob_pat = include_glob.strip() or "*"
+
+    if isinstance(target, SSHTarget):
+        raw_hits = await _remote_grep(
+            target, pattern, regex, glob_pat, max_matches, root, cancel, case_sensitive=case_sensitive,
+        )
+    else:
+        resolved_root, single_file = await _grep_root(target, root)
+        rg_hits = (
+            None
+            if single_file
+            else await _ripgrep(
+                target, pattern, glob_pat, max_matches, resolved_root, cancel, case_sensitive=case_sensitive,
+            )
+        )
+        if rg_hits is None:
+            raw_hits = await _python_grep(
+                target, regex, glob_pat, max_matches, resolved_root, cancel, single_file=single_file,
+            )
+        else:
+            raw_hits = rg_hits
+
+    matches: list[dict[str, Any]] = []
+    for item in raw_hits[:max_matches]:
+        parts = item.split(":", 2)
+        if len(parts) < 3:
+            continue
+        rel_path, line_str, text = parts
+        if not line_str.isdigit():
+            continue
+        m = regex.search(text)
+        col = (m.start() + 1) if m is not None else 1
+        matches.append({"path": rel_path, "line": int(line_str), "column": col, "text": text[:400]})
+    return matches

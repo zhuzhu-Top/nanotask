@@ -122,6 +122,10 @@ class HTTPTransport:
             )
         return self._client
 
+    def shared_client(self) -> httpx.AsyncClient:
+        """Return the underlying pooled httpx.AsyncClient for connection reuse across clones."""
+        return self._get_client()
+
     async def close(self) -> None:
         if self._owns_client and self._client is not None:
             await self._client.aclose()

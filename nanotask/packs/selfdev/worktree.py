@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass, field
@@ -148,14 +149,35 @@ class SelfDevManager:
         return wt
 
     async def _compute_fingerprint(self, wt: SelfDevWorktree) -> str:
-        st = await run_command(["git", "status", "--porcelain"], cwd=wt.path, timeout=10.0)
         head = await run_command(["git", "rev-parse", "HEAD"], cwd=wt.path, timeout=10.0)
-        diff = await run_command(["git", "diff"], cwd=wt.path, timeout=15.0)
+        shadow_tree = await self._write_shadow_tree(wt.path)
         h = hashlib.sha256()
         h.update(head.stdout.encode("utf-8", errors="ignore"))
-        h.update(st.stdout.encode("utf-8", errors="ignore"))
-        h.update(diff.stdout.encode("utf-8", errors="ignore"))
+        if shadow_tree:
+            h.update(b"\x00tree:")
+            h.update(shadow_tree.encode("utf-8", errors="ignore"))
+        else:
+            st = await run_command(["git", "status", "--porcelain"], cwd=wt.path, timeout=10.0)
+            diff = await run_command(["git", "diff", "HEAD"], cwd=wt.path, timeout=15.0)
+            h.update(st.stdout.encode("utf-8", errors="ignore"))
+            h.update(diff.stdout.encode("utf-8", errors="ignore"))
         return h.hexdigest()
+
+    @staticmethod
+    async def _write_shadow_tree(wt_path: Path) -> str:
+        """Compute an isolated Git shadow tree SHA covering tracked, staged, and untracked file contents."""
+        fd, idx_path = tempfile.mkstemp(prefix="nt_wt_fp_", suffix=".idx")
+        os.close(fd)
+        Path(idx_path).unlink(missing_ok=True)
+        try:
+            env = {"GIT_INDEX_FILE": idx_path}
+            add_res = await run_command(["git", "add", "-A"], cwd=wt_path, env=env, timeout=20.0)
+            if add_res.exit_code != 0:
+                return ""
+            tree_res = await run_command(["git", "write-tree"], cwd=wt_path, env=env, timeout=15.0)
+            return tree_res.stdout.strip() if tree_res.exit_code == 0 else ""
+        finally:
+            Path(idx_path).unlink(missing_ok=True)
 
     async def diff(self, worktree_id: str) -> dict[str, Any]:
         wt = self.require_worktree(worktree_id)

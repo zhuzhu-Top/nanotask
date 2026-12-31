@@ -43,6 +43,35 @@ def _rollback_to_last_known_good(repo_root: Path) -> bool:
     sha = _git_rev(repo_root, LAST_KNOWN_GOOD_REF)
     if not sha:
         return False
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if status.returncode != 0:
+        return False
+    if status.stdout.strip():
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        stash_msg = f"nanotask-supervisor-pre-rollback-{stamp}"
+        stash = subprocess.run(
+            ["git", "stash", "push", "--include-untracked", "-m", stash_msg],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if stash.returncode != 0:
+            print(
+                f"[nanotask-supervisor] Refusing rollback: failed to stash dirty worktree ({stash.stderr.strip()})",
+                flush=True,
+            )
+            return False
+        print(
+            f"[nanotask-supervisor] Preserved uncommitted changes in git stash ({stash_msg}) before rollback.",
+            flush=True,
+        )
     res = subprocess.run(
         ["git", "reset", "--hard", sha],
         cwd=repo_root,
@@ -76,11 +105,15 @@ def run_supervised_ui(
     port: int,
     repo_root: Path,
     health_timeout: float = 15.0,
+    max_consecutive_failures: int = 3,
+    backoff_base: float = 1.0,
+    backoff_max: float = 16.0,
 ) -> int:
     """Supervise `nanotask ui`, hot-reloading on exit code 75 and rolling back automatically on failed boot."""
     resolved_root = repo_root.resolve()
     env = {**os.environ, "NANOTASK_SUPERVISED": "1"}
     is_reload_boot = False
+    consecutive_failures = 0
 
     while True:
         cmd = [sys.executable, "-m", "nanotask", "ui", *child_args]
@@ -90,6 +123,7 @@ def run_supervised_ui(
         if healthy:
             _record_last_known_good(resolved_root)
             is_reload_boot = False
+            consecutive_failures = 0
         elif is_reload_boot:
             # Candidate version failed to boot after hot-reload -> auto-rollback immediately!
             if proc.poll() is None:
@@ -98,6 +132,13 @@ def run_supervised_ui(
                     proc.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+            consecutive_failures += 1
+            if consecutive_failures > max_consecutive_failures:
+                print(
+                    f"[nanotask-supervisor] Exceeded max consecutive boot failures ({max_consecutive_failures}); aborting.",
+                    flush=True,
+                )
+                return 1
             print(
                 f"[nanotask-supervisor] New build failed health check on port {port}; "
                 f"rolling back to {LAST_KNOWN_GOOD_REF}...",
@@ -105,6 +146,8 @@ def run_supervised_ui(
             )
             if _rollback_to_last_known_good(resolved_root):
                 is_reload_boot = False
+                delay = min(backoff_max, backoff_base * (2 ** (consecutive_failures - 1)))
+                time.sleep(delay)
                 continue
             return 1
 

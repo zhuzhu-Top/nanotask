@@ -192,8 +192,8 @@ class GatewayRouter:
             raise GatewayRateLimitError(
                 f"max concurrent requests ({state.config.max_concurrent}) reached for user {client.user!r}"
             )
-        state.rpm_window.append(now)
         await state.semaphore.acquire()
+        state.rpm_window.append(time.monotonic())
         try:
             yield
         finally:
@@ -212,6 +212,9 @@ class GatewayRouter:
                     cloned.reasoning_effort = reasoning_effort
                 return cloned, cloned is not override
             return override, False
+        transport = getattr(upstream.probe_provider, "transport", None)
+        shared_fn = getattr(transport, "shared_client", None)
+        shared_client = shared_fn() if callable(shared_fn) else None
         prov = create_provider(
             kind=upstream.config.kind,
             model=model,
@@ -222,8 +225,9 @@ class GatewayRouter:
             timeout=upstream.config.timeout,
             stall_timeout=upstream.config.stall_timeout,
             max_retries=upstream.config.max_retries,
+            client=shared_client,
         )
-        return prov, True
+        return prov, shared_client is None
 
     async def complete_for(
         self,

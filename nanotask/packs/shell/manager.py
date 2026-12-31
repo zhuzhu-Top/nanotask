@@ -20,6 +20,7 @@ from nanotask.platform import (
 
 _MAX_SCROLLBACK_CHARS = 200_000
 _SUBSCRIBER_QUEUE_MAX = 256
+_MAX_FINISHED_BG_JOBS = 50
 
 
 class OutputStreamBroker:
@@ -213,10 +214,21 @@ class BackgroundProcessManager:
                     job.exit_code,
                     trailer=f"\n\x1b[90m[background process {job.status}, exit_code={job.exit_code}]\x1b[0m\n",
                 )
+                self._prune_finished_jobs()
 
         job._watcher = asyncio.create_task(_watch())
         self._jobs[proc_id] = job
+        self._prune_finished_jobs()
         return job
+
+    def _prune_finished_jobs(self) -> None:
+        finished_ids = [pid for pid, j in self._jobs.items() if j.status != "running"]
+        excess = len(finished_ids) - _MAX_FINISHED_BG_JOBS
+        for pid in finished_ids[: max(0, excess)]:
+            old = self._jobs.pop(pid, None)
+            if old is not None:
+                with contextlib.suppress(OSError):
+                    old.log_path.unlink(missing_ok=True)
 
     def list_jobs(self) -> list[dict[str, Any]]:
         return [job.snapshot() for job in self._jobs.values()]
@@ -329,6 +341,8 @@ class BackgroundProcessManager:
         job = self._jobs.get(task_id)
         if job is not None and job.status != "running":
             self._jobs.pop(task_id, None)
+            with contextlib.suppress(OSError):
+                job.log_path.unlink(missing_ok=True)
             return True
         return False
 
@@ -339,7 +353,10 @@ class BackgroundProcessManager:
             self._fg_tasks.pop(tid, None)
             removed += 1
         for pid in [k for k, v in self._jobs.items() if v.status != "running"]:
-            self._jobs.pop(pid, None)
+            old = self._jobs.pop(pid, None)
+            if old is not None:
+                with contextlib.suppress(OSError):
+                    old.log_path.unlink(missing_ok=True)
             removed += 1
         return removed
 

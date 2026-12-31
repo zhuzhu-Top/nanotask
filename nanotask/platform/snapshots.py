@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
 import hashlib
 import json
@@ -18,6 +19,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from nanotask.core import ExecutionTarget, new_id, utc_now_iso
 from nanotask.platform.paths import resolve_app_paths
@@ -39,6 +41,24 @@ _EXCLUDED_DIRS = frozenset({
     ".nanotask",
 })
 _MAX_CAS_FILE_BYTES = 10 * 1024 * 1024  # 10 MB per file guard for non-git CAS
+_DEFAULT_MAX_CAS_SNAPSHOTS = 80
+_REMOTE_CAS_CONCURRENCY = 8
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{uuid4().hex[:8]}"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,10 +100,16 @@ class RestoreOutcome:
 class WorkspaceSnapshotManager:
     """Manages workspace snapshots & safe reversible restores across Git and Non-Git workspaces."""
 
-    def __init__(self, storage_root: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        storage_root: str | Path | None = None,
+        *,
+        max_cas_snapshots: int = _DEFAULT_MAX_CAS_SNAPSHOTS,
+    ) -> None:
         base = Path(storage_root) if storage_root is not None else (resolve_app_paths().data_dir / "snapshots")
         self.root = base
         self.root.mkdir(parents=True, exist_ok=True)
+        self._max_cas_snapshots = max(1, max_cas_snapshots)
         self._records: dict[str, SnapshotRecord] = {}
         self._load_index()
 
@@ -123,6 +149,8 @@ class WorkspaceSnapshotManager:
                 created_at=utc_now_iso(),
             )
         self._records[snap_id] = rec
+        if rec.backend == "cas":
+            self._prune_cas_snapshots()
         self._save_index()
         return rec
 
@@ -280,9 +308,9 @@ class WorkspaceSnapshotManager:
             finally:
                 Path(idx_path).unlink(missing_ok=True)
 
-        # Remote SSH target: single shell pipeline using remote /tmp index file
+        # Remote SSH target: single shell pipeline using portable ${TMPDIR:-/tmp} index file
         cmd = (
-            'TMP_IDX=$(mktemp /tmp/nt_idx_XXXXXX) && rm -f "$TMP_IDX" && '
+            'TMP_IDX=$(mktemp "${TMPDIR:-/tmp}/nt_idx_XXXXXX") && rm -f "$TMP_IDX" && '
             'trap \'rm -f "$TMP_IDX"\' EXIT && '
             'GIT_INDEX_FILE="$TMP_IDX" git add -A && '
             'GIT_INDEX_FILE="$TMP_IDX" git write-tree'
@@ -377,7 +405,7 @@ class WorkspaceSnapshotManager:
 
                 quoted_paths = " ".join(shlex.quote(p) for p in to_checkout)
                 cmd = (
-                    'TMP_IDX=$(mktemp /tmp/nt_rst_XXXXXX) && rm -f "$TMP_IDX" && '
+                    'TMP_IDX=$(mktemp "${TMPDIR:-/tmp}/nt_rst_XXXXXX") && rm -f "$TMP_IDX" && '
                     'trap \'rm -f "$TMP_IDX"\' EXIT && '
                     f'GIT_INDEX_FILE="$TMP_IDX" git read-tree {shlex.quote(target_ref)} && '
                     f'GIT_INDEX_FILE="$TMP_IDX" git checkout-index -f -- {quoted_paths}'
@@ -423,7 +451,7 @@ class WorkspaceSnapshotManager:
             "skipped_large": sorted(skipped_large),
         }
         path = self._cas_manifests_dir() / f"{snap_id}.json"
-        path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(path, json.dumps(manifest, ensure_ascii=False, indent=2))
         return path
 
     async def _cas_preview_restore(
@@ -542,7 +570,57 @@ class WorkspaceSnapshotManager:
             }
             for sid, r in self._records.items()
         }
-        self._index_path().write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(self._index_path(), json.dumps(payload, ensure_ascii=False, indent=2))
+
+    def _prune_cas_snapshots(self) -> int:
+        cas_records = [r for r in self._records.values() if r.backend == "cas"]
+        excess = len(cas_records) - self._max_cas_snapshots
+        if excess <= 0:
+            return 0
+        cas_records.sort(key=lambda r: (r.created_at, r.snapshot_id))
+        removed = 0
+        for old in cas_records[:excess]:
+            self._records.pop(old.snapshot_id, None)
+            with contextlib.suppress(OSError):
+                Path(old.ref_or_path).unlink(missing_ok=True)
+            removed += 1
+        self.gc_cas_blobs()
+        return removed
+
+    def gc_cas_blobs(self) -> int:
+        """Delete unreferenced CAS blobs not cited by any active CAS manifest."""
+        manifests_dir = self._cas_manifests_dir()
+        blobs_dir = self._cas_blobs_dir()
+        referenced: set[str] = set()
+        for rec in self._records.values():
+            if rec.backend != "cas":
+                continue
+            manifest_path = Path(rec.ref_or_path)
+            if not manifest_path.is_file():
+                continue
+            try:
+                data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            files_obj = data.get("files")
+            if isinstance(files_obj, dict):
+                for meta in files_obj.values():
+                    if isinstance(meta, dict) and meta.get("sha256"):
+                        referenced.add(str(meta["sha256"]))
+        active_manifests = {
+            Path(r.ref_or_path).name for r in self._records.values() if r.backend == "cas"
+        }
+        for orphan_manifest in manifests_dir.glob("*.json"):
+            if orphan_manifest.name not in active_manifests:
+                with contextlib.suppress(OSError):
+                    orphan_manifest.unlink(missing_ok=True)
+        removed = 0
+        for blob in blobs_dir.iterdir():
+            if blob.is_file() and blob.name not in referenced:
+                with contextlib.suppress(OSError):
+                    blob.unlink(missing_ok=True)
+                    removed += 1
+        return removed
 
     def _require_record(self, snapshot_id: str) -> SnapshotRecord:
         rec = self._records.get(snapshot_id)
@@ -578,7 +656,7 @@ def _scan_local_cas(
             if store_blobs:
                 blob = blobs_dir / digest
                 if not blob.exists():
-                    blob.write_bytes(data)
+                    _atomic_write_bytes(blob, data)
             files_map[rel] = {"sha256": digest, "size": len(data)}
     return files_map, skipped_large
 
@@ -588,21 +666,38 @@ async def _scan_remote_cas(
 ) -> tuple[dict[str, dict[str, Any]], set[str]]:
     files_map: dict[str, dict[str, Any]] = {}
     skipped_large: set[str] = set()
+    candidates: list[str] = []
     for rel in await target.glob("*"):
         norm = rel.replace("\\", "/").lstrip("./")
-        if any(p in _EXCLUDED_DIRS or p.startswith(".") for p in norm.split("/")):
-            continue
-        st = await target.stat(norm)
-        if not st.exists or not st.is_file:
-            continue
-        if st.size > _MAX_CAS_FILE_BYTES:
-            skipped_large.add(norm)
-            continue
-        data = await target.read_bytes(norm, max_bytes=_MAX_CAS_FILE_BYTES)
+        if not any(p in _EXCLUDED_DIRS or p.startswith(".") for p in norm.split("/")):
+            candidates.append(norm)
+
+    sem = asyncio.Semaphore(_REMOTE_CAS_CONCURRENCY)
+
+    async def _fetch_one(norm: str) -> tuple[str, str, int | None]:
+        async with sem:
+            try:
+                st = await target.stat(norm)
+            except OSError:
+                return norm, "skip", None
+            if not st.exists or not st.is_file:
+                return norm, "skip", None
+            if st.size > _MAX_CAS_FILE_BYTES:
+                return norm, "large", None
+            try:
+                data = await target.read_bytes(norm, max_bytes=_MAX_CAS_FILE_BYTES)
+            except OSError:
+                return norm, "skip", None
         digest = hashlib.sha256(data).hexdigest()
         if store_blobs:
             blob = blobs_dir / digest
             if not blob.exists():
-                blob.write_bytes(data)
-        files_map[norm] = {"sha256": digest, "size": len(data)}
+                _atomic_write_bytes(blob, data)
+        return norm, digest, len(data)
+
+    for norm, status_or_digest, size in await asyncio.gather(*(_fetch_one(p) for p in candidates)):
+        if status_or_digest == "large":
+            skipped_large.add(norm)
+        elif status_or_digest != "skip" and size is not None:
+            files_map[norm] = {"sha256": status_or_digest, "size": size}
     return files_map, skipped_large

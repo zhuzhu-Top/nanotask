@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Literal
 
+import httpx
+
 from nanotask.core.protocols import Provider
 from nanotask.providers.anthropic import AnthropicProvider
 from nanotask.providers.antigravity import (
@@ -30,6 +32,7 @@ def create_provider(
     timeout: float = 60.0,
     stall_timeout: float = 90.0,
     max_retries: int = 4,
+    client: httpx.AsyncClient | None = None,
 ) -> Provider:
     """Instantiate the exact Provider implementation for `kind` (strict fail-fast on unknown kind)."""
     if kind == "openai":
@@ -42,6 +45,7 @@ def create_provider(
             timeout=timeout,
             stall_timeout=stall_timeout,
             max_retries=max_retries,
+            client=client,
         )
     if kind == "anthropic":
         return AnthropicProvider(
@@ -51,6 +55,7 @@ def create_provider(
             timeout=timeout,
             stall_timeout=stall_timeout,
             max_retries=max_retries,
+            client=client,
         )
     if kind == "antigravity":
         return AntigravityProvider(
@@ -61,6 +66,7 @@ def create_provider(
             timeout=max(timeout, 120.0),
             stall_timeout=stall_timeout,
             max_retries=max_retries,
+            client=client,
         )
     if kind == "gateway":
         return GatewayProvider(
@@ -71,6 +77,7 @@ def create_provider(
             timeout=max(timeout, 120.0),
             stall_timeout=stall_timeout,
             max_retries=max_retries,
+            client=client,
         )
     raise ValueError(f"unsupported provider kind: {kind!r}")
 

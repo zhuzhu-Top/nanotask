@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import os
 import shlex
+import shutil
 import stat
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
@@ -18,7 +19,7 @@ from nanotask.core import ExecutionTarget, ToolContext
 from nanotask.core.cancellation import CancellationToken, RunCancelledError, cancellation_slot
 from nanotask.core.protocols import CommandResult, FileStat
 from nanotask.platform.encoding import decode_output, decode_stream_chunk
-from nanotask.platform.globbing import glob_patterns, glob_walk, sftp_glob_walk
+from nanotask.platform.globbing import glob_patterns, glob_walk, sftp_glob_walk, sftp_rmtree
 from nanotask.platform.process import run_command
 from nanotask.platform.sandbox import PathSandbox, SandboxViolationError
 from nanotask.platform.ssh import SSHEndpoint, get_ssh_pool
@@ -89,6 +90,23 @@ class LocalTarget:
             target.write_bytes(data)
 
         await asyncio.to_thread(_write)
+
+    async def mkdir(self, path: str) -> None:
+        target = self.sandbox.resolve(path, write=True, must_exist=False)
+        await asyncio.to_thread(target.mkdir, parents=True, exist_ok=True)
+
+    async def delete_tree(self, path: str) -> None:
+        target = self.sandbox.resolve(path, write=True, must_exist=True)
+        if target == self.sandbox.root:
+            raise SandboxViolationError("cannot delete workspace root")
+
+        def _delete_tree() -> None:
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+
+        await asyncio.to_thread(_delete_tree)
 
     async def delete_path(self, path: str) -> None:
         target = self.sandbox.resolve(path, write=True, must_exist=True)
@@ -476,6 +494,16 @@ class SSHTarget:
             await _sftp_makedirs(sftp, remote)
         except asyncssh.SFTPError as exc:
             raise _map_sftp_error(exc, remote, "mkdir") from exc
+
+    async def delete_tree(self, path: str) -> None:
+        remote = await self.validate_write_path(path)
+        if remote == self.workspace:
+            raise SandboxViolationError("cannot delete workspace root")
+        sftp = await self._sftp()
+        try:
+            await sftp_rmtree(sftp, remote)
+        except asyncssh.SFTPError as exc:
+            raise _map_sftp_error(exc, remote, "delete_tree") from exc
 
     async def delete_path(self, path: str) -> None:
         remote = self.resolve_remote_path(path, write=True)

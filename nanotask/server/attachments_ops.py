@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from nanotask.core import ContentPart, ExecutionTarget, ImagePart, TextPart, new_id
+from nanotask.platform import LocalTarget, SandboxViolationError
 
 
 async def read_line_range(target: ExecutionTarget, path: str, start_line: int, end_line: int) -> str:
@@ -53,7 +54,14 @@ async def _resolve_one(
 
     if kind == "image":
         upload_id = str(item.get("upload_id", "")).strip()
-        resolved = resolve_upload(upload_id) if upload_id else (Path(path) if path else None)
+        resolved: Path | None = None
+        if upload_id:
+            resolved = resolve_upload(upload_id)
+        elif path and isinstance(target, LocalTarget):
+            try:
+                resolved = target.sandbox.resolve(path, write=False, must_exist=True)
+            except (SandboxViolationError, OSError):
+                return None, None
         if resolved is None or not resolved.is_file():
             return None, None
         mime = str(item.get("mime_type") or "image/png")

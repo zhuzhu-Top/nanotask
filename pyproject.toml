@@ -33,6 +33,7 @@ mcp = [
 server = [
     "aiohttp>=3.9.0,<4.0.0",
     "pywinpty>=2.0.0; sys_platform == 'win32'",
+    "watchfiles>=1.0.0,<2.0.0",
 ]
 keyring = [
     "keyring>=25.6.0,<26.0.0",

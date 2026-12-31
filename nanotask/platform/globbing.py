@@ -151,3 +151,29 @@ async def sftp_glob_walk(
         batches = await asyncio.gather(*(_scan_dir(d, r, s) for d, r, s in frontier))
         frontier = [item for batch in batches for item in batch]
     return sorted(matches)
+
+
+async def sftp_rmtree(sftp: asyncssh.SFTPClient, remote: str) -> None:
+    """Recursively delete a remote file, symlink, or directory via native SFTP without following symlinks."""
+    attrs = await sftp.lstat(remote)
+    mode = attrs.permissions or 0
+    if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+        await sftp.remove(remote)
+        return
+    stack: list[tuple[str, bool]] = [(remote.rstrip("/") or "/", False)]
+    while stack:
+        current, visited = stack.pop()
+        if visited:
+            await sftp.rmdir(current)
+            continue
+        stack.append((current, True))
+        for entry in await sftp.readdir(current):
+            name = str(entry.filename)
+            if name in {".", "..", ""}:
+                continue
+            child = f"{current}/{name}" if current != "/" else f"/{name}"
+            child_mode = entry.attrs.permissions or 0
+            if stat.S_ISDIR(child_mode) and not stat.S_ISLNK(child_mode):
+                stack.append((child, False))
+            else:
+                await sftp.remove(child)

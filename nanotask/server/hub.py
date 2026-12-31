@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -512,6 +513,12 @@ class ControlPlaneHub:
 
     def register_upload(self, upload_id: str, path: Path, *, mime_type: str) -> None:
         self._uploads[upload_id] = (path, mime_type)
+        while len(self._uploads) > 200:
+            oldest_id = next(iter(self._uploads))
+            old_entry = self._uploads.pop(oldest_id, None)
+            if old_entry is not None:
+                with contextlib.suppress(OSError):
+                    old_entry[0].unlink(missing_ok=True)
 
     def resolve_upload_path(self, upload_id: str) -> Path | None:
         entry = self._uploads.get(upload_id)
