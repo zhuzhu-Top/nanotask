@@ -252,3 +252,47 @@ def test_resolve_acp_command_finds_windows_gemini_bin(tmp_path: Any, monkeypatch
 
     assert resolve_acp_command("antigravity", "agy") == str(agy_exe)
 
+
+@pytest.mark.asyncio
+async def test_antigravity_provider_raises_on_safety_finish_and_prompt_block() -> None:
+    from nanotask.core.protocols import ProviderError
+
+    def safety_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=_sse_body({
+                "response": {
+                    "candidates": [{
+                        "finishReason": "SAFETY",
+                        "safetyRatings": [{
+                            "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+                            "probability": "HIGH",
+                            "blocked": True,
+                        }],
+                    }],
+                }
+            }),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(safety_handler)) as client:
+        prov = AntigravityProvider(model="gemini-4-neon-high", access_token="tok", client=client)
+        with pytest.raises(ProviderError, match="finish_reason=safety.*DANGEROUS_CONTENT=HIGH"):
+            await prov.complete("sys", [Message.user("hi")], [])
+
+    def prompt_block_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=_sse_body({
+                "response": {
+                    "promptFeedback": {"blockReason": "SAFETY", "blockReasonMessage": "blocked input"},
+                }
+            }),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(prompt_block_handler)) as client:
+        prov = AntigravityProvider(model="gemini-4-neon-high", access_token="tok", client=client)
+        with pytest.raises(ProviderError, match="prompt blocked \\(SAFETY\\)"):
+            await prov.complete("sys", [Message.user("hi")], [])
+

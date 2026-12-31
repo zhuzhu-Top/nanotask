@@ -333,3 +333,23 @@ async def test_engine_concurrent_read_prefix_and_reasoning_usage() -> None:
     events = await store.list_events(state.run_id)
     mc = [e for e in events if e.kind == EventKind.MODEL_COMPLETED]
     assert mc[0].payload["usage"]["reasoning"] == 30
+
+
+async def test_engine_fails_fast_on_empty_response_preserving_resumable_checkpoint() -> None:
+    from nanotask.app.recovery import load_recovery_state
+    from nanotask.core.protocols import ProviderError
+
+    provider = ReplayProvider([ProviderResponse(text="", finish_reason="safety")])
+    store = InMemoryStore()
+    engine = RunEngine(provider=provider, tools=ToolRegistry(), store=store)
+    state = RunState(messages=[Message.user("hello")])
+
+    with pytest.raises(ProviderError, match="empty response without tool calls"):
+        await engine.run(state)
+
+    assert state.status == RunStatus.FAILED
+    assert "safety" in (state.error or "")
+    assert len(state.messages) == 1  # Empty assistant turn was NOT appended
+    recovered = await load_recovery_state(store, state.run_id)
+    assert recovered.turn == 0
+    assert len(recovered.messages) == 1

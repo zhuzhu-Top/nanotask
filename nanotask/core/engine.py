@@ -12,7 +12,7 @@ from nanotask.core.cancellation import CancellationToken, RunCancelledError
 from nanotask.core.checkpoint import snapshot_run
 from nanotask.core.events import EventBus, EventKind, RunEvent
 from nanotask.core.hooks import HookAction, HookDecision, HookPipeline
-from nanotask.core.protocols import ContextAssembler, ExitVerifier, Provider, Store
+from nanotask.core.protocols import ContextAssembler, ExitVerifier, Provider, ProviderError, Store
 from nanotask.core.tools import ToolContext, ToolRegistry
 from nanotask.core.types import (
     ApprovalRequest,
@@ -205,6 +205,12 @@ class RunEngine:
                 if state.status == RunStatus.NEED_HUMAN:
                     await self._save_checkpoint(state, prompt_ctx.manifest)
                 return
+
+            if not response.tool_calls and not response.text.strip():
+                raise ProviderError(
+                    f"Model returned an empty response without tool calls (finish_reason={response.finish_reason!r})",
+                    retryable=False,
+                )
 
             state.messages.append(
                 Message.assistant(response.text, tool_calls=response.tool_calls, turn=state.turn, metadata=response.metadata)
