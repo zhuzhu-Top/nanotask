@@ -1,4 +1,4 @@
-"""Workspace-scoped text search with an optional ripgrep fast path."""
+"""IDE workspace search (`grep_target_matches`) backed by ripgrep (fail-fast on remote SSH)."""
 
 from __future__ import annotations
 
@@ -7,10 +7,7 @@ import fnmatch
 import json
 import os
 import re
-import shlex
 import stat
-import time
-from collections.abc import AsyncIterator
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -25,9 +22,6 @@ from nanotask.platform.target import LocalTarget, SSHTarget
 _MAX_FILE_BYTES = 2_000_000
 _NOISE = (".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
           ".pytest_cache", ".ruff_cache", "ui_dist")
-_SFTP_GREP_CONCURRENCY = 8
-_SFTP_GREP_TIMEOUT_S = 25.0
-_SFTP_GREP_MAX_DIRS = 1500
 
 
 def _parse_rg_json_hits(stdout: str, *, prefix: str, cap: int) -> list[str]:
@@ -62,11 +56,8 @@ def _split_globs(glob_pattern: str) -> tuple[str, ...]:
     return parts or ("*",)
 
 
-def _rg_glob_args(glob_pattern: str) -> list[str] | None:
-    parts = _split_globs(glob_pattern)
-    if any(p.startswith("!") for p in parts):
-        return None
-    return [f"--glob={p}" for p in parts]
+def _rg_glob_args(glob_pattern: str) -> list[str]:
+    return [f"--glob={p}" for p in _split_globs(glob_pattern)]
 
 
 async def _remote_ripgrep(
@@ -77,196 +68,45 @@ async def _remote_ripgrep(
     rel_root: str,
     cancel: CancellationToken | None,
     *,
+    single_file: bool,
     case_sensitive: bool = True,
-) -> list[str] | None:
-    glob_args = _rg_glob_args(glob_pattern)
-    if glob_args is None:
-        return None
+) -> list[str]:
+    if single_file:
+        if not _matches_glob(PurePosixPath(rel_root).name, glob_pattern):
+            return []
+        rg_cwd = PurePosixPath(rel_root).parent.as_posix() or "."
+        rg_target = PurePosixPath(rel_root).name
+        glob_args: list[str] = []
+    else:
+        rg_cwd = rel_root
+        rg_target = "."
+        glob_args = _rg_glob_args(glob_pattern)
+
     argv = [
-        "rg", "--json", "--no-config", "--no-follow", "--no-ignore", "--hidden",
+        "rg", "--json", "--no-config", "--no-follow", "--hidden",
         "--sort=path", "--path-separator=/",
         "--max-filesize", str(_MAX_FILE_BYTES), "--max-count", str(cap),
         *([] if case_sensitive else ["--ignore-case"]),
         *glob_args,
-        *(f"--iglob=!{name}" if "/" not in name else f"--iglob=!**/{name}" for name in _exclusions(rel_root)),
-        "-e", pattern, "--", ".",
+        *(f"--iglob=!{name}" if "/" not in name else f"--iglob=!**/{name}" for name in _exclusions(rg_cwd)),
+        "-e", pattern, "--", rg_target,
     ]
-    result = await target.exec_command(argv, cwd=rel_root, timeout=15.0, cancel=cancel)
+    result = await target.exec_command(argv, cwd=rg_cwd, timeout=15.0, cancel=cancel)
     if result.timed_out:
-        raise TimeoutError("remote grep search timed out")
-    if result.exit_code not in (0, 1):
-        return None
-    prefix = "" if rel_root == "." else rel_root + "/"
-    return _parse_rg_json_hits(result.stdout, prefix=prefix, cap=cap)
-
-
-async def _remote_posix_grep(
-    target: SSHTarget,
-    pattern: str,
-    glob_pattern: str,
-    cap: int,
-    rel_root: str,
-    cancel: CancellationToken | None,
-    *,
-    case_sensitive: bool = True,
-) -> list[str] | None:
-    globs = _split_globs(glob_pattern)
-    if any(p.startswith("!") for p in globs):
-        return None
-    excl_dirs = [f"--exclude-dir={PurePosixPath(name).name}" for name in _exclusions(rel_root)]
-    includes = [] if globs == ("*",) else [f"--include={p}" for p in globs]
-    # Run standard POSIX/BSD/GNU grep (binary-skip -I, ERE -E, line numbers -n, max -m cap).
-    flags = "-rnEI" if case_sensitive else "-rnEIi"
-    parts = ["grep", flags, "-m", str(cap), *excl_dirs, *includes, "-e", pattern, "--", "."]
-    cmd = f"{shlex.join(parts)} | head -n {int(cap)}"
-    result = await target.exec_command(cmd, cwd=rel_root, timeout=15.0, cancel=cancel)
-    if result.timed_out:
-        raise TimeoutError(f"remote grep timed out searching {rel_root!r}; narrow 'path' or 'glob_pattern'")
-    if result.exit_code not in (0, 1):
-        return None
-    prefix = "" if rel_root == "." else rel_root + "/"
-    hits: list[str] = []
-    for raw_line in result.stdout.splitlines():
-        if not raw_line:
-            continue
-        cleaned = prefix + raw_line.removeprefix("./").removesuffix("\r")
-        hits.append(cleaned)
-        if len(hits) >= cap:
-            break
-    return hits
-
-
-def _match_bytes(display_path: str, raw: bytes, regex: re.Pattern[str], remaining: int) -> list[str]:
-    if not raw or len(raw) > _MAX_FILE_BYTES or b"\x00" in raw:
-        return []
-    hits: list[str] = []
-    for number, line in enumerate(raw.decode("utf-8", errors="replace").removesuffix("\n").split("\n"), 1):
-        line = line.removesuffix("\r")
-        if regex.search(line):
-            hits.append(f"{display_path}:{number}:{line}")
-            if len(hits) >= remaining:
-                break
-    return hits
-
-
-async def _sftp_read_one(
-    sftp: asyncssh.SFTPClient,
-    sem: asyncio.Semaphore,
-    remote_path: str,
-    cancel: CancellationToken | None,
-) -> bytes | None:
-    if cancel is not None:
-        cancel.raise_if_cancelled()
-    async with sem:
-        try:
-            async with sftp.open(remote_path, "rb", encoding=None) as handle:
-                data: bytes | str = await handle.read(_MAX_FILE_BYTES + 1)
-                return data if isinstance(data, bytes) else data.encode("utf-8")
-        except (OSError, asyncssh.SFTPError):
-            return None
-
-
-async def _sftp_scan_dir(
-    sftp: asyncssh.SFTPClient,
-    sem: asyncio.Semaphore,
-    directory: str,
-    rel_sub: str,
-    prefix: str,
-    glob_pattern: str,
-    exclusions: tuple[str, ...],
-    cancel: CancellationToken | None,
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    if cancel is not None:
-        cancel.raise_if_cancelled()
-    async with sem:
-        try:
-            entries = await sftp.readdir(directory)
-        except asyncssh.SFTPError:
-            return [], []
-    sub_dirs: list[tuple[str, str]] = []
-    sub_files: list[tuple[str, str]] = []
-    dir_base = directory.rstrip("/")
-    for entry in sorted(entries, key=lambda e: str(e.filename)):
-        name = str(entry.filename)
-        if name in {".", "..", ""}:
-            continue
-        mode = entry.attrs.permissions or 0
-        if stat.S_ISLNK(mode):
-            continue
-        rel_from_base = f"{rel_sub}/{name}" if rel_sub else name
-        if _excluded(rel_from_base, exclusions):
-            continue
-        full_remote = f"{dir_base}/{name}"
-        if stat.S_ISDIR(mode):
-            sub_dirs.append((full_remote, rel_from_base))
-        elif stat.S_ISREG(mode) and int(entry.attrs.size or 0) <= _MAX_FILE_BYTES and _matches_glob(rel_from_base, glob_pattern):
-            sub_files.append((f"{prefix}/{rel_from_base}" if prefix else rel_from_base, full_remote))
-    return sub_dirs, sub_files
-
-
-async def _sftp_grep(
-    sftp: asyncssh.SFTPClient,
-    base_remote: str,
-    rel_root: str,
-    regex: re.Pattern[str],
-    glob_pattern: str,
-    cap: int,
-    cancel: CancellationToken | None,
-    *,
-    single_file: bool,
-    timeout: float = _SFTP_GREP_TIMEOUT_S,
-    max_dirs: int = _SFTP_GREP_MAX_DIRS,
-) -> list[str]:
-    sem = asyncio.Semaphore(_SFTP_GREP_CONCURRENCY)
-    if single_file:
-        if not _matches_glob(PurePosixPath(rel_root).name, glob_pattern):
-            return []
-        raw = await _sftp_read_one(sftp, sem, base_remote, cancel)
-        return _match_bytes(rel_root, raw, regex, cap) if raw is not None else []
-
-    deadline = time.monotonic() + timeout
-    prefix = "" if rel_root == "." else rel_root
-    exclusions = _exclusions(rel_root)
-    frontier: list[tuple[str, str]] = [(base_remote, "")]
-    hits: list[str] = []
-    dirs_visited = 0
-
-    while frontier:
-        if cancel is not None:
-            cancel.raise_if_cancelled()
-        if time.monotonic() >= deadline or dirs_visited >= max_dirs:
-            if hits:
-                return hits[:cap]
-            raise TimeoutError(
-                f"remote SFTP grep exceeded search budget ({rel_root}); narrow 'path' or 'glob_pattern'"
-            )
-        dirs_visited += len(frontier)
-        results = await asyncio.gather(
-            *(_sftp_scan_dir(sftp, sem, d, r, prefix, glob_pattern, exclusions, cancel) for d, r in frontier)
+        raise TimeoutError(f"remote rg timed out searching {rel_root!r}; narrow directory or glob")
+    if result.exit_code == 127:
+        raise RuntimeError(
+            f"ripgrep ('rg') is not installed on remote host '{target.name}'; install rg to use remote IDE search"
         )
-        frontier = [sd for sub_dirs, _ in results for sd in sub_dirs]
-        batch_files = sorted(sf for _, sub_files in results for sf in sub_files)
-        for start in range(0, len(batch_files), _SFTP_GREP_CONCURRENCY):
-            if time.monotonic() >= deadline:
-                return hits[:cap] if hits else _raise_sftp_timeout(rel_root)
-            chunk = batch_files[start : start + _SFTP_GREP_CONCURRENCY]
-            payloads = await asyncio.gather(*(_sftp_read_one(sftp, sem, rp, cancel) for _, rp in chunk))
-            for (display, _), raw in zip(chunk, payloads, strict=True):
-                if raw is not None:
-                    hits.extend(_match_bytes(display, raw, regex, cap - len(hits)))
-                    if len(hits) >= cap:
-                        return hits[:cap]
-    return hits
-
-
-def _raise_sftp_timeout(rel_root: str) -> list[str]:
-    raise TimeoutError(f"remote SFTP grep timed out ({rel_root}); narrow 'path' or 'glob_pattern'")
+    if result.exit_code not in (0, 1):
+        raise RuntimeError(f"remote rg failed (exit={result.exit_code}): {result.stderr.strip() or 'unknown error'}")
+    prefix = "" if rg_cwd == "." else rg_cwd + "/"
+    return _parse_rg_json_hits(result.stdout, prefix=prefix, cap=cap)
 
 
 async def _remote_grep(
     target: SSHTarget,
     pattern: str,
-    regex: re.Pattern[str],
     glob_pattern: str,
     cap: int,
     root: str,
@@ -307,19 +147,9 @@ async def _remote_grep(
     is_dir = stat.S_ISDIR(mode)
     if not (is_file or is_dir):
         raise ValueError(f"grep target is not a regular file or directory: {root}")
-    if is_dir:
-        rg_hits = await _remote_ripgrep(
-            target, pattern, glob_pattern, cap, rel_root, cancel, case_sensitive=case_sensitive,
-        )
-        if rg_hits is not None:
-            return rg_hits
-        posix_hits = await _remote_posix_grep(
-            target, pattern, glob_pattern, cap, rel_root, cancel, case_sensitive=case_sensitive,
-        )
-        if posix_hits is not None:
-            return posix_hits
-    return await _sftp_grep(
-        sftp, requested.as_posix(), rel_root, regex, glob_pattern, cap, cancel, single_file=is_file,
+    return await _remote_ripgrep(
+        target, pattern, glob_pattern, cap, rel_root, cancel,
+        single_file=is_file, case_sensitive=case_sensitive,
     )
 
 
@@ -336,45 +166,30 @@ def _excluded(path: str, exclusions: tuple[str, ...]) -> bool:
     )
 
 
-def _render(hits: list[str], cap: int) -> str:
-    if len(hits) >= cap:
-        return "\n".join(hits[:cap]) + f"\n... (capped at {cap} matches)"
-    return "\n".join(hits) or "(no matches)"
-
-
-async def _grep_root(target: ExecutionTarget, root: str) -> tuple[str, bool]:
-    if isinstance(target, LocalTarget):
-        if _excluded(target.sandbox.normalize_path(root).as_posix(), (".git",)):
-            raise SandboxViolationError("grep inside .git is forbidden")
-        resolved = target.sandbox.resolve(root, must_exist=True)
-        if not resolved.is_relative_to(target.sandbox.root):
-            raise SandboxViolationError(f"grep root escapes workspace: {root}")
-        root = resolved.relative_to(target.sandbox.root).as_posix()
-        is_file, is_dir = resolved.is_file(), resolved.is_dir()
-    else:
-        st = await target.stat(root)
-        is_file, is_dir = st.is_file, st.is_dir
-    if _excluded(root, (".git",)):
+async def _grep_root(target: LocalTarget, root: str) -> tuple[str, bool]:
+    if _excluded(target.sandbox.normalize_path(root).as_posix(), (".git",)):
         raise SandboxViolationError("grep inside .git is forbidden")
+    resolved = target.sandbox.resolve(root, must_exist=True)
+    if not resolved.is_relative_to(target.sandbox.root):
+        raise SandboxViolationError(f"grep root escapes workspace: {root}")
+    rel = resolved.relative_to(target.sandbox.root).as_posix()
+    if _excluded(rel, (".git",)):
+        raise SandboxViolationError("grep inside .git is forbidden")
+    is_file, is_dir = resolved.is_file(), resolved.is_dir()
     if not (is_file or is_dir):
         raise ValueError(f"grep target is not a regular file or directory: {root}")
-    return root, is_file
+    return rel, is_file
 
 
 async def _ripgrep(
-    target: ExecutionTarget, pattern: str, glob_pattern: str, cap: int, root: str,
+    target: LocalTarget, pattern: str, glob_pattern: str, cap: int, root: str,
     cancel: CancellationToken | None,
     *,
     case_sensitive: bool = True,
 ) -> list[str] | None:
-    # Custom targets do not necessarily enforce the same sandbox/cwd semantics.
-    if not isinstance(target, LocalTarget):
-        return None
     glob_args = _rg_glob_args(glob_pattern)
-    if glob_args is None:
-        return None
     argv = [
-        "rg", "--no-config", "--no-follow", "--no-ignore", "--hidden", "--color=never",
+        "rg", "--no-config", "--no-follow", "--hidden", "--color=never",
         "--no-heading", "--with-filename", "--line-number", "--sort=path", "--path-separator=/",
         "--max-filesize", str(_MAX_FILE_BYTES), "--max-count", str(cap),
         *([] if case_sensitive else ["--ignore-case"]),
@@ -411,28 +226,6 @@ def _local_paths(base: Path, glob_pattern: str, exclusions: tuple[str, ...]) -> 
     return sorted(paths)
 
 
-async def _fallback_paths(
-    target: ExecutionTarget, glob_pattern: str, root: str, cancel: CancellationToken | None, *, single_file: bool,
-) -> AsyncIterator[str]:
-    if single_file:
-        if _matches_glob(PurePosixPath(root).name, glob_pattern):
-            yield root
-        return
-    exclusions = _exclusions(root)
-    if isinstance(target, LocalTarget):
-        for rel in await asyncio.to_thread(_local_paths, target.sandbox.root / root, glob_pattern, exclusions):
-            path = (PurePosixPath(root) / rel).as_posix()
-            resolved = target.sandbox.resolve(path)
-            if resolved == target.sandbox.root / path:
-                yield path
-        return
-    for path in await target.glob(glob_pattern, root=root):
-        candidate = PurePosixPath(path)
-        if _excluded(candidate.relative_to(root).as_posix() if candidate.is_relative_to(root) else path, exclusions):
-            continue
-        yield path
-
-
 def _matches_glob(path: str, pattern: str) -> bool:
     name = PurePosixPath(path).name
     return any(
@@ -442,11 +235,20 @@ def _matches_glob(path: str, pattern: str) -> bool:
 
 
 async def _python_grep(
-    target: ExecutionTarget, regex: re.Pattern[str], glob_pattern: str, cap: int, root: str,
+    target: LocalTarget, regex: re.Pattern[str], glob_pattern: str, cap: int, root: str,
     cancel: CancellationToken | None, *, single_file: bool,
 ) -> list[str]:
     hits: list[str] = []
-    async for path in _fallback_paths(target, glob_pattern, root, cancel, single_file=single_file):
+    if single_file:
+        candidates = [root] if _matches_glob(PurePosixPath(root).name, glob_pattern) else []
+    else:
+        exclusions = _exclusions(root)
+        candidates = [
+            (PurePosixPath(root) / rel).as_posix()
+            for rel in await asyncio.to_thread(_local_paths, target.sandbox.root / root, glob_pattern, exclusions)
+            if target.sandbox.resolve((PurePosixPath(root) / rel).as_posix()) == target.sandbox.root / (PurePosixPath(root) / rel).as_posix()
+        ]
+    for path in candidates:
         if cancel is not None:
             cancel.raise_if_cancelled()
         try:
@@ -456,9 +258,7 @@ async def _python_grep(
             raw = await target.read_bytes(path, max_bytes=_MAX_FILE_BYTES + 1)
         except OSError:
             continue
-        if len(raw) > _MAX_FILE_BYTES or b"\x00" in raw:
-            continue
-        if not raw:
+        if len(raw) > _MAX_FILE_BYTES or b"\x00" in raw or not raw:
             continue
         for number, line in enumerate(raw.decode("utf-8", errors="replace").removesuffix("\n").split("\n"), 1):
             line = line.removesuffix("\r")
@@ -467,31 +267,6 @@ async def _python_grep(
                 if len(hits) >= cap:
                     return hits
     return hits
-
-
-async def grep_target(
-    target: ExecutionTarget, pattern: str, glob_pattern: str = "*", max_matches: int = 100,
-    *, root: str = ".", cancel: CancellationToken | None = None,
-) -> str:
-    if max_matches < 1:
-        raise ValueError("max_matches must be positive")
-    if "\0" in pattern or "\0" in glob_pattern:
-        raise ValueError("grep arguments must not contain NUL")
-    if cancel is not None:
-        cancel.raise_if_cancelled()
-    regex = re.compile(pattern)
-    if isinstance(target, SSHTarget):
-        return _render(
-            await _remote_grep(target, pattern, regex, glob_pattern, max_matches, root, cancel),
-            max_matches,
-        )
-    root, single_file = await _grep_root(target, root)
-    hits = None if single_file else await _ripgrep(target, pattern, glob_pattern, max_matches, root, cancel)
-    if hits is None:
-        hits = await _python_grep(
-            target, regex, glob_pattern, max_matches, root, cancel, single_file=single_file,
-        )
-    return _render(hits, max_matches)
 
 
 async def grep_target_matches(
@@ -505,7 +280,7 @@ async def grep_target_matches(
     root: str = ".",
     cancel: CancellationToken | None = None,
 ) -> list[dict[str, Any]]:
-    """Structured workspace search reusing ripgrep / native SFTP fast paths."""
+    """Structured workspace search for the IDE Global Search panel (strict fail-fast ripgrep on SSH)."""
     if max_matches < 1:
         raise ValueError("max_matches must be positive")
     if "\0" in query or "\0" in include_glob:
@@ -519,9 +294,9 @@ async def grep_target_matches(
 
     if isinstance(target, SSHTarget):
         raw_hits = await _remote_grep(
-            target, pattern, regex, glob_pat, max_matches, root, cancel, case_sensitive=case_sensitive,
+            target, pattern, glob_pat, max_matches, root, cancel, case_sensitive=case_sensitive,
         )
-    else:
+    elif isinstance(target, LocalTarget):
         resolved_root, single_file = await _grep_root(target, root)
         rg_hits = (
             None
@@ -530,12 +305,13 @@ async def grep_target_matches(
                 target, pattern, glob_pat, max_matches, resolved_root, cancel, case_sensitive=case_sensitive,
             )
         )
-        if rg_hits is None:
-            raw_hits = await _python_grep(
-                target, regex, glob_pat, max_matches, resolved_root, cancel, single_file=single_file,
-            )
-        else:
-            raw_hits = rg_hits
+        raw_hits = (
+            await _python_grep(target, regex, glob_pat, max_matches, resolved_root, cancel, single_file=single_file)
+            if rg_hits is None
+            else rg_hits
+        )
+    else:
+        raise TypeError(f"unsupported ExecutionTarget for grep_target_matches: {type(target).__name__}")
 
     matches: list[dict[str, Any]] = []
     for item in raw_hits[:max_matches]:

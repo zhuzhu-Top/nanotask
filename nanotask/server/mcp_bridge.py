@@ -57,8 +57,6 @@ _TARGET_EXEC_TOOL_NAMES = frozenset({
     "delete",
     "move",
     "list_dir",
-    "glob",
-    "grep",
     "exec",
     "process",
 })
@@ -233,7 +231,7 @@ def expected_bridge_tool_names(
         names.append("selfdev_reload")
 
     if scope == "all" or has_remote_hosts:
-        for tname in ("read", "list_dir", "glob", "grep"):
+        for tname in ("read", "list_dir"):
             if tname not in denied:
                 names.append(f"nt_{tname}")
         if not read_only:

@@ -143,18 +143,18 @@ async def test_single_session_cross_device_mac_to_ios_workflow(tmp_path: Path) -
     assert (mac_dir / "hook.js").read_text(encoding="utf-8") == "console.log('from-mac');\n"
     assert (ios_dir / "deployed" / "hook.js").read_text(encoding="utf-8") == "console.log('from-mac');\n"
 
-    # Read-Only mode keeps read/inspect/connect tools and strips write/exec/transfer tools
+    # Read-Only mode uses prompt constraint instead of stripping tools (keeps exec/read/list_dir available)
     ro_harness = coding_harness(
         local_dir,
         provider=ReplayProvider([]),
         read_only=True,
         host_directory=directory,
     )
+    assert "[READ-ONLY MODE]" in ro_harness.system_prompt
     ro_tools = set(ro_harness.engine.tools.names())
-    assert {"host_list", "host_connect", "list_dir", "read"} <= ro_tools
-    assert "process" not in ro_tools
-    assert "write" not in ro_tools
-    assert "host_transfer" not in ro_tools
+    assert {"host_list", "host_connect", "list_dir", "read", "exec"} <= ro_tools
+    assert "grep" not in ro_tools
+    assert "glob" not in ro_tools
 
 
 async def test_hub_wires_multi_device_tools_and_fuzzy_resolution(tmp_path: Path) -> None:
@@ -185,10 +185,10 @@ async def test_hub_wires_multi_device_tools_and_fuzzy_resolution(tmp_path: Path)
         "write",
         "exec",
         "edit",
-        "glob",
-        "grep",
         "host_transfer",
     } <= tools
+    assert "glob" not in tools
+    assert "grep" not in tools
 
     # Test binary file transfer SHA-256 verification via host_transfer on local -> local
     src_bin = tmp_path / "sample.bin"

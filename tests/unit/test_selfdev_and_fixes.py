@@ -100,7 +100,6 @@ async def test_active_worktree_switches_tools_and_cleans_artifact_paths(tmp_path
     edited = await call("apply_patch", patch=f"*** Begin Patch\n*** Add File: {prefix}/new.txt\n+scoped\n*** End Patch")
     assert edited.artifacts[0].path == "new.txt"
     assert "scoped" in (await call("read", path="new.txt")).plain_text()
-    assert (await call("grep", pattern="scoped", root=prefix)).plain_text() == "new.txt:1:scoped"
     assert "new.txt" in (await call("exec", command="git status --short", cwd=prefix)).plain_text()
     assert not (tmp_path / "new.txt").exists()
     read_tool = harness.engine.tools.get("read")

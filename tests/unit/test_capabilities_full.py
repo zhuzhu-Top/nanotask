@@ -85,7 +85,7 @@ async def test_skills_preload_mcp_import_policy_readonly_rename_and_terminal(tmp
             assert "search_skills" in call0.tool_names
             assert "discover_dynamic_tools" in call0.tool_names
 
-            # 5. Read-Only mode strips write & exec tools!
+            # 5. Read-Only mode applies prompt constraint while keeping exec & read available
             res_ro = await hub.handle_command({
                 "type": "cmd.run.start",
                 "payload": {"prompt": "Inspect only", "thread_id": tid, "read_only": True},
@@ -94,9 +94,11 @@ async def test_skills_preload_mcp_import_policy_readonly_rename_and_terminal(tmp
             assert ro_handle is not None
             await ro_handle.wait()
             call1 = provider.calls[1]
+            assert "[READ-ONLY MODE]" in call1.system_prompt
             assert "read" in call1.tool_names
-            assert "write" not in call1.tool_names
-            assert "exec" not in call1.tool_names
+            assert "exec" in call1.tool_names
+            assert "grep" not in call1.tool_names
+            assert "glob" not in call1.tool_names
 
             # 6. Thread rename
             await hub.handle_command({"type": "cmd.thread.rename", "payload": {"thread_id": tid, "title": "RE Investigation"}})

@@ -1,7 +1,7 @@
 """Layer 1: Cross-platform OS & SSH boundary."""
 
 from nanotask.platform.encoding import console_encoding, decode_output, decode_stream_chunk
-from nanotask.platform.grep import grep_target, grep_target_matches
+from nanotask.platform.grep import grep_target_matches
 from nanotask.platform.lock import DirectoryLock, DirectoryLockedError
 from nanotask.platform.paths import (
     AppPaths,
@@ -98,7 +98,6 @@ __all__ = [
     "default_local_shell",
     "format_command",
     "get_ssh_pool",
-    "grep_target",
     "grep_target_matches",
     "is_ssh_endpoint_connected",
     "list_filesystem_roots",

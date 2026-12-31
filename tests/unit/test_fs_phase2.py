@@ -14,7 +14,7 @@ from nanotask.core.protocols import CommandResult
 from nanotask.packs.fs import FsPack, PatchApplyError
 from nanotask.packs.fs.apply import apply_patch
 from nanotask.packs.fs.patch import parse_codex_patch
-from nanotask.platform.grep import grep_target
+from nanotask.platform.grep import grep_target_matches
 from nanotask.platform.sandbox import SandboxViolationError
 from nanotask.platform.target import LocalTarget, SSHTarget
 
@@ -138,16 +138,18 @@ async def test_grep_root_glob_and_cap(tmp_path: Path, monkeypatch: pytest.Monkey
     target = LocalTarget(tmp_path)
     if force_fallback:
         monkeypatch.setattr(target, "exec_command", AsyncMock(side_effect=FileNotFoundError("rg")))
-    assert await grep_target(target, "--look", "*.txt", 2, root="sub") == (
-        "sub/a.txt:2:--look\nsub/a.txt:3:--look again\n... (capped at 2 matches)"
-    )
-    assert await grep_target(target, "git-only", root="sub") == "(no matches)"
-    assert await grep_target(target, "nonexistent", root="sub") == "(no matches)"
+    hits = await grep_target_matches(target, "--look", is_regex=True, case_sensitive=True, include_glob="*.txt", max_matches=2, root="sub")
+    assert [(h["path"], h["line"], h["text"]) for h in hits] == [
+        ("sub/a.txt", 2, "--look"),
+        ("sub/a.txt", 3, "--look again"),
+    ]
+    assert await grep_target_matches(target, "git-only", root="sub") == []
+    assert await grep_target_matches(target, "nonexistent", root="sub") == []
     with pytest.raises(ValueError, match="positive"):
-        await grep_target(target, "a", max_matches=0)
+        await grep_target_matches(target, "a", max_matches=0)
 
 
-async def test_search_tools_accept_path_and_grep_accepts_single_file(tmp_path: Path) -> None:
+async def test_fs_pack_excludes_grep_glob_and_supports_single_file_ide_search(tmp_path: Path) -> None:
     sub = tmp_path / "sub"
     sub.mkdir()
     file = sub / "a.txt"
@@ -156,19 +158,18 @@ async def test_search_tools_accept_path_and_grep_accepts_single_file(tmp_path: P
     git.mkdir()
     (git / "config").write_text("needle", encoding="utf-8")
     target = LocalTarget(tmp_path)
-    assert await grep_target(target, "needle", root=str(file)) == "sub/a.txt:2:needle"
+    assert await grep_target_matches(target, "needle", root=str(file)) == [
+        {"path": "sub/a.txt", "line": 2, "column": 1, "text": "needle"}
+    ]
     with pytest.raises(SandboxViolationError, match=r"\.git"):
-        await grep_target(target, "needle", root=str(git / "config"))
+        await grep_target_matches(target, "needle", root=str(git / "config"))
 
     registrar = _Registrar()
     FsPack(target).register(registrar)  # type: ignore[arg-type]
-    grep = registrar.registry.get("grep")
-    glob = registrar.registry.get("glob")
-    assert grep is not None and glob is not None
-    state = RunState()
-    ctx = ToolContext(state.run_id, 1, "c", CancellationToken(), state)
-    assert (await grep.execute({"pattern": "needle", "root": "missing", "path": "sub/a.txt"}, ctx)).plain_text() == "sub/a.txt:2:needle"
-    assert (await glob.execute({"pattern": "*.txt", "root": "missing", "path": "sub"}, ctx)).plain_text() == "sub/a.txt"
+    assert registrar.registry.get("grep") is None
+    assert registrar.registry.get("glob") is None
+    assert registrar.registry.get("read") is not None
+    assert registrar.registry.get("list_dir") is not None
 
 
 @pytest.mark.parametrize("python_fallback", [pytest.param(False, marks=pytest.mark.integration), True])
@@ -185,8 +186,8 @@ async def test_grep_does_not_search_outside_workspace(
     if python_fallback:
         monkeypatch.setattr(target, "exec_command", AsyncMock(side_effect=FileNotFoundError("rg")))
     with pytest.raises(SandboxViolationError):
-        await grep_target(target, "not in workspace", root="outside-dir")
-    assert await grep_target(target, "not in workspace") == "(no matches)"
+        await grep_target_matches(target, "not in workspace", root="outside-dir")
+    assert await grep_target_matches(target, "not in workspace") == []
 
 
 async def test_ssh_grep_uses_rg_json_fast_path_and_enforces_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -209,7 +210,8 @@ async def test_ssh_grep_uses_rg_json_fast_path_and_enforces_sandbox(monkeypatch:
     })
     ssh = AsyncMock(return_value=CommandResult(0, rg_line + "\n", ""))
     monkeypatch.setattr(target, "_ssh_exec", ssh)
-    assert await grep_target(target, "--grep!", "*.txt", root="sub with space") == "sub with space/a.txt:1:--grep!"
+    hits = await grep_target_matches(target, "--grep!", is_regex=True, case_sensitive=True, include_glob="*.txt", root="sub with space")
+    assert hits == [{"path": "sub with space/a.txt", "line": 1, "column": 1, "text": "--grep!"}]
     assert ssh.await_args is not None
     assert ssh.await_args.args[0] == "sh -s"
     stdin_data = ssh.await_args.kwargs["stdin_data"]
@@ -217,11 +219,11 @@ async def test_ssh_grep_uses_rg_json_fast_path_and_enforces_sandbox(monkeypatch:
     command = shlex.split(stdin_data.decode("utf-8"))
     assert command[:5] == ["cd", "/workspace/sub with space", "&&", "rg", "--json"]
     with pytest.raises(SandboxViolationError):
-        await grep_target(target, "anything", root="../outside")
+        await grep_target_matches(target, "anything", root="../outside")
     with pytest.raises(SandboxViolationError):
-        await grep_target(target, "anything", root=".git/config")
+        await grep_target_matches(target, "anything", root=".git/config")
     with pytest.raises(re.error):
-        await grep_target(target, "[")
+        await grep_target_matches(target, "[", is_regex=True)
     assert ssh.await_count == 1
 
 
@@ -232,28 +234,25 @@ async def test_ssh_grep_is_fail_fast_on_symlink_missing_and_timeout(monkeypatch:
     import asyncssh
 
     target = SSHTarget("test", "/workspace")
-    # 1. Symlink root rejected via SFTP lstat without running remote commands
     sym_sftp = SimpleNamespace(
         lstat=AsyncMock(return_value=SimpleNamespace(permissions=stat_mod.S_IFLNK | 0o777, size=0)),
     )
     monkeypatch.setattr(target, "open_sftp", AsyncMock(return_value=sym_sftp))
     with pytest.raises(SandboxViolationError):
-        await grep_target(target, "needle", root="escape")
+        await grep_target_matches(target, "needle", root="escape")
 
-    # 2. Missing root raises FileNotFoundError via SFTPNoSuchFile
     missing_sftp = SimpleNamespace(lstat=AsyncMock(side_effect=asyncssh.SFTPNoSuchFile("missing")))
     monkeypatch.setattr(target, "open_sftp", AsyncMock(return_value=missing_sftp))
     with pytest.raises(FileNotFoundError):
-        await grep_target(target, "needle", root="does-not-exist")
+        await grep_target_matches(target, "needle", root="does-not-exist")
 
-    # 3. Remote rg timeout propagates TimeoutError
     dir_sftp = SimpleNamespace(
         lstat=AsyncMock(return_value=SimpleNamespace(permissions=stat_mod.S_IFDIR | 0o755, size=0)),
     )
     monkeypatch.setattr(target, "open_sftp", AsyncMock(return_value=dir_sftp))
     monkeypatch.setattr(target, "_ssh_exec", AsyncMock(return_value=CommandResult(-1, "", "", timed_out=True)))
     with pytest.raises(TimeoutError):
-        await grep_target(target, "needle")
+        await grep_target_matches(target, "needle")
 
 
 async def test_ssh_targets_share_endpoint_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -301,9 +300,9 @@ async def test_grep_prunes_noise_unless_explicitly_requested(
         monkeypatch.setattr(target, "exec_command", AsyncMock(side_effect=FileNotFoundError("rg")))
     elif not shutil.which("rg"):
         pytest.skip("ripgrep not installed")
-    assert await grep_target(target, "needle") == "src/hit.txt:1:needle"
-    assert await grep_target(target, "needle", root="node_modules/pkg") == "node_modules/pkg/hit.txt:1:needle"
-    assert await grep_target(target, "needle", root=".nanotask/worktrees/wt") == ".nanotask/worktrees/wt/hit.txt:1:needle"
+    assert [(h["path"], h["line"], h["text"]) for h in await grep_target_matches(target, "needle")] == [("src/hit.txt", 1, "needle")]
+    assert [(h["path"], h["line"], h["text"]) for h in await grep_target_matches(target, "needle", root="node_modules/pkg")] == [("node_modules/pkg/hit.txt", 1, "needle")]
+    assert [(h["path"], h["line"], h["text"]) for h in await grep_target_matches(target, "needle", root=".nanotask/worktrees/wt")] == [(".nanotask/worktrees/wt/hit.txt", 1, "needle")]
 
 
 async def test_ssh_patch_preflight_rejects_symlink_without_writes(monkeypatch: pytest.MonkeyPatch) -> None:

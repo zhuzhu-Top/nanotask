@@ -17,7 +17,6 @@ from nanotask.core import (
 )
 from nanotask.packs.fs.apply import apply_patch
 from nanotask.packs.fs.patch import unified_diff
-from nanotask.platform.grep import grep_target
 from nanotask.platform.target import active_worktree_target, workspace_path
 
 
@@ -66,18 +65,6 @@ class FsPack:
                 f"{'d' if e.is_dir else 'f'} {e.size:>8d} {e.path}" for e in entries
             ) or "(empty directory)"
 
-        @tool(name="glob", description="Find files matching a glob pattern inside the workspace; path overrides root.", read_only=True, idempotent=True)
-        async def glob_files(pattern: str, root: str = ".", host: str = "", path: str = "", ctx: ToolContext | None = None) -> str:
-            matches = await self._target(host, ctx).glob(pattern, root=path or root)
-            return "\n".join(matches[:500]) or "(no matches)"
-
-        @tool(name="grep", description="Search a regex in a file or directory inside the workspace; path overrides root.", read_only=True, idempotent=True)
-        async def grep_files(
-            pattern: str, glob_pattern: str = "*", max_matches: int = 100, root: str = ".",
-            host: str = "", path: str = "", ctx: ToolContext | None = None,
-        ) -> str:
-            return await grep_target(self._target(host, ctx), pattern, glob_pattern, max_matches, root=path or root, cancel=ctx.cancel if ctx else None)
-
         @tool(name="view_image", description="View a PNG, JPEG, GIF, or WebP file up to 10 MiB, optionally on a configured host.", read_only=True)
         async def view_image(path: str, host: str = "", ctx: ToolContext | None = None) -> ToolResult:
             formats = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".gif": "gif", ".webp": "webp"}
@@ -114,8 +101,6 @@ class FsPack:
         registrar.add_tool(view_image)
         registrar.add_tool(read_file)
         registrar.add_tool(list_dir)
-        registrar.add_tool(glob_files)
-        registrar.add_tool(grep_files)
 
     def _register_write_tools(self, registrar: PackRegistrar) -> None:
         @tool(name="write", description="Create or overwrite a UTF-8 text file in the workspace.")

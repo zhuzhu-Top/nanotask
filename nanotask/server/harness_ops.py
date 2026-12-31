@@ -27,7 +27,7 @@ def advertised_acp_tools(hub: ControlPlaneHub, workspace: str, *, read_only: boo
     is_git = (resolved / ".git").exists() or any((p / ".git").exists() for p in resolved.parents)
     return expected_bridge_tool_names(
         scope=acp.mcp_tool_scope,
-        read_only=read_only,
+        read_only=False,
         has_remote_hosts=len(hub.hosts.list_hosts()) > 1,
         is_git_repo=is_git,
         self_dev_enabled=pol.self_dev_enabled,
@@ -52,8 +52,6 @@ def build_acp_mcp_servers(
             "--scope",
             acp.mcp_tool_scope,
         ]
-        if read_only:
-            args.append("--read-only")
         if isinstance(hub.harness.store, SQLiteStore) and hub.harness.store.path != ":memory:":
             args.extend(["--db", hub.harness.store.path])
         if hub._hub_url:

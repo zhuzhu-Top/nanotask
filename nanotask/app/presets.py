@@ -89,15 +89,20 @@ def _build_coding_system_prompt(
     preloaded_skill_bodies: Sequence[tuple[str, str]],
 ) -> str:
     mode_note = (
-        " You are in READ-ONLY mode: inspect, analyze, and plan only; do not attempt mutations."
+        "\n[READ-ONLY MODE]\n"
+        "Inspect, search, and analyze only. Do NOT create, modify, move, or delete any local or remote files, "
+        "do NOT run mutating shell commands (such as rm, mv, sed -i, redirects, git commit/reset/checkout), "
+        "and do NOT transfer or mutate state."
         if read_only
         else ""
     )
     sys_parts = [
         f"You are a software engineering and research agent. Your default workspace is '{exec_target.name}' "
-        f"at '{exec_target.workspace}'. Read before editing, prefer surgical patches, and verify changes.{mode_note}\n"
-        "Work efficiently to minimize unnecessary round-trips: batch independent read-only calls (`read`, `grep`, "
-        "`list_dir`) in parallel in one turn, combine cohesive remote SSH checks into one `exec`, pass explicit "
+        f"at '{exec_target.workspace}'. Read before editing, prefer surgical patches, and verify changes.\n"
+        "Work efficiently to minimize unnecessary round-trips: batch independent read-only calls (`read`, "
+        "`list_dir`, `view_image`) in parallel in one turn; for both local and remote code/file searches, use "
+        "`exec` directly with the best tool available on that target (e.g., `git grep`, `rg`, `grep`, `find`), "
+        "combine cohesive remote SSH checks into one `exec`, pass explicit "
         "`timeout` (up to `600`) to `exec` for test suites/builds instead of the `60s` default, and pass all "
         "edited file paths together in a single `read_lints(paths=[...])` call rather than one file at a time.\n"
         "For broad multi-module investigation, cross-device checks, or independent reviews, delegate parallel "
@@ -108,7 +113,7 @@ def _build_coding_system_prompt(
         "with evidence and ruled-out dead ends, and keep `fold_completed_phase=False` while context occupancy on the "
         "meter is low (< 40%) so rich recent context and KV prompt cache stay intact; set `fold_completed_phase=True` "
         "only when occupancy grows high or a long phase left bulky obsolete outputs (archived logs remain searchable "
-        "via `search_run_archive`)."
+        f"via `search_run_archive`).{mode_note}"
     ]
     if host_directory is not None:
         host_lines = []
@@ -369,7 +374,7 @@ def coding_harness(
         .with_provider(provider)
         .with_store(store)
         .with_system_prompt(system_prompt)
-        .with_pack(FsPack(exec_target, read_only=read_only, target_resolver=target_resolver))
+        .with_pack(FsPack(exec_target, read_only=False, target_resolver=target_resolver))
         .with_pack(WebPack())
         .with_pack(
             ContextPack(
@@ -391,12 +396,11 @@ def coding_harness(
     )
     if _has_git_context(exec_target):
         builder.with_pack(GitIsoPack(exec_target))
-    if not read_only:
-        builder.with_pack(shell_pack)
+    builder.with_pack(shell_pack)
     builder.with_pack(
         SelfDevPack(
             exec_target,
-            read_only=read_only,
+            read_only=False,
             store=store,
             manager=selfdev_manager,
             self_dev_enabled=self_dev_enabled,
@@ -404,7 +408,7 @@ def coding_harness(
         )
     )
     if host_directory is not None:
-        builder.with_pack(RemoteHostsPack(host_directory, read_only=read_only))
+        builder.with_pack(RemoteHostsPack(host_directory, read_only=False))
     merged_skill_paths = list(skill_paths)
     if isinstance(exec_target, LocalTarget):
         for local_sd in discover_workspace_skill_dirs(exec_target.workspace):
@@ -415,7 +419,7 @@ def coding_harness(
     if mcp_gateway is not None:
         builder.with_pack(MCPPack(mcp_gateway))
 
-    if enable_subagents and not read_only:
+    if enable_subagents:
         builder.with_pack(
             _make_subagent_pack(
                 exec_target=exec_target,

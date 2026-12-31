@@ -49,8 +49,6 @@ _NANOTASK_MCP_CANONICAL: dict[str, str] = {
     "nt_write": "write",
     "nt_apply_patch": "apply_patch",
     "nt_exec": "exec",
-    "nt_grep": "grep",
-    "nt_glob": "glob",
     "nt_list_dir": "list_dir",
     "nt_move": "move",
     "nt_delete": "delete",

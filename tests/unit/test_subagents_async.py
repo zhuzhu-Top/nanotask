@@ -337,10 +337,10 @@ async def test_audit_fixes_isolated_cache_key_bounded_child_turns_scope_validati
             seen_cache_keys.append((is_child, kwargs.get("cache_key")))
             if is_child:
                 self.child_turn += 1
-                # Vary arguments so AntiThrashHook doesn't stop at 4 repeats, testing the 20-turn cap directly!
+                # Vary arguments so AntiThrashHook doesn't stop at 4 repeats, testing the 24-turn cap directly!
                 return ProviderResponse(
                     text="",
-                    tool_calls=(ToolCall(id=f"loop_{self.child_turn}", name="glob", arguments={"pattern": f"*.py{self.child_turn}"}),),
+                    tool_calls=(ToolCall(id=f"loop_{self.child_turn}", name="read", arguments={"path": "f.txt", "offset": self.child_turn}),),
                 )
             if not self.root_done:
                 self.root_done = True
@@ -356,6 +356,7 @@ async def test_audit_fixes_isolated_cache_key_bounded_child_turns_scope_validati
                 )
             return ProviderResponse(text="done")
 
+    (tmp_path / "f.txt").write_text("line1\n", encoding="utf-8")
     probe = _CacheKeyProbe()
     harness = coding_harness(
         tmp_path,
@@ -404,9 +405,10 @@ async def test_subagent_graceful_wrapup_and_partial_findings_recovery(tmp_path: 
             if not tools:
                 return ProviderResponse(text="graceful final synthesis on turn 4")
             return ProviderResponse(tool_calls=(
-                ToolCall(id=f"g_{self.child_turn}", name="glob", arguments={"pattern": f"*.x{self.child_turn}"}),
+                ToolCall(id=f"g_{self.child_turn}", name="read", arguments={"path": "f.txt", "offset": self.child_turn}),
             ))
 
+    (tmp_path / "f.txt").write_text("line1\n", encoding="utf-8")
     h1 = coding_harness(tmp_path, provider=_WrapUpProvider())
     res1 = await h1.run("delegate wrapup", run_id="r_wrap", thread_id="th_wrap")
     assert res1.status.value == "completed"
@@ -441,7 +443,7 @@ async def test_subagent_graceful_wrapup_and_partial_findings_recovery(tmp_path: 
                 ))
             # Stubbornly emit a tool call even on turn 2 -> hits turn budget exceeded on turn 3
             return ProviderResponse(tool_calls=(
-                ToolCall(id="g_stubborn", name="glob", arguments={"pattern": "*.c"}),
+                ToolCall(id="g_stubborn", name="list_dir", arguments={"path": "."}),
             ))
 
     h2 = coding_harness(tmp_path, provider=_FailingChildProvider())

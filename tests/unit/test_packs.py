@@ -78,7 +78,7 @@ async def test_fs_pack_crud_and_apply_patch(tmp_path: Path) -> None:
     provider = ReplayProvider([
         ProviderResponse(tool_calls=(ToolCall("c1", "write", {"path": "a.py", "content": "x = 1\ny = 2\nz = 3\n"}),)),
         ProviderResponse(tool_calls=(ToolCall("c2", "apply_patch", {"patch": "*** Begin Patch\n*** Update File: a.py\n@@\n x = 1\n-y = 2\n+y = 20\n z = 3\n*** End Patch"}),)),
-        ProviderResponse(tool_calls=(ToolCall("c3", "grep", {"pattern": "y = 20"}),)),
+        ProviderResponse(tool_calls=(ToolCall("c3", "read", {"path": "a.py"}),)),
         ProviderResponse(text="all patched"),
     ])
     engine = RunEngine(provider=provider, tools=reg.tools, store=InMemoryStore(), hooks=reg.hooks)

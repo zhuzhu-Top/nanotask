@@ -521,20 +521,19 @@ async def test_target_glob_skips_symlinks(tmp_path: Path, monkeypatch: pytest.Mo
     shell_exec.assert_not_awaited()
 
 
-async def test_remote_grep_rg_json_fast_path_and_sftp_fallback(
+async def test_remote_grep_rg_json_and_fail_fast_when_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from nanotask.platform.grep import grep_target
+    from nanotask.platform.grep import grep_target_matches
 
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "app.py").write_text("alpha\nneedle = 42\nomega\n", encoding="utf-8")
-    (tmp_path / "src" / "bin.dat").write_bytes(b"\x00needle\x01")
 
     ssh = SSHTarget("test", "/workspace")
     fake_sftp = _LocalBackedSFTP(tmp_path)
     monkeypatch.setattr(ssh, "_sftp", AsyncMock(return_value=fake_sftp))
 
-    # 1. Fast path: remote rg --json succeeds
+    # 1. Remote IDE search uses rg --json directly
     rg_event = json.dumps({
         "type": "match",
         "data": {
@@ -545,38 +544,21 @@ async def test_remote_grep_rg_json_fast_path_and_sftp_fallback(
     })
     rg_exec = AsyncMock(return_value=CommandResult(0, rg_event + "\n", ""))
     monkeypatch.setattr(ssh, "exec_command", rg_exec)
-    out_rg = await grep_target(ssh, "needle", "*.py")
-    assert out_rg == "src/app.py:2:needle = 42"
+    hits = await grep_target_matches(ssh, "needle", include_glob="*.py", case_sensitive=True)
+    assert hits == [{"path": "src/app.py", "line": 2, "column": 1, "text": "needle = 42"}]
     assert rg_exec.call_args.args[0][0] == "rg"
     assert "--json" in rg_exec.call_args.args[0]
+    assert "--no-ignore" not in rg_exec.call_args.args[0]
 
-    # 2. Fallback path: remote host has neither rg nor posix grep -> pure SFTP streaming search
-    no_rg = AsyncMock(return_value=CommandResult(127, "", "rg: not found"))
-    monkeypatch.setattr(ssh, "exec_command", no_rg)
-    out_sftp = await grep_target(ssh, "needle", "*.py")
-    assert out_sftp == "src/app.py:2:needle = 42"
-    # Binary files with NUL bytes are skipped even under '*'
-    assert "bin.dat" not in await grep_target(ssh, "needle", "*")
+    # 2. Missing rg fails fast with an explicit error (no silent fallback to grep/SFTP)
+    monkeypatch.setattr(ssh, "exec_command", AsyncMock(return_value=CommandResult(127, "", "rg: not found")))
+    with pytest.raises(RuntimeError, match="ripgrep \\('rg'\\) is not installed"):
+        await grep_target_matches(ssh, "needle", include_glob="*.py")
 
-    # 3. POSIX grep fast path when rg is missing
-    async def rg_missing_then_grep(cmd: object, **_kwargs: object) -> CommandResult:
-        if isinstance(cmd, list) and cmd[0] == "rg":
-            return CommandResult(127, "", "rg: not found")
-        assert isinstance(cmd, str) and "grep" in cmd
-        return CommandResult(0, "./src/app.py:2:needle = 42\n", "")
-
-    monkeypatch.setattr(ssh, "exec_command", rg_missing_then_grep)
-    assert await grep_target(ssh, "needle", "*.py") == "src/app.py:2:needle = 42"
-
-    # 4. Timeout on remote grep raises TimeoutError instead of falling through to unbounded SFTP crawl
-    async def rg_missing_then_timeout(cmd: object, **_kwargs: object) -> CommandResult:
-        if isinstance(cmd, list) and cmd[0] == "rg":
-            return CommandResult(127, "", "rg: not found")
-        return CommandResult(-1, "", "timed out", timed_out=True)
-
-    monkeypatch.setattr(ssh, "exec_command", rg_missing_then_timeout)
-    with pytest.raises(TimeoutError, match="narrow 'path'"):
-        await grep_target(ssh, "needle", "*.py")
+    # 3. Timeout on remote rg raises TimeoutError directly
+    monkeypatch.setattr(ssh, "exec_command", AsyncMock(return_value=CommandResult(-1, "", "timed out", timed_out=True)))
+    with pytest.raises(TimeoutError, match="remote rg timed out"):
+        await grep_target_matches(ssh, "needle", include_glob="*.py")
 
 
 def _pid_is_alive(pid: int) -> bool:
