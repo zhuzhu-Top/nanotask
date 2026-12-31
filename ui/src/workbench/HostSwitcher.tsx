@@ -17,6 +17,7 @@ import type { HostView } from "../generated/protocol";
 import { t } from "../i18n";
 
 export interface UpsertSSHHostPayload {
+  previous_id?: string;
   id?: string;
   host: string;
   workspace?: string;
@@ -58,6 +59,7 @@ export function HostSwitcher({
   const [newIdentity, setNewIdentity] = useState("");
 
   const [editingHost, setEditingHost] = useState<string | null>(null);
+  const [editAlias, setEditAlias] = useState("");
   const [editHostAddr, setEditHostAddr] = useState("");
   const [editPort, setEditPort] = useState("");
   const [editIdentity, setEditIdentity] = useState("");
@@ -68,6 +70,8 @@ export function HostSwitcher({
   const startEdit = (h: HostView) => {
     setAddingSSH(false);
     setEditingHost(h.id);
+    const strippedId = h.id.replace(/^ssh:\/\//, "");
+    setEditAlias(strippedId === h.host ? "" : strippedId);
     setEditHostAddr(h.host);
     setEditPort(h.port ? String(h.port) : "");
     setEditIdentity(h.identity_file || "");
@@ -218,6 +222,11 @@ export function HostSwitcher({
                       </span>
                     )}
                   </div>
+                  {isSSH && (h.id !== `ssh://${h.host}` || h.port) && (
+                    <div className="truncate font-mono text-[10px] text-ink-secondary">
+                      {h.host}{h.port ? `:${h.port}` : ""}
+                    </div>
+                  )}
                   <div className="truncate font-mono text-[11px] text-ink-muted">{h.workspace}</div>
                   {isSSH && h.os_info && <div className="truncate font-mono text-[10px] text-ok">{h.os_info}</div>}
                 </div>
@@ -266,19 +275,34 @@ export function HostSwitcher({
                 {isSSH && (
                   <>
                     <div className="grid grid-cols-3 gap-1.5">
-                      <input
-                        value={editHostAddr}
-                        onChange={(e) => setEditHostAddr(e.target.value)}
-                        placeholder={t("user@host or alias")}
-                        className="col-span-2 rounded-lg border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
-                      />
-                      <input
-                        value={editPort}
-                        onChange={(e) => setEditPort(e.target.value)}
-                        placeholder={t("Port 22")}
-                        className="rounded-lg border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
-                      />
+                      <label className="col-span-2 space-y-0.5">
+                        <span className="text-[10px] text-ink-muted">{t("SSH Host / IP")}</span>
+                        <input
+                          value={editHostAddr}
+                          onChange={(e) => setEditHostAddr(e.target.value)}
+                          placeholder={t("user@host or alias")}
+                          className="w-full rounded-lg border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="text-[10px] text-ink-muted">{t("Port")}</span>
+                        <input
+                          value={editPort}
+                          onChange={(e) => setEditPort(e.target.value)}
+                          placeholder={t("Port 22")}
+                          className="w-full rounded-lg border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
+                        />
+                      </label>
                     </div>
+                    <label className="block space-y-0.5">
+                      <span className="text-[10px] text-ink-muted">{t("Alias (optional, blank follows host)")}</span>
+                      <input
+                        value={editAlias}
+                        onChange={(e) => setEditAlias(e.target.value)}
+                        placeholder={t("Alias (optional)")}
+                        className="w-full rounded-lg border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
+                      />
+                    </label>
                     <input
                       type="password"
                       value={editPassword}
@@ -339,7 +363,8 @@ export function HostSwitcher({
                       onClick={() => {
                         if (isSSH) {
                           onUpsertSSHHost({
-                            id: h.id,
+                            previous_id: h.id,
+                            id: editAlias.trim() || undefined,
                             host: editHostAddr.trim() || h.host,
                             port: editPort.trim() ? Number(editPort.trim()) : null,
                             workspace: pathDraft.trim() || "/",

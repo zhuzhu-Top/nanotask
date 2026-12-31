@@ -326,7 +326,7 @@ export function WorkbenchLayout({
             selfDevEnabled={snapshot.settings.policy.self_dev_enabled} isSupervised={isSupervised}
             reloadingSelf={reloadingSelf} isDarkTheme={isDarkTheme} quickControls={quickControls("below")}
             onOpenMobileDrawer={() => setMobileLeftDrawer(true)} onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}
-            onFocusDevices={() => setSidebarView("sessions")} onSelectPanel={setActivePanel}
+            onFocusDevices={() => { setSidebarOpen(true); setSidebarView("sessions"); }} onSelectPanel={setActivePanel}
             onToggleTerminal={toggleBottomDock} onToggleLayoutMode={toggleLayoutMode}
             onOpenPalette={() => setPaletteMode("commands")} onOpenSettings={() => setSettingsOpen(true)}
             onReloadSelf={() => void reloadSelf()} onToggleTheme={onToggleTheme}

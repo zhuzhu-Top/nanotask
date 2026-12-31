@@ -19,6 +19,7 @@ function indexCalls(calls: RunView["tool_calls"]) {
 
 interface Props {
   run: RunView;
+  token?: string;
   isActiveRunning: boolean;
   modelName: string;
   elapsedSec: number;
@@ -36,6 +37,7 @@ interface Props {
 
 export function RunCard({
   run,
+  token = "",
   isActiveRunning,
   modelName,
   elapsedSec,
@@ -112,6 +114,8 @@ export function RunCard({
                     isError={entry.is_error}
                     turn={entry.turn}
                     seq={entry.seq}
+                    hostId={run.host_id}
+                    token={token}
                     onOpenFile={onOpenFile && ((path, host) => onOpenFile(path, host || run.host_id))}
                   />
                 ))}
@@ -132,6 +136,8 @@ export function RunCard({
               isError={entry.is_error}
               turn={entry.turn}
               seq={entry.seq}
+              hostId={run.host_id}
+              token={token}
               onOpenFile={onOpenFile && ((path, host) => onOpenFile(path, host || run.host_id))}
             />
           );

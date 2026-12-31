@@ -109,4 +109,12 @@ describe("Markdown file preview & Monaco EditorGroupView", () => {
     expect(await screen.findByText(visible)).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Markdown view" })).not.toBeInTheDocument();
   });
+
+  it("renders inline zoomable image preview for workspace image files", async () => {
+    openFile("shots/page.png", "", { is_binary: true, is_image: true, mime_type: "image/png", size: 2048 });
+    expect(await screen.findByAltText("shots/page.png")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Fit" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "100%" })).toBeInTheDocument();
+    expect(screen.queryByText(/Binary file/i)).not.toBeInTheDocument();
+  });
 });

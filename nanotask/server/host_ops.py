@@ -143,18 +143,32 @@ def build_ssh_host_config(hosts: HostRegistry, p: dict[str, Any]) -> HostConfig:
     raw_host = str(p.get("host", "")).strip()
     if not raw_host:
         raise ValueError("SSH host (e.g. root@192.168.1.10 or ~/.ssh/config alias) is required")
+
+    previous_id = str(p.get("previous_id") or "").strip()
+    previous_cfg: HostConfig | None = None
+    if previous_id:
+        try:
+            previous_cfg = hosts.get_config(previous_id)
+        except KeyError:
+            previous_cfg = None
+
     raw_id = str(p.get("id") or p.get("host_id") or "").strip()
-    host_id = raw_id if raw_id else f"ssh://{raw_host}"
+    if not raw_id and previous_cfg is not None and previous_cfg.id != f"ssh://{previous_cfg.host}":
+        # Preserve custom alias ID if user edited host IP without clearing alias.
+        host_id = previous_cfg.id
+    else:
+        host_id = raw_id if raw_id else f"ssh://{raw_host}"
     if host_id == "local":
         raise ValueError("cannot overwrite built-in 'local' host with SSH config")
     if not host_id.startswith("ssh://"):
         host_id = f"ssh://{host_id}"
 
-    existing: HostConfig | None = None
-    try:
-        existing = hosts.get_config(host_id)
-    except KeyError:
-        existing = None
+    existing: HostConfig | None = previous_cfg
+    if existing is None:
+        try:
+            existing = hosts.get_config(host_id)
+        except KeyError:
+            existing = None
 
     workspace = str(p.get("workspace") or (existing.workspace if existing else "/")).strip() or "/"
     if not workspace.startswith("/"):
@@ -244,18 +258,29 @@ async def handle_host_command(hub: ControlPlaneHub, kind: str, p: dict[str, Any]
         await hub._broadcast_snapshot()
         return {"ok": True, "host_id": host_id, "workspace": workspace}
     if kind == "cmd.host.upsert":
+        previous_id = str(p.get("previous_id") or "").strip()
         cfg = build_ssh_host_config(hub.hosts, p)
         host_id = cfg.id
         hub._hidden_hosts.discard(host_id)
+        if previous_id and previous_id != "local" and previous_id != host_id:
+            await hub.hosts.remove(previous_id)
+            hub._hidden_hosts.add(previous_id)
+            hub._host_probe_state.pop(previous_id, None)
+            for thread in hub.projection.snapshot.threads.values():
+                if thread.host_id == previous_id:
+                    thread.host_id = host_id
+                    await hub._persist_thread_workspace(thread)
         hub.hosts.register(cfg)
         hub._host_harnesses.clear()
         await hub._persist_hosts_state()
         if p.get("auto_test", True):
             res = await hub._test_host(host_id)
-            if res.get("ok") and p.get("select", True):
+            if res.get("ok") and (p.get("select", True) or hub.projection.snapshot.active_host_id == previous_id):
                 hub.projection.set_active_host(host_id)
                 await hub._broadcast_snapshot()
             return res
+        if hub.projection.snapshot.active_host_id == previous_id and previous_id != host_id:
+            hub.projection.set_active_host(host_id)
         hub.projection.set_hosts(hub._host_views())
         await hub._broadcast_snapshot()
         return {"ok": True, "host_id": host_id}

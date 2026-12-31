@@ -2,9 +2,10 @@ import { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle, ArrowRightLeft, Bot, CheckCircle2, ChevronDown, ChevronRight,
   Clock, Copy, ExternalLink, FileDiff, FileOutput, FilePlus, FileText, FolderOpen, ListChecks,
-  Search, Terminal, Trash2, Wrench,
+  Maximize2, Search, Terminal, Trash2, Wrench, X,
 } from "lucide-react";
 import { ensureLanguageLoaded, highlightCodeSync } from "../theme/highlighter";
+import { apiUrl } from "../transport/apiClient";
 import { basename, describeTool, fileLanguage, type DiffLine, type TerminalResult, type ToolDisplay } from "./toolDisplay";
 import { t } from "../i18n";
 
@@ -17,6 +18,8 @@ interface Props {
   isError: boolean;
   turn: number;
   seq: number;
+  hostId?: string;
+  token?: string;
   onOpenFile?: (path: string, host?: string) => void;
 }
 
@@ -142,15 +145,22 @@ export function LiveToolCard({ display, startedAt }: { display: ToolDisplay; sta
   );
 }
 
-export function ToolCallCard({ toolName, argumentsObj, output, preview, durationMs, isError, turn, seq, onOpenFile }: Props) {
+export function ToolCallCard({ toolName, argumentsObj, output, preview, durationMs, isError, turn, seq, hostId, token, onOpenFile }: Props) {
   const [expanded, setExpanded] = useState(isError);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [imageDims, setImageDims] = useState<{ w: number; h: number } | null>(null);
+  const [imageFailed, setImageFailed] = useState(false);
   const fullOutput = output || preview;
   const display = useMemo(() => describeTool(toolName, argumentsObj, fullOutput, isError), [toolName, argumentsObj, fullOutput, isError]);
   const Icon = ICONS[display.kind];
   const path = display.path;
+  const imageHost = display.host || hostId || "local";
+  const imageSrc = toolName === "view_image" && !isError && path
+    ? apiUrl(`/api/workspace/raw?host_id=${encodeURIComponent(imageHost)}&path=${encodeURIComponent(path)}${token ? `&token=${encodeURIComponent(token)}` : ""}`)
+    : "";
   const snippet = preview.replace(/\s+/g, " ").slice(0, 90);
-  const showPreview = !expanded && snippet && (display.kind === "read" || display.kind === "other");
-  const specialized = Boolean(display.code || display.diff || display.terminal || display.rows);
+  const showPreview = !expanded && !imageSrc && snippet && (display.kind === "read" || display.kind === "other");
+  const specialized = Boolean(display.code || display.diff || display.terminal || display.rows || imageSrc);
   const args = expanded ? JSON.stringify(argumentsObj, null, 2) : "";
   return (
     <div className={`min-w-0 overflow-hidden rounded-xl border text-sm ${isError ? "border-bad/45 bg-bad/5" : "border-line bg-surface"}`}>
@@ -179,6 +189,57 @@ export function ToolCallCard({ toolName, argumentsObj, output, preview, duration
           </button>
         )}
       </div>
+      {imageSrc && !imageFailed && (
+        <div className="border-t border-line bg-codebg/70 px-3 py-2.5">
+          <div className="group relative inline-block max-w-full overflow-hidden rounded-lg border border-line bg-canvas">
+            <button
+              type="button"
+              aria-label={t("Preview {path}", { path: path ?? "" })}
+              onClick={() => setLightboxOpen(true)}
+              className="block cursor-zoom-in"
+            >
+              <img
+                src={imageSrc}
+                alt={path}
+                onLoad={(e) => setImageDims({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+                onError={() => setImageFailed(true)}
+                className="max-h-52 max-w-full object-contain"
+              />
+            </button>
+            <button
+              type="button"
+              title={t("Full preview")}
+              onClick={() => setLightboxOpen(true)}
+              className="absolute right-1.5 top-1.5 rounded-md bg-black/70 p-1 text-white opacity-0 transition group-hover:opacity-100"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-ink-muted">
+            <span className="truncate">{path}</span>
+            {imageDims && <span>{imageDims.w} × {imageDims.h}</span>}
+          </div>
+        </div>
+      )}
+      {lightboxOpen && imageSrc && (
+        <div
+          onClick={() => setLightboxOpen(false)}
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-black/85 p-6"
+        >
+          <div className="flex w-full max-w-5xl items-center justify-between text-xs text-white/80">
+            <span className="truncate font-mono">{path}{imageDims ? ` (${imageDims.w} × ${imageDims.h})` : ""}</span>
+            <button type="button" onClick={() => setLightboxOpen(false)} className="rounded-lg bg-surface p-2 text-ink hover:bg-surface-hover">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <img
+            src={imageSrc}
+            alt={path}
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[85vh] max-w-[92vw] rounded-xl border border-line-strong object-contain"
+          />
+        </div>
+      )}
       {expanded && (
         <div className="space-y-3 border-t border-line px-4 py-3">
           {display.code && <>

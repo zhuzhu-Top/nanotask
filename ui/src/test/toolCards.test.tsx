@@ -190,3 +190,24 @@ it("can cancel a queued subagent and displays its cancellation reason", () => {
   expect(screen.queryByTitle("Stop this subagent")).not.toBeInTheDocument();
   expect(screen.getByText("Cancelled before admission")).toBeInTheDocument();
 });
+
+it("renders inline image thumbnail and lightbox for view_image tool calls", () => {
+  render(
+    <ToolCallCard
+      {...defaults}
+      toolName="view_image"
+      argumentsObj={{ path: "shots/ui.png", host: "android" }}
+      output="Image shots/ui.png on ssh://android (1024 bytes)"
+      preview="Image shots/ui.png on ssh://android (1024 bytes)"
+      hostId="local"
+      token="tok123"
+    />
+  );
+  const img = screen.getByAltText("shots/ui.png") as HTMLImageElement;
+  expect(img.src).toContain("/api/workspace/raw");
+  expect(img.src).toContain("host_id=ssh%3A%2F%2Fandroid");
+  expect(img.src).toContain("path=shots%2Fui.png");
+  expect(img.src).toContain("token=tok123");
+  fireEvent.click(screen.getByRole("button", { name: "Preview shots/ui.png" }));
+  expect(screen.getAllByAltText("shots/ui.png")).toHaveLength(2);
+});

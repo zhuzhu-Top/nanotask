@@ -67,7 +67,19 @@ _EXT_TO_LANG: dict[str, str] = {
     ".patch": "diff",
 }
 
+_IMAGE_EXT_TO_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".bmp": "image/bmp",
+    ".ico": "image/x-icon",
+}
+
 _MAX_FILE_BYTES = 512_000
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 
 def register_workspace_routes(app: web.Application, hub: ControlPlaneHub) -> None:
@@ -75,6 +87,7 @@ def register_workspace_routes(app: web.Application, hub: ControlPlaneHub) -> Non
         web.get("/api/workspace/tree", _make_tree_handler(hub)),
         web.get("/api/workspace/search", _make_search_handler(hub)),
         web.get("/api/workspace/file", _make_read_file_handler(hub)),
+        web.get("/api/workspace/raw", _make_raw_file_handler(hub)),
         web.post("/api/workspace/file", _make_write_file_handler(hub)),
         web.post("/api/workspace/upload", _make_upload_handler(hub)),
         web.get("/api/workspace/uploads/{upload_id}", _make_get_upload_handler(hub)),
@@ -228,6 +241,20 @@ def _make_read_file_handler(hub: ControlPlaneHub) -> Any:
             resolved_path, st = await _resolve_existing_file(target, path)
             if not st.exists or not st.is_file:
                 return web.json_response({"error": f"file not found: {path}"}, status=404)
+            suffix = Path(resolved_path.replace("\\", "/")).suffix.lower()
+            image_mime = _IMAGE_EXT_TO_MIME.get(suffix, "")
+            if image_mime:
+                return web.json_response({
+                    "host_id": host_id,
+                    "path": resolved_path.replace("\\", "/"),
+                    "size": st.size,
+                    "truncated": False,
+                    "is_binary": True,
+                    "is_image": True,
+                    "mime_type": image_mime,
+                    "language": "image",
+                    "content": "",
+                })
             raw = await target.read_bytes(resolved_path, max_bytes=_MAX_FILE_BYTES + 1)
         except SandboxViolationError as exc:
             return web.json_response({"error": str(exc)}, status=403)
@@ -244,11 +271,40 @@ def _make_read_file_handler(hub: ControlPlaneHub) -> Any:
             "size": st.size,
             "truncated": truncated,
             "is_binary": is_binary,
+            "is_image": False,
+            "mime_type": "",
             "language": _infer_language(resolved_path),
             "content": content,
         })
 
     return read_file
+
+
+def _make_raw_file_handler(hub: ControlPlaneHub) -> Any:
+    async def raw_file(request: web.Request) -> web.StreamResponse:
+        host_id = request.query.get("host_id", "").strip() or hub.projection.snapshot.active_host_id or "local"
+        path = request.query.get("path", "").strip()
+        if not path:
+            return web.json_response({"error": "path is required"}, status=400)
+        try:
+            target = _get_target(hub, host_id)
+            resolved_path, st = await _resolve_existing_file(target, path)
+            if not st.exists or not st.is_file:
+                return web.json_response({"error": f"file not found: {path}"}, status=404)
+            suffix = Path(resolved_path.replace("\\", "/")).suffix.lower()
+            mime = _IMAGE_EXT_TO_MIME.get(suffix)
+            if mime is None:
+                return web.json_response({"error": f"unsupported image format: {suffix or 'unknown'}"}, status=415)
+            raw = await target.read_bytes(resolved_path, max_bytes=_MAX_IMAGE_BYTES + 1)
+            if len(raw) > _MAX_IMAGE_BYTES:
+                return web.json_response({"error": "image exceeds 10 MiB preview limit"}, status=413)
+        except SandboxViolationError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except (KeyError, FileNotFoundError, OSError) as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.Response(body=raw, content_type=mime, headers={"Cache-Control": "no-store"})
+
+    return raw_file
 
 
 def _make_write_file_handler(hub: ControlPlaneHub) -> Any:

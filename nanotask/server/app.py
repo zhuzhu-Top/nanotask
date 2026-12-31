@@ -148,9 +148,21 @@ def _make_artifact_handler(hub: ControlPlaneHub) -> Any:
         run_id = request.match_info["run_id"]
         artifact_id = request.match_info["artifact_id"]
         path = hub.resolve_artifact_path(run_id, artifact_id)
-        if path is None:
-            return web.json_response({"error": "artifact not found"}, status=404)
-        return web.FileResponse(path)
+        if path is not None:
+            return web.FileResponse(path)
+        run_view = hub.projection.snapshot.runs.get(run_id)
+        if run_view is not None:
+            for art in run_view.artifacts:
+                if art.id == artifact_id and art.path:
+                    host_id = str(art.data.get("host_id") or run_view.host_id or "local")
+                    mime = str(art.data.get("mime_type") or "application/octet-stream")
+                    try:
+                        target = hub.hosts.create_execution_target(host_id)
+                        raw = await target.read_bytes(art.path, max_bytes=10 * 1024 * 1024)
+                        return web.Response(body=raw, content_type=mime, headers={"Cache-Control": "no-store"})
+                    except Exception:
+                        break
+        return web.json_response({"error": "artifact not found"}, status=404)
 
     return artifact_handler
 

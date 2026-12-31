@@ -4,8 +4,9 @@ import { FileCode } from "lucide-react";
 import { t, useLocale } from "../i18n";
 import type { EditorGroup, EditorTab } from "../store/useWorkbenchStore";
 import { useWorkbenchStore } from "../store/useWorkbenchStore";
-import { apiFetch } from "../transport/apiClient";
+import { apiFetch, apiUrl } from "../transport/apiClient";
 import { EditorFallbackBody } from "./EditorFallbackBody";
+import { EditorImagePreview } from "./EditorImagePreview";
 import { EditorTabs } from "./EditorTabs";
 import { EditorToolbar } from "./EditorToolbar";
 import { InlineEditWidget } from "./InlineEditWidget";
@@ -29,6 +30,8 @@ export interface FilePayload {
   size: number;
   truncated: boolean;
   is_binary: boolean;
+  is_image?: boolean;
+  mime_type?: string;
   language: string;
   content: string;
 }
@@ -42,29 +45,12 @@ interface Props {
   canSplit: boolean;
   canCloseGroup: boolean;
   token: string;
-  onAttachRange: (att: {
-    kind: "file" | "range";
-    label: string;
-    path: string;
-    start_line?: number;
-    end_line?: number;
-    content?: string;
-    line_count?: number;
-  }) => void;
+  onAttachRange: (att: { kind: "file" | "range"; label: string; path: string; start_line?: number; end_line?: number; content?: string; line_count?: number }) => void;
   onFileSaved: () => void;
   onOpenChanges: () => void;
 }
 
-export function EditorGroupView({
-  group,
-  isActiveGroup,
-  canSplit,
-  canCloseGroup,
-  token,
-  onAttachRange,
-  onFileSaved,
-  onOpenChanges,
-}: Props) {
+export function EditorGroupView({ group, isActiveGroup, canSplit, canCloseGroup, token, onAttachRange, onFileSaved, onOpenChanges }: Props) {
   useLocale();
   const setActiveTab = useWorkbenchStore((s) => s.setActiveTab);
   const closeTab = useWorkbenchStore((s) => s.closeTab);
@@ -409,7 +395,13 @@ export function EditorGroupView({
         />
       )}
       {loading && <div className="p-6 text-sm text-ink-muted">{t("Loading {path}...", { path: filePath })}</div>}
-      {!loading && file?.is_binary && (
+      {!loading && file?.is_image && (
+        <EditorImagePreview
+          src={apiUrl(`/api/workspace/raw?host_id=${encodeURIComponent(hostId)}&path=${encodeURIComponent(file.path)}${token ? `&token=${encodeURIComponent(token)}` : ""}`)}
+          filePath={file.path} hostId={hostId} size={file.size} mimeType={file.mime_type}
+        />
+      )}
+      {!loading && file?.is_binary && !file?.is_image && (
         <div className="p-6 text-sm text-ink-muted">
           {t("Binary file ({size} bytes) cannot be rendered as UTF-8 text.", { size: file.size.toLocaleString() })}
         </div>

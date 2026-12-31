@@ -92,9 +92,24 @@ class FsPack:
             signatures = {"png": (b"\x89PNG\r\n\x1a\n",), "jpeg": (b"\xff\xd8\xff",), "gif": (b"GIF87a", b"GIF89a"), "webp": (b"RIFF",)}
             if not raw.startswith(signatures[fmt]) or (fmt == "webp" and raw[8:12] != b"WEBP"):
                 return ToolResult.error("Image header does not match its extension", name="view_image")
-            summary = f"Image {path} on {target.name} ({len(raw)} bytes)"
-            image = ImagePart(path=path, mime_type=f"image/{fmt}", summary=summary, data_b64=b64encode(raw).decode("ascii"))
-            return ToolResult.ok(summary, name="view_image", parts=(image,))
+            resolved_path = workspace_path(target, path)
+            summary = f"Image {resolved_path} on {target.name} ({len(raw)} bytes)"
+            mime_type = f"image/{fmt}"
+            image = ImagePart(path=resolved_path, mime_type=mime_type, summary=summary, data_b64=b64encode(raw).decode("ascii"))
+            art = Artifact(
+                kind="image",
+                title=f"Image {PurePath(resolved_path).name}",
+                path=resolved_path,
+                data={"host_id": target.name, "mime_type": mime_type, "bytes": len(raw)},
+            )
+            return ToolResult.ok(
+                summary,
+                call_id=ctx.call_id if ctx else "",
+                name="view_image",
+                parts=(image,),
+                artifacts=(art,),
+                metadata={"path": resolved_path, "host_id": target.name, "mime_type": mime_type, "bytes": len(raw)},
+            )
 
         registrar.add_tool(view_image)
         registrar.add_tool(read_file)

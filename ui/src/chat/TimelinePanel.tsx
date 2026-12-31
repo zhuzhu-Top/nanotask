@@ -357,6 +357,7 @@ export function TimelinePanel({
             <RunCard
               key={run.run_id}
               run={run}
+              token={token}
               isActiveRunning={Boolean(isRunning)}
               modelName={modelName}
               elapsedSec={elapsedSec}

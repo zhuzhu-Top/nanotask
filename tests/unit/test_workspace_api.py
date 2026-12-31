@@ -184,3 +184,34 @@ async def test_workspace_search_upload_and_attachment_auto_injection(tmp_path: P
         wt_data = await wt_resp.json()
         assert wt_data["path"] == "src/algo.py"
         assert "SECRET_CONST = 42" in wt_data["content"]
+
+        # 5. Image file preview metadata (/api/workspace/file) & raw bytes (/api/workspace/raw) + view_image artifact
+        from nanotask.core import CancellationToken, RunState, ToolContext
+        from nanotask.packs import FsPack
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        (ws / "shot.png").write_bytes(png_bytes)
+
+        meta_resp = await client.get("/api/workspace/file?path=shot.png")
+        assert meta_resp.status == 200
+        meta = await meta_resp.json()
+        assert meta["is_image"] is True
+        assert meta["mime_type"] == "image/png"
+
+        raw_resp = await client.get("/api/workspace/raw?path=shot.png")
+        assert raw_resp.status == 200
+        assert raw_resp.content_type == "image/png"
+        assert await raw_resp.read() == png_bytes
+
+        fs_harness = HarnessBuilder(target=LocalTarget(ws)).with_provider(provider).with_pack(FsPack(LocalTarget(ws))).build()
+        view_tool = fs_harness.engine.tools.get("view_image")
+        assert view_tool is not None
+        st = RunState()
+        v_res = await view_tool.execute(
+            {"path": "shot.png"},
+            ToolContext(run_id=st.run_id, turn=1, call_id="v1", cancel=CancellationToken(), state=st),
+        )
+        assert not v_res.is_error
+        assert len(v_res.artifacts) == 1
+        assert v_res.artifacts[0].kind == "image"
+        assert v_res.artifacts[0].path == "shot.png"

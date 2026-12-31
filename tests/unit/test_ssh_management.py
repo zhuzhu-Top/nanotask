@@ -259,3 +259,50 @@ async def test_ssh_pty_session_streams_and_resizes_natively(monkeypatch: pytest.
     session.unsubscribe(sub_id)
     session.close()
     assert session.is_alive is False
+
+
+@pytest.mark.asyncio
+async def test_ssh_host_edit_ip_updates_id_and_preserves_custom_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nanotask.app import HarnessBuilder, HostConfig, HostRegistry
+    from nanotask.core.replay import ReplayProvider
+    from nanotask.core.types import ProviderResponse
+    from nanotask.server.hub import ControlPlaneHub
+    from nanotask.storage import SQLiteStore
+
+    store = SQLiteStore(tmp_path / "hosts.sqlite3")
+    hosts = HostRegistry(
+        hosts=[
+            HostConfig(id="ssh://root@192.168.1.10", mode="ssh_agentless", host="root@192.168.1.10", workspace="/root", password="pw1"),
+            HostConfig(id="ssh://android", mode="ssh_agentless", host="root@192.168.1.11", workspace="/data"),
+        ],
+        discover_ssh_config=False,
+    )
+    harness = HarnessBuilder().with_store(store).with_provider(ReplayProvider([ProviderResponse(text="ok")])).build()
+    hub = ControlPlaneHub(harness=harness, hosts=hosts)
+    monkeypatch.setattr(hub, "_test_host", lambda hid: asyncio.sleep(0, result={"ok": True, "host_id": hid}))
+
+    try:
+        # 1. Auto-derived IP host: changing host IP renames ssh://id cleanly and preserves saved password
+        res1 = await hub.handle_command({
+            "type": "cmd.host.upsert",
+            "payload": {"previous_id": "ssh://root@192.168.1.10", "host": "root@192.168.1.20", "workspace": "/root", "auto_test": True},
+        })
+        assert res1["ok"] is True
+        with pytest.raises(KeyError):
+            hosts.get_config("ssh://root@192.168.1.10")
+        new_cfg = hosts.get_config("ssh://root@192.168.1.20")
+        assert new_cfg.host == "root@192.168.1.20"
+        assert new_cfg.password == "pw1"
+
+        # 2. Custom alias host: changing host IP keeps ssh://android ID while updating underlying IP
+        res2 = await hub.handle_command({
+            "type": "cmd.host.upsert",
+            "payload": {"previous_id": "ssh://android", "host": "root@192.168.1.99", "port": 2222, "auto_test": True},
+        })
+        assert res2["ok"] is True
+        alias_cfg = hosts.get_config("ssh://android")
+        assert alias_cfg.host == "root@192.168.1.99"
+        assert alias_cfg.port == 2222
+    finally:
+        await hub.close()
+        store.close()

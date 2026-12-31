@@ -515,6 +515,16 @@ const zh: Record<string, string> = {
   "No File Changes in This Task": "本次任务未修改任何文件",
   "This task has not modified any workspace files compared to its pre-run checkpoint.": "相较于任务开始前的工作区检查点，本次任务尚未改动任何文件。",
   "Select task to audit": "选择要审计的任务",
+  "SSH Host / IP": "SSH 地址 / IP",
+  Port: "端口",
+  "Alias (optional, blank follows host)": "显示别名（可选，留空跟随地址）",
+  Fit: "适应窗口",
+  "Actual Size": "实际大小",
+  "Zoom In": "放大",
+  "Zoom Out": "缩小",
+  "Reset Zoom": "重置缩放",
+  "Preview {path}": "预览 {path}",
+  "Failed to load image preview: {path}": "加载图片预览失败: {path}",
 };
 
 export const DICTIONARIES: Record<LocaleId, Record<string, string>> = {
