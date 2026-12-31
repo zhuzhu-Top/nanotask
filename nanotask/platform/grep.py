@@ -7,7 +7,9 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import stat
+import time
 from collections.abc import AsyncIterator
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
@@ -24,6 +26,8 @@ _MAX_FILE_BYTES = 2_000_000
 _NOISE = (".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
           ".pytest_cache", ".ruff_cache", "ui_dist")
 _SFTP_GREP_CONCURRENCY = 8
+_SFTP_GREP_TIMEOUT_S = 25.0
+_SFTP_GREP_MAX_DIRS = 1500
 
 
 def _parse_rg_json_hits(stdout: str, *, prefix: str, cap: int) -> list[str]:
@@ -96,60 +100,40 @@ async def _remote_ripgrep(
     return _parse_rg_json_hits(result.stdout, prefix=prefix, cap=cap)
 
 
-async def _sftp_collect_files(
-    sftp: asyncssh.SFTPClient,
-    base_remote: str,
-    rel_root: str,
+async def _remote_posix_grep(
+    target: SSHTarget,
+    pattern: str,
     glob_pattern: str,
-    exclusions: tuple[str, ...],
+    cap: int,
+    rel_root: str,
     cancel: CancellationToken | None,
-) -> list[tuple[str, str]]:
-    sem = asyncio.Semaphore(_SFTP_GREP_CONCURRENCY)
-    prefix = "" if rel_root == "." else rel_root
-    frontier: list[tuple[str, str]] = [(base_remote, "")]
-    files: list[tuple[str, str]] = []
-
-    async def _scan(directory: str, rel_sub: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-        if cancel is not None:
-            cancel.raise_if_cancelled()
-        async with sem:
-            try:
-                entries = await sftp.readdir(directory)
-            except asyncssh.SFTPError:
-                return [], []
-        sub_dirs: list[tuple[str, str]] = []
-        sub_files: list[tuple[str, str]] = []
-        dir_base = directory.rstrip("/")
-        for entry in entries:
-            name = str(entry.filename)
-            if name in {".", "..", ""}:
-                continue
-            mode = entry.attrs.permissions or 0
-            if stat.S_ISLNK(mode):
-                continue
-            rel_from_base = f"{rel_sub}/{name}" if rel_sub else name
-            if _excluded(rel_from_base, exclusions):
-                continue
-            full_remote = f"{dir_base}/{name}"
-            if stat.S_ISDIR(mode):
-                sub_dirs.append((full_remote, rel_from_base))
-            elif stat.S_ISREG(mode):
-                size = int(entry.attrs.size or 0)
-                if size <= _MAX_FILE_BYTES and _matches_glob(rel_from_base, glob_pattern):
-                    display = f"{prefix}/{rel_from_base}" if prefix else rel_from_base
-                    sub_files.append((display, full_remote))
-        return sub_dirs, sub_files
-
-    while frontier:
-        if cancel is not None:
-            cancel.raise_if_cancelled()
-        results = await asyncio.gather(*(_scan(d, r) for d, r in frontier))
-        frontier = []
-        for sub_dirs, sub_files in results:
-            frontier.extend(sub_dirs)
-            files.extend(sub_files)
-    files.sort(key=lambda item: item[0])
-    return files
+    *,
+    case_sensitive: bool = True,
+) -> list[str] | None:
+    globs = _split_globs(glob_pattern)
+    if any(p.startswith("!") for p in globs):
+        return None
+    excl_dirs = [f"--exclude-dir={PurePosixPath(name).name}" for name in _exclusions(rel_root)]
+    includes = [] if globs == ("*",) else [f"--include={p}" for p in globs]
+    # Run standard POSIX/BSD/GNU grep (binary-skip -I, ERE -E, line numbers -n, max -m cap).
+    flags = "-rnEI" if case_sensitive else "-rnEIi"
+    parts = ["grep", flags, "-m", str(cap), *excl_dirs, *includes, "-e", pattern, "--", "."]
+    cmd = f"{shlex.join(parts)} | head -n {int(cap)}"
+    result = await target.exec_command(cmd, cwd=rel_root, timeout=15.0, cancel=cancel)
+    if result.timed_out:
+        raise TimeoutError(f"remote grep timed out searching {rel_root!r}; narrow 'path' or 'glob_pattern'")
+    if result.exit_code not in (0, 1):
+        return None
+    prefix = "" if rel_root == "." else rel_root + "/"
+    hits: list[str] = []
+    for raw_line in result.stdout.splitlines():
+        if not raw_line:
+            continue
+        cleaned = prefix + raw_line.removeprefix("./").removesuffix("\r")
+        hits.append(cleaned)
+        if len(hits) >= cap:
+            break
+    return hits
 
 
 def _match_bytes(display_path: str, raw: bytes, regex: re.Pattern[str], remaining: int) -> list[str]:
@@ -165,6 +149,61 @@ def _match_bytes(display_path: str, raw: bytes, regex: re.Pattern[str], remainin
     return hits
 
 
+async def _sftp_read_one(
+    sftp: asyncssh.SFTPClient,
+    sem: asyncio.Semaphore,
+    remote_path: str,
+    cancel: CancellationToken | None,
+) -> bytes | None:
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+    async with sem:
+        try:
+            async with sftp.open(remote_path, "rb", encoding=None) as handle:
+                data: bytes | str = await handle.read(_MAX_FILE_BYTES + 1)
+                return data if isinstance(data, bytes) else data.encode("utf-8")
+        except (OSError, asyncssh.SFTPError):
+            return None
+
+
+async def _sftp_scan_dir(
+    sftp: asyncssh.SFTPClient,
+    sem: asyncio.Semaphore,
+    directory: str,
+    rel_sub: str,
+    prefix: str,
+    glob_pattern: str,
+    exclusions: tuple[str, ...],
+    cancel: CancellationToken | None,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+    async with sem:
+        try:
+            entries = await sftp.readdir(directory)
+        except asyncssh.SFTPError:
+            return [], []
+    sub_dirs: list[tuple[str, str]] = []
+    sub_files: list[tuple[str, str]] = []
+    dir_base = directory.rstrip("/")
+    for entry in sorted(entries, key=lambda e: str(e.filename)):
+        name = str(entry.filename)
+        if name in {".", "..", ""}:
+            continue
+        mode = entry.attrs.permissions or 0
+        if stat.S_ISLNK(mode):
+            continue
+        rel_from_base = f"{rel_sub}/{name}" if rel_sub else name
+        if _excluded(rel_from_base, exclusions):
+            continue
+        full_remote = f"{dir_base}/{name}"
+        if stat.S_ISDIR(mode):
+            sub_dirs.append((full_remote, rel_from_base))
+        elif stat.S_ISREG(mode) and int(entry.attrs.size or 0) <= _MAX_FILE_BYTES and _matches_glob(rel_from_base, glob_pattern):
+            sub_files.append((f"{prefix}/{rel_from_base}" if prefix else rel_from_base, full_remote))
+    return sub_dirs, sub_files
+
+
 async def _sftp_grep(
     sftp: asyncssh.SFTPClient,
     base_remote: str,
@@ -175,41 +214,53 @@ async def _sftp_grep(
     cancel: CancellationToken | None,
     *,
     single_file: bool,
+    timeout: float = _SFTP_GREP_TIMEOUT_S,
+    max_dirs: int = _SFTP_GREP_MAX_DIRS,
 ) -> list[str]:
+    sem = asyncio.Semaphore(_SFTP_GREP_CONCURRENCY)
     if single_file:
         if not _matches_glob(PurePosixPath(rel_root).name, glob_pattern):
             return []
-        candidates = [(rel_root, base_remote)]
-    else:
-        candidates = await _sftp_collect_files(
-            sftp, base_remote, rel_root, glob_pattern, _exclusions(rel_root), cancel,
-        )
+        raw = await _sftp_read_one(sftp, sem, base_remote, cancel)
+        return _match_bytes(rel_root, raw, regex, cap) if raw is not None else []
+
+    deadline = time.monotonic() + timeout
+    prefix = "" if rel_root == "." else rel_root
+    exclusions = _exclusions(rel_root)
+    frontier: list[tuple[str, str]] = [(base_remote, "")]
     hits: list[str] = []
-    sem = asyncio.Semaphore(_SFTP_GREP_CONCURRENCY)
+    dirs_visited = 0
 
-    async def _read_one(remote_path: str) -> bytes | None:
+    while frontier:
         if cancel is not None:
             cancel.raise_if_cancelled()
-        async with sem:
-            try:
-                async with sftp.open(remote_path, "rb", encoding=None) as handle:
-                    data: bytes | str = await handle.read(_MAX_FILE_BYTES + 1)
-                    return data if isinstance(data, bytes) else data.encode("utf-8")
-            except (OSError, asyncssh.SFTPError):
-                return None
-
-    for start in range(0, len(candidates), _SFTP_GREP_CONCURRENCY):
-        if cancel is not None:
-            cancel.raise_if_cancelled()
-        batch = candidates[start : start + _SFTP_GREP_CONCURRENCY]
-        payloads = await asyncio.gather(*(_read_one(remote_path) for _, remote_path in batch))
-        for (display, _), raw in zip(batch, payloads, strict=True):
-            if raw is None:
-                continue
-            hits.extend(_match_bytes(display, raw, regex, cap - len(hits)))
-            if len(hits) >= cap:
+        if time.monotonic() >= deadline or dirs_visited >= max_dirs:
+            if hits:
                 return hits[:cap]
+            raise TimeoutError(
+                f"remote SFTP grep exceeded search budget ({rel_root}); narrow 'path' or 'glob_pattern'"
+            )
+        dirs_visited += len(frontier)
+        results = await asyncio.gather(
+            *(_sftp_scan_dir(sftp, sem, d, r, prefix, glob_pattern, exclusions, cancel) for d, r in frontier)
+        )
+        frontier = [sd for sub_dirs, _ in results for sd in sub_dirs]
+        batch_files = sorted(sf for _, sub_files in results for sf in sub_files)
+        for start in range(0, len(batch_files), _SFTP_GREP_CONCURRENCY):
+            if time.monotonic() >= deadline:
+                return hits[:cap] if hits else _raise_sftp_timeout(rel_root)
+            chunk = batch_files[start : start + _SFTP_GREP_CONCURRENCY]
+            payloads = await asyncio.gather(*(_sftp_read_one(sftp, sem, rp, cancel) for _, rp in chunk))
+            for (display, _), raw in zip(chunk, payloads, strict=True):
+                if raw is not None:
+                    hits.extend(_match_bytes(display, raw, regex, cap - len(hits)))
+                    if len(hits) >= cap:
+                        return hits[:cap]
     return hits
+
+
+def _raise_sftp_timeout(rel_root: str) -> list[str]:
+    raise TimeoutError(f"remote SFTP grep timed out ({rel_root}); narrow 'path' or 'glob_pattern'")
 
 
 async def _remote_grep(
@@ -262,6 +313,11 @@ async def _remote_grep(
         )
         if rg_hits is not None:
             return rg_hits
+        posix_hits = await _remote_posix_grep(
+            target, pattern, glob_pattern, cap, rel_root, cancel, case_sensitive=case_sensitive,
+        )
+        if posix_hits is not None:
+            return posix_hits
     return await _sftp_grep(
         sftp, requested.as_posix(), rel_root, regex, glob_pattern, cap, cancel, single_file=is_file,
     )

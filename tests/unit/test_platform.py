@@ -550,13 +550,33 @@ async def test_remote_grep_rg_json_fast_path_and_sftp_fallback(
     assert rg_exec.call_args.args[0][0] == "rg"
     assert "--json" in rg_exec.call_args.args[0]
 
-    # 2. Fallback path: remote host has neither rg nor python3 -> pure SFTP streaming search
+    # 2. Fallback path: remote host has neither rg nor posix grep -> pure SFTP streaming search
     no_rg = AsyncMock(return_value=CommandResult(127, "", "rg: not found"))
     monkeypatch.setattr(ssh, "exec_command", no_rg)
     out_sftp = await grep_target(ssh, "needle", "*.py")
     assert out_sftp == "src/app.py:2:needle = 42"
     # Binary files with NUL bytes are skipped even under '*'
     assert "bin.dat" not in await grep_target(ssh, "needle", "*")
+
+    # 3. POSIX grep fast path when rg is missing
+    async def rg_missing_then_grep(cmd: object, **_kwargs: object) -> CommandResult:
+        if isinstance(cmd, list) and cmd[0] == "rg":
+            return CommandResult(127, "", "rg: not found")
+        assert isinstance(cmd, str) and "grep" in cmd
+        return CommandResult(0, "./src/app.py:2:needle = 42\n", "")
+
+    monkeypatch.setattr(ssh, "exec_command", rg_missing_then_grep)
+    assert await grep_target(ssh, "needle", "*.py") == "src/app.py:2:needle = 42"
+
+    # 4. Timeout on remote grep raises TimeoutError instead of falling through to unbounded SFTP crawl
+    async def rg_missing_then_timeout(cmd: object, **_kwargs: object) -> CommandResult:
+        if isinstance(cmd, list) and cmd[0] == "rg":
+            return CommandResult(127, "", "rg: not found")
+        return CommandResult(-1, "", "timed out", timed_out=True)
+
+    monkeypatch.setattr(ssh, "exec_command", rg_missing_then_timeout)
+    with pytest.raises(TimeoutError, match="narrow 'path'"):
+        await grep_target(ssh, "needle", "*.py")
 
 
 def _pid_is_alive(pid: int) -> bool:

@@ -162,7 +162,12 @@ class SSHConnectionPool:
             hostname, kwargs = build_asyncssh_connect_kwargs(
                 endpoint, connect_timeout=connect_timeout
             )
-            entry.conn = await asyncssh.connect(hostname, **kwargs)
+            try:
+                entry.conn = await asyncssh.connect(hostname, **kwargs)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"SSH connection to '{endpoint.host}' timed out after {connect_timeout:.0f}s"
+                ) from exc
             return entry.conn
 
     async def acquire_sftp(
@@ -180,12 +185,17 @@ class SSHConnectionPool:
                 hostname, kwargs = build_asyncssh_connect_kwargs(
                     endpoint, connect_timeout=connect_timeout
                 )
-                entry.conn = await asyncssh.connect(hostname, **kwargs)
+                try:
+                    entry.conn = await asyncssh.connect(hostname, **kwargs)
+                except TimeoutError as exc:
+                    raise TimeoutError(
+                        f"SSH connection to '{endpoint.host}' timed out after {connect_timeout:.0f}s"
+                    ) from exc
             if entry.sftp is not None:
                 return entry.sftp
             try:
-                entry.sftp = await entry.conn.start_sftp_client()
-            except (asyncssh.Error, OSError) as exc:
+                entry.sftp = await asyncio.wait_for(entry.conn.start_sftp_client(), timeout=connect_timeout)
+            except (TimeoutError, asyncssh.Error, OSError) as exc:
                 raise OSError(
                     f"SFTP subsystem unavailable on '{endpoint.host}': {exc}"
                 ) from exc
