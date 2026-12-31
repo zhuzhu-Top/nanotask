@@ -120,7 +120,6 @@ export interface PolicySettingsView {
   default_exec_policy: "allow" | "ask" | "deny";
   ask_tools: string[];
   deny_tools: string[];
-  redact_secrets: boolean;
   max_turns: number;
   max_seconds: number;
   context_window_tokens: number;

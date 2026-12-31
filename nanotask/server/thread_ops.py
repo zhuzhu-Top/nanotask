@@ -24,10 +24,11 @@ def extract_run_history(run: RunView, at_turn: int | None = None) -> list[Messag
             for item in run.timeline
             if item.turn <= at_turn and item.text and item.role in {"user", "assistant", "tool"}
         ]
-    if run.status != "completed" or not run.final_text:
-        return []
-    history = [Message.user(run.user_prompt, turn=0)] if run.user_prompt else []
-    return [*history, Message.assistant(run.final_text, turn=0)]
+    if run.status in {"completed", "interrupted"} and run.final_text:
+        history = [Message.user(run.user_prompt, turn=0)] if run.user_prompt else []
+        text = run.final_text if run.status == "completed" else f"[interrupted at turn {run.turn}] {run.final_text}"
+        return [*history, Message.assistant(text, turn=0)]
+    return []
 
 
 def collect_thread_context(

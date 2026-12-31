@@ -246,7 +246,19 @@ def _parts_from_user_message(msg: Message) -> list[dict[str, Any]]:
 def _parts_from_assistant_message(msg: Message) -> list[dict[str, Any]]:
     saved = msg.metadata.get("antigravity_parts")
     if isinstance(saved, list) and saved:
-        return [dict(p) for p in saved if isinstance(p, Mapping)]
+        args_by_id = {tc.id: dict(tc.arguments) for tc in msg.tool_calls}
+        replayed: list[dict[str, Any]] = []
+        for raw in saved:
+            if not isinstance(raw, Mapping):
+                continue
+            part = dict(raw)
+            fc = part.get("functionCall")
+            if isinstance(fc, Mapping) and "args" not in fc:
+                cid = str(fc.get("id") or "")
+                part["functionCall"] = {**fc, "args": args_by_id.get(cid, {})}
+            replayed.append(part)
+        if replayed:
+            return replayed
     parts: list[dict[str, Any]] = []
     text = msg.plain_text()
     if text:
@@ -403,7 +415,8 @@ async def _consume_candidate_part(
         call_id = str(fc.get("id") or new_id("call"))
         fc_args = fc.get("args")
         args_dict = dict(fc_args) if isinstance(fc_args, Mapping) else {}
-        part["functionCall"] = {"id": call_id, "name": fc["name"], "args": args_dict}
+        # Omit duplicated `args` in metadata (`Message.tool_calls` already persists full arguments).
+        part["functionCall"] = {"id": call_id, "name": fc["name"]}
         tool_calls.append(ToolCall(id=call_id, name=fc["name"], arguments=args_dict))
     _append_raw_part(raw_parts, part)
     txt = part.get("text")

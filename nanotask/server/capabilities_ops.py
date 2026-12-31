@@ -159,8 +159,6 @@ def apply_policy_update(policy: PolicySettingsView, payload: dict[str, Any]) -> 
         policy.ask_tools = [str(x).strip() for x in payload["ask_tools"] if str(x).strip()]
     if isinstance(payload.get("deny_tools"), list):
         policy.deny_tools = [str(x).strip() for x in payload["deny_tools"] if str(x).strip()]
-    if "redact_secrets" in payload:
-        policy.redact_secrets = bool(payload["redact_secrets"])
     if "max_turns" in payload:
         policy.max_turns = max(0, int(payload["max_turns"]))
     if "max_seconds" in payload:

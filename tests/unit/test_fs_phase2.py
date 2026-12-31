@@ -386,3 +386,53 @@ async def test_apply_patch_normalizes_in_workspace_absolute_paths_and_rejects_es
     )
     assert not res.is_error
     assert target_file.read_text(encoding="utf-8") == "after\n"
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_unified_hunk_header_and_edit_crlf(tmp_path: Path) -> None:
+    from nanotask.app import HarnessBuilder
+    from nanotask.core import CancellationToken, RunState, ToolContext
+    from nanotask.core.replay import ReplayProvider
+    from nanotask.core.types import ProviderResponse
+    from nanotask.packs import FsPack
+
+    crlf_file = tmp_path / "pyproject.toml"
+    crlf_file.write_bytes(b'deps = [\r\n    "a>=1.0",\r\n    "b>=2.0",\r\n]\r\n')
+    target = LocalTarget(tmp_path)
+
+    patch_res = await apply_patch(
+        target,
+        _patch(
+            "*** Update File: pyproject.toml",
+            "@@ -1,4 +1,5 @@",
+            " deps = [",
+            '     "a>=1.0",',
+            '     "b>=2.0",',
+            '+    "c>=3.0",',
+            " ]",
+        ),
+        None,
+    )
+    assert not patch_res.is_error, patch_res.plain_text()
+    assert crlf_file.read_bytes() == b'deps = [\r\n    "a>=1.0",\r\n    "b>=2.0",\r\n    "c>=3.0",\r\n]\r\n'
+
+    harness = (
+        HarnessBuilder(target=target)
+        .with_provider(ReplayProvider([ProviderResponse(text="ok")]))
+        .with_pack(FsPack(target))
+        .build()
+    )
+    edit_tool = harness.engine.tools.get("edit")
+    assert edit_tool is not None
+    state = RunState()
+    ctx = ToolContext(run_id=state.run_id, turn=1, call_id="ed1", cancel=CancellationToken(), state=state)
+    out = await edit_tool.execute(
+        {
+            "path": "pyproject.toml",
+            "old_string": 'deps = [\n    "a>=1.0",\n    "b>=2.0",\n',
+            "new_string": 'deps = [\n    "a>=1.0",\n    "b>=2.1",\n',
+        },
+        ctx,
+    )
+    assert not out.is_error, out.plain_text()
+    assert crlf_file.read_bytes() == b'deps = [\r\n    "a>=1.0",\r\n    "b>=2.1",\r\n    "c>=3.0",\r\n]\r\n'

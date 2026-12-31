@@ -393,3 +393,61 @@ async def test_human_respond_resumes_need_human_run_after_hub_restart(tmp_path: 
     finally:
         await hub2.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_run_recovers_turn_final_text_and_thread_history(tmp_path: Path) -> None:
+    from nanotask.core.checkpoint import snapshot_run
+    from nanotask.core.events import EventKind
+    from nanotask.core.types import Checkpoint, RunState, RunStatus
+
+    store = SQLiteStore(tmp_path / "interrupted.sqlite3")
+    await store.upsert_workspace("local:.", name=".", root_path=".", host_id="local")
+    await store.upsert_thread("t_int", workspace_id="local:.", title="Interrupted")
+    state = RunState(run_id="run_int_1", thread_id="t_int", status=RunStatus.RUNNING, turn=0)
+    await store.save_run_summary(state)
+    state.turn = 4
+    await store.append_event("run_int_1", EventKind.TURN_STARTED, {"turn": 4})
+    await store.save_checkpoint(
+        Checkpoint(
+            run_id="run_int_1",
+            turn=4,
+            event_seq=1,
+            status=RunStatus.RUNNING,
+            state_snapshot=snapshot_run(state),
+        )
+    )
+    await store.append_event("run_int_1", EventKind.USER_MESSAGE, {"turn": 0, "text": "audit everything"})
+    await store.append_event(
+        "run_int_1",
+        EventKind.MODEL_COMPLETED,
+        {"turn": 4, "finish_reason": "stop", "text": "Audit complete before reboot.", "usage": {}},
+    )
+
+    changed = await store.mark_active_runs_interrupted()
+    assert changed == 1
+    row = await store.get_run_summary("run_int_1")
+    assert row is not None
+    assert row["status"] == "interrupted"
+    assert row["turn"] == 4
+    assert row["final_text"] == "Audit complete before reboot."
+
+    h2 = (
+        HarnessBuilder()
+        .with_store(store)
+        .with_provider(ReplayProvider([ProviderResponse(text="continued")]))
+        .build()
+    )
+    hub2 = ControlPlaneHub(harness=h2, harness_factory=lambda _h, _w, _r: h2)
+    try:
+        await hub2.hydrate_from_store()
+        view = hub2.projection.snapshot.runs["run_int_1"]
+        assert view.turn == 4
+        assert view.final_text == "Audit complete before reboot."
+        from nanotask.server.thread_ops import collect_thread_context
+
+        msgs, _, _ = collect_thread_context(hub2.projection.snapshot, hub2._fork_contexts, "t_int")
+        assert any("Audit complete before reboot." in m.plain_text() for m in msgs)
+    finally:
+        await hub2.close()
+        store.close()

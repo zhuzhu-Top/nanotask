@@ -136,6 +136,11 @@ class SelfDevManager:
             path=wt_path,
             base_ref=base_ref,
         )
+        venv_src = self.repo_root / ".venv"
+        venv_dst = wt_path / ".venv"
+        if venv_src.is_dir() and not venv_dst.exists():
+            with contextlib.suppress(OSError):
+                venv_dst.symlink_to(venv_src, target_is_directory=True)
         self._worktrees[wid] = entry
         return entry
 
@@ -475,10 +480,11 @@ class SelfDevManager:
         if wt is None:
             return {"ok": False, "error": f"unknown worktree_id: {worktree_id}"}
         if wt.path.exists():
-            linked_nm = wt.path / "ui" / "node_modules"
-            if linked_nm.is_symlink():
-                with contextlib.suppress(OSError):
-                    linked_nm.unlink()
+            is_junction = getattr(os.path, "isjunction", None)
+            for link_path in (wt.path / "ui" / "node_modules", wt.path / ".venv"):
+                if link_path.is_symlink() or (callable(is_junction) and is_junction(link_path)):
+                    with contextlib.suppress(OSError):
+                        link_path.unlink()
             await run_command(
                 ["git", "worktree", "remove", "--force", str(wt.path)],
                 cwd=self.repo_root,

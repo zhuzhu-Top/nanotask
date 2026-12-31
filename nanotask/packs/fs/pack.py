@@ -123,7 +123,16 @@ class FsPack:
         ) -> ToolResult:
             target = self._target(host, ctx)
             before = (await target.read_bytes(path)).decode("utf-8")
-            count = before.count(old_string)
+            target_old, target_new = old_string, new_string
+            count = before.count(target_old)
+            if count == 0 and "\r\n" in before and "\r" not in target_old:
+                target_old = target_old.replace("\n", "\r\n")
+                target_new = target_new.replace("\n", "\r\n")
+                count = before.count(target_old)
+            elif count == 0 and "\r\n" not in before and "\r\n" in target_old:
+                target_old = target_old.replace("\r\n", "\n")
+                target_new = target_new.replace("\r\n", "\n")
+                count = before.count(target_old)
             if count == 0:
                 return ToolResult.error(f"old_string not found in {path}", name="edit")
             if count > 1 and not replace_all:
@@ -131,7 +140,11 @@ class FsPack:
                     f"old_string matched {count} times in {path}; pass replace_all=True or provide more context",
                     name="edit",
                 )
-            after = before.replace(old_string, new_string) if replace_all else before.replace(old_string, new_string, 1)
+            after = (
+                before.replace(target_old, target_new)
+                if replace_all
+                else before.replace(target_old, target_new, 1)
+            )
             await target.write_bytes(path, after.encode("utf-8"))
             path = workspace_path(target, path)
             diff = unified_diff(path, before, after)

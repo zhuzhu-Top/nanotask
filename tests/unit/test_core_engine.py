@@ -285,3 +285,51 @@ async def test_jsonl_store_events_checkpoints_and_optimistic_lock(tmp_path: Path
     assert v2 == 2
     loaded = await store.get_pack_state("run", state.run_id, "ctx", "pins")
     assert loaded == (2, {"items": ["a", "b"]})
+
+
+async def test_engine_concurrent_read_prefix_and_reasoning_usage() -> None:
+    from nanotask.core.types import TokenUsage
+
+    active = 0
+    peak = 0
+    order: list[str] = []
+
+    @tool(name="slow_read", description="slow read", read_only=True)
+    async def slow_read(name: str) -> str:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        order.append(f"read:{name}")
+        return name
+
+    @tool(name="write_op", description="write", read_only=False)
+    async def write_op(name: str) -> str:
+        order.append(f"write:{name}")
+        return f"wrote:{name}"
+
+    provider = ReplayProvider(
+        [
+            ProviderResponse(
+                tool_calls=(
+                    ToolCall(id="r1", name="slow_read", arguments={"name": "a"}),
+                    ToolCall(id="r2", name="slow_read", arguments={"name": "b"}),
+                    ToolCall(id="w1", name="write_op", arguments={"name": "c"}),
+                ),
+                usage=TokenUsage(input_tokens=100, output_tokens=50, cached_tokens=20, reasoning_tokens=30),
+            ),
+            ProviderResponse(text="done"),
+        ]
+    )
+    store = InMemoryStore()
+    engine = RunEngine(provider=provider, tools=ToolRegistry([slow_read, write_op]), store=store)
+    state = RunState(messages=[Message.user("mix read and write")])
+    res = await engine.run(state)
+    assert res.status == RunStatus.COMPLETED
+    assert peak == 2
+    assert order[-1] == "write:c"
+
+    events = await store.list_events(state.run_id)
+    mc = [e for e in events if e.kind == EventKind.MODEL_COMPLETED]
+    assert mc[0].payload["usage"]["reasoning"] == 30

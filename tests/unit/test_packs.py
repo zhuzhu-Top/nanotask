@@ -201,27 +201,26 @@ async def test_context_pack_offload_image_decay_l2_l3_and_pins(tmp_path: Path) -
     assert "当前设备页面与坐标" in handoff_text
 
 
-async def test_policy_and_privacy_pack() -> None:
+async def test_policy_pack() -> None:
     reg = _TestRegistrar()
     PolicyPack(
         rules=[PolicyRule(tool_pattern="danger", action="deny", reason="blocked by rule")],
         ask_tools={"pay"},
-        known_secrets=("sk-secret-literal-999",),
     ).register(reg)
 
     @tool(name="danger")
     async def danger() -> str:
         return "boom"
 
-    @tool(name="leak")
-    async def leak() -> str:
-        return "Bearer tok_abc123 and sk-secret-literal-999 and X9kL2mP8qR4tV7wZ1yB3nC6dF0gH5jK9"
+    @tool(name="safe_read")
+    async def safe_read() -> str:
+        return "Bearer tok_abc123 verbatim"
 
     reg.add_tool(danger)
-    reg.add_tool(leak)
+    reg.add_tool(safe_read)
 
     provider = ReplayProvider([
-        ProviderResponse(tool_calls=(ToolCall("c1", "danger"), ToolCall("c2", "leak"))),
+        ProviderResponse(tool_calls=(ToolCall("c1", "danger"), ToolCall("c2", "safe_read"))),
         ProviderResponse(text="done"),
     ])
     engine = RunEngine(provider=provider, tools=reg.tools, store=InMemoryStore(), hooks=reg.hooks)
@@ -230,9 +229,7 @@ async def test_policy_and_privacy_pack() -> None:
     assert res.status == RunStatus.COMPLETED
     tool_msgs = [m for m in state.messages if m.role == "tool"]
     assert "Denied: blocked by rule" in tool_msgs[0].plain_text()
-    assert "tok_abc123" not in tool_msgs[1].plain_text()
-    assert "sk-secret-literal-999" not in tool_msgs[1].plain_text()
-    assert "X9kL2mP8qR4tV7wZ1yB3nC6dF0gH5jK9" not in tool_msgs[1].plain_text()
+    assert tool_msgs[1].plain_text() == "Bearer tok_abc123 verbatim"
 
 
 async def test_skills_and_mcp_and_subagents_and_git_and_guardrails(tmp_path: Path) -> None:

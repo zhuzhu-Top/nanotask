@@ -346,7 +346,6 @@ async def build_bridge_toolkit(
     db_path: Path | None = None,
     hosts_json: str = "",
     deny_tools: Sequence[str] = (),
-    redact_secrets: bool = True,
     self_dev_enabled: bool = True,
     hub_url: str = "",
     hub_token: str = "",
@@ -371,7 +370,6 @@ async def build_bridge_toolkit(
     PolicyPack(
         deny_tools=deny_tools,
         default_action="allow",
-        redact_secrets=redact_secrets,
     ).register(registrar)
     RemoteHostsPack(directory, read_only=read_only).register(registrar)
 

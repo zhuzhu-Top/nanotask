@@ -261,6 +261,7 @@ class RunEngine:
                     "input": response.usage.input_tokens,
                     "output": response.usage.output_tokens,
                     "cached": response.usage.cached_tokens,
+                    "reasoning": response.usage.reasoning_tokens,
                 },
             },
         )
@@ -302,14 +303,27 @@ class RunEngine:
         state.pending_tool_calls = []
 
         grant = (approval.hook_name, approval.tool_call) if approval else None
-        if len(remaining) > 1 and all(self._is_read_only(c.name) for c in remaining):
-            return await self._run_concurrent_reads(state, remaining, cancel, grant)
-
-        for idx, call in enumerate(remaining):
+        idx = 0
+        while idx < len(remaining):
             cancel.raise_if_cancelled()
-            paused = await self._execute_one_tool(state, call, cancel, grant if idx == 0 else None, remaining[idx:])
+            if self._is_read_only(remaining[idx].name):
+                end = idx + 1
+                while end < len(remaining) and self._is_read_only(remaining[end].name):
+                    end += 1
+                if end - idx > 1:
+                    paused = await self._run_concurrent_reads(
+                        state, remaining[idx:end], cancel, grant if idx == 0 else None, trailing=remaining[end:]
+                    )
+                    if paused:
+                        return True
+                    idx = end
+                    continue
+            paused = await self._execute_one_tool(
+                state, remaining[idx], cancel, grant if idx == 0 else None, remaining[idx:]
+            )
             if paused:
                 return True
+            idx += 1
         return False
 
     async def _run_concurrent_reads(
@@ -318,6 +332,8 @@ class RunEngine:
         calls: list[ToolCall],
         cancel: CancellationToken,
         grant: tuple[str, ToolCall] | None,
+        *,
+        trailing: Sequence[ToolCall] = (),
     ) -> bool:
         gated: list[tuple[ToolCall, HookDecision]] = []
         pause: tuple[ToolCall, HookDecision, list[ToolCall]] | None = None
@@ -327,11 +343,11 @@ class RunEngine:
                 state, call, emit=self._emitter(state), approval=grant if idx == 0 else None,
             )
             if decision.action == HookAction.PAUSE_FOR_APPROVAL:
-                pause = (updated, decision, [updated, *calls[idx + 1:]])
+                pause = (updated, decision, [updated, *calls[idx + 1:], *trailing])
                 break
             if await self._apply_control_decision(state, decision):
                 if decision.action == HookAction.NEED_HUMAN:
-                    await self._finish_paused_calls(state, [c for c, _ in gated] + calls[idx:], updated, decision.reason)
+                    await self._finish_paused_calls(state, [c for c, _ in gated] + calls[idx:] + list(trailing), updated, decision.reason)
                 return True
             gated.append((updated, decision))
 
@@ -376,101 +392,47 @@ class RunEngine:
         await self._record_tool_result(state, final_res)
         return False
 
-    async def _invoke_tool(
-        self, state: RunState, call: ToolCall, cancel: CancellationToken
-    ) -> ToolResult:
+    async def _invoke_tool(self, state: RunState, call: ToolCall, cancel: CancellationToken) -> ToolResult:
         started = time.monotonic()
-        await self._emit(
-            state,
-            EventKind.TOOL_STARTED,
-            {"call_id": call.id, "tool": call.name, "arguments": dict(call.arguments)},
-        )
+        await self._emit(state, EventKind.TOOL_STARTED, {"call_id": call.id, "tool": call.name, "arguments": dict(call.arguments)})
         tool_impl = self.tools.get(call.name)
         if tool_impl is None:
             return ToolResult.error(f"Unknown tool: {call.name}", call_id=call.id, name=call.name)
-        ctx = ToolContext(
-            run_id=state.run_id,
-            turn=state.turn,
-            call_id=call.id,
-            cancel=cancel,
-            state=state,
-            deps=state.deps,
-        )
+        ctx = ToolContext(run_id=state.run_id, turn=state.turn, call_id=call.id, cancel=cancel, state=state, deps=state.deps)
         try:
             res = await tool_impl.execute(call.arguments, ctx)
             elapsed_ms = int((time.monotonic() - started) * 1000)
             return ToolResult(
-                call_id=res.call_id or call.id,
-                name=res.name or call.name,
-                parts=res.parts,
-                artifacts=res.artifacts,
-                is_error=res.is_error,
-                metadata={**res.metadata, "duration_ms": elapsed_ms},
+                call_id=res.call_id or call.id, name=res.name or call.name, parts=res.parts,
+                artifacts=res.artifacts, is_error=res.is_error, metadata={**res.metadata, "duration_ms": elapsed_ms},
             )
         except RunCancelledError:
             raise
         except Exception as exc:
             elapsed_ms = int((time.monotonic() - started) * 1000)
-            return ToolResult.error(
-                f"{type(exc).__name__}: {exc}",
-                call_id=call.id,
-                name=call.name,
-                metadata={"duration_ms": elapsed_ms},
-            )
+            return ToolResult.error(f"{type(exc).__name__}: {exc}", call_id=call.id, name=call.name, metadata={"duration_ms": elapsed_ms})
 
     async def _record_tool_result(self, state: RunState, result: ToolResult) -> None:
         state.messages.append(Message.tool(result, turn=state.turn))
         for art in result.artifacts:
             state.artifacts.append(art)
-            await self._emit(
-                state,
-                EventKind.ARTIFACT_CREATED,
-                {
-                    "artifact_id": art.id,
-                    "kind": art.kind,
-                    "title": art.title,
-                    "path": art.path,
-                    "data": art.data,
-                },
-            )
+            await self._emit(state, EventKind.ARTIFACT_CREATED, {
+                "artifact_id": art.id, "kind": art.kind, "title": art.title, "path": art.path, "data": art.data,
+            })
         full_text = result.plain_text()
-        await self._emit(
-            state,
-            EventKind.TOOL_COMPLETED,
-            {
-                "call_id": result.call_id,
-                "tool": result.name,
-                "is_error": result.is_error,
-                "duration_ms": int(result.metadata.get("duration_ms", 0)),
-                "preview": full_text[:240],
-                "output": full_text[:8000],
-            },
-        )
+        await self._emit(state, EventKind.TOOL_COMPLETED, {
+            "call_id": result.call_id, "tool": result.name, "is_error": result.is_error,
+            "duration_ms": int(result.metadata.get("duration_ms", 0)),
+            "preview": full_text[:240], "output": full_text[:8000],
+        })
 
-    async def _pause_for_approval(
-        self,
-        state: RunState,
-        call: ToolCall,
-        decision: HookDecision,
-        remaining: list[ToolCall],
-    ) -> None:
+    async def _pause_for_approval(self, state: RunState, call: ToolCall, decision: HookDecision, remaining: list[ToolCall]) -> None:
         risk = str(decision.payload.get("risk", "medium")) if isinstance(decision.payload, dict) else "medium"
-        req = ApprovalRequest(
-            id=new_id("apr"),
-            run_id=state.run_id,
-            tool_call=call,
-            reason=decision.reason,
-            risk=risk,
-            hook_name=decision.hook_name,
-        )
+        req = ApprovalRequest(id=new_id("apr"), run_id=state.run_id, tool_call=call, reason=decision.reason, risk=risk, hook_name=decision.hook_name)
         state.status = RunStatus.WAITING_APPROVAL
         state.pending_approval = req
         state.pending_tool_calls = remaining
-        await self._emit(
-            state,
-            EventKind.APPROVAL_REQUESTED,
-            {"approval_id": req.id, "call_id": call.id, "tool": call.name, "reason": req.reason, "risk": risk},
-        )
+        await self._emit(state, EventKind.APPROVAL_REQUESTED, {"approval_id": req.id, "call_id": call.id, "tool": call.name, "reason": req.reason, "risk": risk})
 
     async def _finish_paused_calls(self, state: RunState, calls: list[ToolCall], paused: ToolCall, reason: str) -> None:
         for call in calls:

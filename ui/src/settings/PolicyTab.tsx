@@ -128,15 +128,6 @@ export function PolicyTab({ open, policy, isSupervised, onClose, onUpdatePolicy 
         />
       </div>
 
-      <label className="inline-flex cursor-pointer items-center gap-2 text-sm text-ink-secondary">
-        <input
-          type="checkbox"
-          checked={policyDraft.redact_secrets}
-          onChange={(e) => setPolicyDraft({ ...policyDraft, redact_secrets: e.target.checked })}
-        />
-        {t("Enable bidirectional secret & high-entropy token redaction")}
-      </label>
-
       <div className="space-y-2 rounded-xl border border-accent/40 bg-canvas p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-xs font-semibold uppercase tracking-wider text-ink">

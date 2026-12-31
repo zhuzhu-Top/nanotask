@@ -71,7 +71,7 @@ def minimal_harness(
         )
         .with_pack(ShellPack(exec_target))
         .with_pack(ContextPack(artifacts_dir=paths.artifacts_dir, allow_self_manage=True))
-        .with_pack(PolicyPack(default_action="allow", redact_secrets=True))
+        .with_pack(PolicyPack(default_action="allow"))
     )
     if store is not None:
         builder.with_store(store)
@@ -97,8 +97,12 @@ def _build_coding_system_prompt(
         f"You are a software engineering and research agent. Your default workspace is '{exec_target.name}' "
         f"at '{exec_target.workspace}'. Read before editing, prefer surgical patches, and verify changes.{mode_note}\n"
         "Work efficiently to minimize unnecessary round-trips: batch independent read-only calls (`read`, `grep`, "
-        "`list_dir`) in parallel in one turn, combine cohesive remote SSH checks into one `exec`, and pass all "
+        "`list_dir`) in parallel in one turn, combine cohesive remote SSH checks into one `exec`, pass explicit "
+        "`timeout` (up to `600`) to `exec` for test suites/builds instead of the `60s` default, and pass all "
         "edited file paths together in a single `read_lints(paths=[...])` call rather than one file at a time.\n"
+        "For broad multi-module investigation, cross-device checks, or independent reviews, delegate parallel "
+        "read-only exploration via `spawn_subagent(role=\"explore\", background=True, ...)` and join with "
+        "`subagent(action=\"wait\")` so your main context stays lean.\n"
         "For multi-step or open-ended exploration tasks, maintain the Living Mission Board via `mission_update`: "
         "record dynamic phases (updating/re-planning whenever new discoveries change direction), log verified discoveries "
         "with evidence and ruled-out dead ends, and keep `fold_completed_phase=False` while context occupancy on the "
@@ -187,7 +191,6 @@ def _make_subagent_pack(
     exec_policy: str,
     ask_tools: Iterable[str],
     deny_tools: Iterable[str],
-    redact_secrets: bool,
     media_retention_turns: int,
     process_manager: BackgroundProcessManager | None,
     host_directory: HostDirectory | None,
@@ -227,7 +230,6 @@ def _make_subagent_pack(
             exec_policy=exec_policy,
             ask_tools=ask_tools,
             deny_tools=deny_tools,
-            redact_secrets=redact_secrets,
             media_retention_turns=media_retention_turns,
             process_manager=process_manager,
             host_directory=host_directory,
@@ -314,7 +316,6 @@ def coding_harness(
     exec_policy: str = "allow",
     ask_tools: Iterable[str] = (),
     deny_tools: Iterable[str] = (),
-    redact_secrets: bool = True,
     media_retention_turns: int = 3,
     process_manager: BackgroundProcessManager | None = None,
     host_directory: HostDirectory | None = None,
@@ -384,7 +385,6 @@ def coding_harness(
                 ask_tools=ask_tools,
                 deny_tools=deny_tools,
                 default_action="allow",
-                redact_secrets=redact_secrets,
             )
         )
         .with_pack(GuardrailPack())
@@ -430,7 +430,6 @@ def coding_harness(
                 exec_policy=exec_policy,
                 ask_tools=ask_tools,
                 deny_tools=deny_tools,
-                redact_secrets=redact_secrets,
                 media_retention_turns=media_retention_turns,
                 process_manager=process_manager,
                 host_directory=host_directory,

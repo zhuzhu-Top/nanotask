@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -175,6 +176,7 @@ class SelfDevPack:
                         "worktree_id": wt.worktree_id, "path": scope.workspace, "rel_path": rel_path,
                     }
                     snapshot["rel_path"] = rel_path
+                snapshot["python_executable"] = sys.executable
                 return json.dumps(snapshot, ensure_ascii=False, indent=2)
             if act == "deactivate":
                 if state is not None:

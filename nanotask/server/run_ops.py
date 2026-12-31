@@ -99,7 +99,8 @@ async def hydrate_threads_and_runs(
         view.outcome = row.get("outcome")
         view.error = row.get("error") or view.error
         if view.status in {"completed", "failed", "cancelled", "interrupted"}:
-            view.final_text = str(row.get("final_text") or "")
+            if row.get("final_text"):
+                view.final_text = str(row["final_text"])
 
     active = hub.projection.snapshot.threads.get(hub.projection.snapshot.active_thread_id)
     if active is not None:

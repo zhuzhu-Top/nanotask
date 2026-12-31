@@ -62,16 +62,24 @@ def _workspace_path(value: str, *, workspace_root: str | None = None) -> str:
     return "/".join(parts)
 
 
+_UNIFIED_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: .*)?$")
+
+
 def _parse_update(lines: list[str]) -> tuple[PatchHunk, ...]:
     hunks: list[PatchHunk] = []
     i = 0
     while i < len(lines):
         header = lines[i]
-        anchor = header[3:] if header.startswith("@@ ") else None
-        if header == "@@" or anchor is not None:
+        if header == "@@" or _UNIFIED_HUNK_RE.match(header):
+            anchor: str | None = None
+            i += 1
+        elif header.startswith("@@ "):
+            anchor = header[3:]
             i += 1
         elif hunks:
             raise PatchApplyError(f"expected a hunk header, got {header!r}")
+        else:
+            anchor = None
         old: list[str] = []
         new: list[str] = []
         changed = False

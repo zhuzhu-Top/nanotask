@@ -1,11 +1,10 @@
-"""PolicyPack: rule-based Allow/Deny/Ask governance + bidirectional secret redaction."""
+"""PolicyPack: rule-based Allow/Deny/Ask tool governance."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 
 from nanotask.core import BaseHook, HookDecision, PackRegistrar, RunState, ToolCall
-from nanotask.packs.policy.privacy import PrivacyHook
 from nanotask.packs.policy.rules import PolicyAction, PolicyEngine, PolicyRule
 
 
@@ -37,9 +36,6 @@ class PolicyPack:
         deny_tools: Iterable[str] = (),
         ask_tools: Iterable[str] = (),
         default_action: PolicyAction = "allow",
-        redact_secrets: bool = True,
-        known_secrets: tuple[str, ...] = (),
-        entropy_scan: bool = True,
     ) -> None:
         combined: list[PolicyRule] = list(rules)
         for pattern in deny_tools:
@@ -47,13 +43,6 @@ class PolicyPack:
         for pattern in ask_tools:
             combined.append(PolicyRule(tool_pattern=pattern, action="ask", risk="high", reason=f"tool '{pattern}' requires approval"))
         self.engine = PolicyEngine(combined, default_action=default_action)
-        self.redact_secrets = redact_secrets
-        self.known_secrets = known_secrets
-        self.entropy_scan = entropy_scan
 
     def register(self, registrar: PackRegistrar) -> None:
         registrar.add_hook(_PolicyHook(self.engine))
-        if self.redact_secrets:
-            registrar.add_hook(
-                PrivacyHook(known_secrets=self.known_secrets, entropy_scan=self.entropy_scan)
-            )

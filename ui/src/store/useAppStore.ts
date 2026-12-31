@@ -107,7 +107,7 @@ const DEFAULT_SETTINGS: SettingsView = {
   skills: [],
   mcp_servers: [],
   policy: {
-    default_exec_policy: "allow", ask_tools: [], deny_tools: [], redact_secrets: true,
+    default_exec_policy: "allow", ask_tools: [], deny_tools: [],
     max_turns: 0, max_seconds: 0, context_window_tokens: 128000, media_retention_turns: 3,
     self_dev_enabled: false, self_dev_require_approval: false,
   },

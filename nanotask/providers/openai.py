@@ -111,10 +111,10 @@ class OpenAIProvider:
     ) -> ProviderResponse:
         if self.api_surface == "responses":
             return await self._complete_responses(
-                system_prompt, messages, tools, ephemeral_tail, cache_key, on_delta, cancel
+                system_prompt, messages, tools, ephemeral_tail, cache_key, on_delta, on_thought, cancel
             )
         return await self._complete_chat(
-            system_prompt, messages, tools, ephemeral_tail, cache_key, on_delta, cancel
+            system_prompt, messages, tools, ephemeral_tail, cache_key, on_delta, on_thought, cancel
         )
 
     async def _complete_responses(
@@ -125,6 +125,7 @@ class OpenAIProvider:
         ephemeral_tail: Sequence[str],
         cache_key: str | None,
         on_delta: DeltaCallback | None,
+        on_thought: DeltaCallback | None,
         cancel: CancellationToken | None,
     ) -> ProviderResponse:
         payload = _build_responses_payload(
@@ -156,7 +157,7 @@ class OpenAIProvider:
             if event is None:
                 continue
             await _handle_responses_event(
-                event, sse.event, text_chunks, reasoning_chunks, calls_by_key, ordered_keys, state_box, on_delta
+                event, sse.event, text_chunks, reasoning_chunks, calls_by_key, ordered_keys, state_box, on_delta, on_thought
             )
 
         tool_calls = tuple(
@@ -189,6 +190,7 @@ class OpenAIProvider:
         ephemeral_tail: Sequence[str],
         cache_key: str | None,
         on_delta: DeltaCallback | None,
+        on_thought: DeltaCallback | None,
         cancel: CancellationToken | None,
     ) -> ProviderResponse:
         payload = _build_chat_payload(
@@ -239,6 +241,7 @@ class OpenAIProvider:
             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
             if isinstance(reasoning, str) and reasoning:
                 reasoning_chunks.append(reasoning)
+                await _emit_delta(on_thought, reasoning)
             _accumulate_chat_tool_calls(delta.get("tool_calls"), calls_by_idx)
 
         tool_calls = tuple(
@@ -343,6 +346,7 @@ async def _handle_responses_event(
     ordered_keys: list[str],
     state_box: dict[str, Any],
     on_delta: DeltaCallback | None,
+    on_thought: DeltaCallback | None,
 ) -> None:
     ev_type = str(event.get("type") or sse_event)
     if ev_type == "response.output_text.delta":
@@ -356,6 +360,7 @@ async def _handle_responses_event(
         delta = str(event.get("delta", ""))
         if delta:
             reasoning_chunks.append(delta)
+            await _emit_delta(on_thought, delta)
     elif ev_type == "response.output_item.added":
         _upsert_responses_call(event, calls_by_key, ordered_keys, overwrite_args=False)
     elif ev_type == "response.output_item.done":

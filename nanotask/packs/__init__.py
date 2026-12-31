@@ -6,7 +6,7 @@ from nanotask.packs.git_iso import GitIsoPack, PreWriteBackupHook
 from nanotask.packs.guardrails import AntiThrashHook, GuardrailPack
 from nanotask.packs.hosts import HostDirectory, RemoteHostsPack
 from nanotask.packs.mcp import MCPGateway, MCPPack, MCPServerSpec
-from nanotask.packs.policy import PolicyEngine, PolicyPack, PolicyRule, PrivacyHook
+from nanotask.packs.policy import PolicyEngine, PolicyPack, PolicyRule
 from nanotask.packs.selfdev import (
     LAST_KNOWN_GOOD_REF,
     ReloadCallback,
@@ -43,7 +43,6 @@ __all__ = [
     "PolicyPack",
     "PolicyRule",
     "PreWriteBackupHook",
-    "PrivacyHook",
     "ReloadCallback",
     "RemoteHostsPack",
     "SelfDevManager",

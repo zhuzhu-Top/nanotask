@@ -120,7 +120,6 @@ class PolicySettingsView(ProtocolModel):
     default_exec_policy: Literal["allow", "ask", "deny"] = "allow"
     ask_tools: list[str] = Field(default_factory=list)
     deny_tools: list[str] = Field(default_factory=list)
-    redact_secrets: bool = True
     max_turns: int = 0
     max_seconds: float = 0.0
     context_window_tokens: int = 128_000

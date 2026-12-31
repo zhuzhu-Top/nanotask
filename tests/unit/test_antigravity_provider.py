@@ -143,6 +143,8 @@ async def test_antigravity_provider_health_and_two_turn_thought_signature() -> N
         assert r1.metadata["reasoning_summary"] == "Let me look up alpha."
         assert thoughts == ["Let me look up alpha."]
         assert any(p.get("thoughtSignature") == "SIG_BASE64_TOKEN_XYZ==" for p in r1.metadata["antigravity_parts"])
+        fc_saved = next(p["functionCall"] for p in r1.metadata["antigravity_parts"] if "functionCall" in p)
+        assert "args" not in fc_saved
 
         # Schema sanitization check on Turn 1 request
         _, req1_body, req1_hdrs = captured_requests[1]

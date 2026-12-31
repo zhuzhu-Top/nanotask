@@ -431,7 +431,6 @@ const zh: Record<string, string> = {
   "to reference files, select code +": "引用文件，选中代码 +",
   ", or": "，或",
   "Drop files, folders, or screenshots to attach": "拖放文件、文件夹或截图以附加",
-  "Enable bidirectional secret & high-entropy token redaction": "启用双向密钥与高熵 Token 脱敏",
   "paste screenshots directly.": "直接粘贴截图。",
   "to send an inline review comment to AI": "发送行内审查评论给 AI",
   "remains available in any Git repo.": "在任意 Git 仓库中均可用。",

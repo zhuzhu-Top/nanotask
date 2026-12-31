@@ -44,19 +44,18 @@ async def test_mcp_bridge_scope_readonly_and_secret_redaction(tmp_path: Path) ->
         scope="all",
         read_only=False,
         deny_tools=("write",),
-        redact_secrets=True,
     )
     try:
-        secret_file = tmp_path / "creds.txt"
-        secret_file.write_text("OPENAI_API_KEY=sk-1234567890abcdef1234567890abcdef", encoding="utf-8")
+        sample_file = tmp_path / "sample.txt"
+        sample_file.write_text("hello bridge", encoding="utf-8")
 
         names = {s.name for s in rw_toolkit.list_specs()}
         assert "nt_read" in names
         assert "nt_exec" in names
 
-        read_out, is_err = await rw_toolkit.call_tool("nt_read", {"path": "creds.txt"})
+        read_out, is_err = await rw_toolkit.call_tool("nt_read", {"path": "sample.txt"})
         assert not is_err
-        assert "sk-1234567890abcdef" not in read_out
+        assert "hello bridge" in read_out
 
         denied_out, denied_err = await rw_toolkit.call_tool("nt_write", {"path": "x.txt", "content": "hi"})
         assert denied_err is True

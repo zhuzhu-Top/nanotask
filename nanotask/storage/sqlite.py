@@ -473,15 +473,44 @@ class SQLiteStore:
         return await asyncio.to_thread(_op)
 
     async def mark_active_runs_interrupted(self) -> int:
-        """Mark runs whose queued or running tasks did not survive server restart."""
+        """Mark runs whose queued or running tasks did not survive server restart, preserving turn & final_text."""
         def _op() -> int:
             now = utc_now_iso()
             with self._lock, self._conn:
-                cur = self._conn.execute(
-                    "UPDATE runs SET status = ?, outcome = ?, updated_at = ? WHERE status IN (?, ?)",
-                    (RunStatus.INTERRUPTED.value, "interrupted", now, RunStatus.RUNNING.value, RunStatus.QUEUED.value),
-                )
-                return int(cur.rowcount)
+                rows = self._conn.execute(
+                    "SELECT id, turn, final_text FROM runs WHERE status IN (?, ?)",
+                    (RunStatus.RUNNING.value, RunStatus.QUEUED.value),
+                ).fetchall()
+                for row in rows:
+                    rid = str(row["id"])
+                    cp = self._conn.execute(
+                        "SELECT COALESCE(MAX(turn), 0) FROM checkpoints WHERE run_id = ?", (rid,)
+                    ).fetchone()
+                    ev_turn = self._conn.execute(
+                        "SELECT COALESCE(MAX(CAST(json_extract(payload_json, '$.turn') AS INTEGER)), 0) "
+                        "FROM events WHERE run_id = ? AND kind = ?",
+                        (rid, EventKind.TURN_STARTED.value),
+                    ).fetchone()
+                    recovered_turn = max(int(row["turn"]), int(cp[0]), int(ev_turn[0]))
+                    recovered_text = str(row["final_text"] or "")
+                    if not recovered_text:
+                        last_mc = self._conn.execute(
+                            "SELECT seq, json_extract(payload_json, '$.text') AS txt "
+                            "FROM events WHERE run_id = ? AND kind = ? ORDER BY seq DESC LIMIT 1",
+                            (rid, EventKind.MODEL_COMPLETED.value),
+                        ).fetchone()
+                        if last_mc is not None and last_mc["txt"]:
+                            later_tool = self._conn.execute(
+                                "SELECT 1 FROM events WHERE run_id = ? AND seq > ? AND kind = ? LIMIT 1",
+                                (rid, int(last_mc["seq"]), EventKind.TOOL_STARTED.value),
+                            ).fetchone()
+                            if later_tool is None:
+                                recovered_text = str(last_mc["txt"])
+                    self._conn.execute(
+                        "UPDATE runs SET status = ?, outcome = ?, turn = ?, final_text = ?, updated_at = ? WHERE id = ?",
+                        (RunStatus.INTERRUPTED.value, "interrupted", recovered_turn, recovered_text, now, rid),
+                    )
+                return len(rows)
 
         return await asyncio.to_thread(_op)
 

@@ -95,7 +95,6 @@ def mcp_bridge(
     hosts_json: Annotated[str, typer.Option("--hosts-json")] = "",
     hub_url: Annotated[str, typer.Option("--hub-url")] = "",
     deny_tool: Annotated[list[str] | None, typer.Option("--deny-tool")] = None,
-    redact_secrets: Annotated[bool, typer.Option("--redact-secrets/--no-redact-secrets")] = True,
     self_dev: Annotated[bool, typer.Option("--self-dev/--no-self-dev")] = True,
 ) -> None:
     """Run NanoTask stdio MCP bridge for ACP agents (exposes SSH/SelfDev/Pack tools)."""
@@ -111,7 +110,6 @@ def mcp_bridge(
             db_path=db_path,
             hosts_json=hosts_json,
             deny_tools=tuple(deny_tool or ()),
-            redact_secrets=redact_secrets,
             self_dev_enabled=self_dev,
             hub_url=hub_url,
             hub_token=hub_token,

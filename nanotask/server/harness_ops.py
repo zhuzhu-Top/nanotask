@@ -60,8 +60,6 @@ def build_acp_mcp_servers(
             args.extend(["--hub-url", hub._hub_url])
         for tool_name in pol.deny_tools:
             args.extend(["--deny-tool", tool_name])
-        if not pol.redact_secrets:
-            args.append("--no-redact-secrets")
         if not pol.self_dev_enabled:
             args.append("--no-self-dev")
         env_vars = [McpEnvVar(name="NANOTASK_HUB_TOKEN", value=hub._hub_token)] if hub._hub_token else []
@@ -151,7 +149,6 @@ def build_configured_harness(
         exec_policy=pol.default_exec_policy,
         ask_tools=ask_tools,
         deny_tools=pol.deny_tools,
-        redact_secrets=pol.redact_secrets,
         media_retention_turns=pol.media_retention_turns,
         process_manager=hub.processes,
         host_directory=hub._host_directory if has_remote_hosts else None,
