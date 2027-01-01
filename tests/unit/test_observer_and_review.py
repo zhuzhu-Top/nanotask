@@ -64,11 +64,81 @@ async def test_observer_service_generates_chinese_report_without_polluting_main_
         assert rv.observer.risk_level == "warn"
         assert "foo.py" in rv.observer.current_action
         assert len(rv.observer.decisions_and_deviations) == 1
+        assert rv.observer.node_count >= 1
         # Zero pollution: main RunState messages only contain user + assistant + tool
         assert all("旁观监工" not in m.plain_text() for m in handle.state.messages)
     finally:
         await hub.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_shared_memory_graph_fts5_temporal_refutation_and_working_agent_recall(tmp_path: Path) -> None:
+    from nanotask.app import coding_harness
+    from nanotask.storage import MemoryGraphStore, normalize_graph_scope
+
+    graph = MemoryGraphStore(tmp_path / "mem.sqlite3")
+    scope = normalize_graph_scope("local", str(tmp_path))
+    try:
+        # 1. Auditor compiles a goal, an initial hypothesis, a failed attempt, a refutation, and a reusable pitfall
+        nodes1, edges1 = await graph.apply_patch(
+            scope=scope,
+            run_id="run_prev",
+            thread_id="th_1",
+            add_nodes=[
+                {"ref": "g1", "kind": "goal", "status": "active", "title": "修复 WKWebView 白屏", "source_turns": [1]},
+                {"ref": "a1", "kind": "attempt", "status": "failed", "title": "尝试运行时 remount / 为 RW", "detail": "在 guest 中调用 mount MNT_UPDATE 失败", "keywords": ["remount", "MNT_RDONLY", "挂载"], "files": ["app_launch.c"], "source_turns": [181]},
+                {"ref": "o1", "kind": "obstacle", "status": "verified", "title": "根分区以 MNT_RDONLY 封锁导致 errno=14", "detail": "app_launch.c 第593行已将根目录重挂载只读", "keywords": ["MNT_RDONLY", "errno=14", "只读"], "files": ["app_launch.c"], "source_turns": [181, 183]},
+                {"ref": "f1", "kind": "finding", "status": "verified", "title": "必须在 MNT_RDONLY 前完成 LaunchServices 初始化", "keywords": ["LaunchServices", "app_launch.c", "lsd"], "files": ["app_launch.c"], "source_turns": [183]},
+                {"ref": "p1", "kind": "pitfall", "status": "verified", "title": "不要在运行时尝试 remount 根目录", "detail": "应直接修改 app_launch.c 的启动挂载顺序，不要在运行期强行 remount /", "keywords": ["remount", "MNT_RDONLY", "app_launch.c", "避坑"], "files": ["app_launch.c"], "source_turns": [181, 183]},
+            ],
+            add_edges=[
+                {"src": "g1", "dst": "a1", "kind": "spawns"},
+                {"src": "a1", "dst": "o1", "kind": "blocked_by", "note": "errno=14"},
+                {"src": "f1", "dst": "a1", "kind": "refutes", "note": "运行时修改路线已证伪"},
+                {"src": "o1", "dst": "p1", "kind": "yields_pitfall"},
+            ],
+        )
+        assert len(nodes1) >= 5 and len(edges1) == 4
+        # Temporal invalidation: refutes edge automatically marks a1 as refuted while preserving it
+        attempt_node = next(n for n in (await graph.get_graph(scope=scope))["nodes"] if "remount / 为 RW" in n["title"])
+        assert attempt_node["status"] == "refuted"
+
+        # 2. Pure SQLite FTS5 + CJK search works with zero vector embeddings
+        zh_hits = await graph.search("挂载", scope=scope)
+        assert zh_hits["returned"] >= 1
+        code_hits = await graph.search("MNT_RDONLY", scope=scope)
+        assert code_hits["returned"] >= 2
+        pitfall_id = next(n["id"] for n in code_hits["nodes"] if n["kind"] == "pitfall")
+
+        # 3. Working agent in a fresh session gets Block-2 directory hook and actively queries memory_search + memory_trace
+        worker_provider = ReplayProvider([
+            ProviderResponse(
+                text="",
+                tool_calls=(
+                    ToolCall("m1", "memory_search", {"query": "MNT_RDONLY", "scope": "project"}),
+                    ToolCall("m2", "memory_trace", {"node_id": pitfall_id, "depth": 2}),
+                ),
+            ),
+            ProviderResponse(text="Recalled prior pitfall and causal chain cleanly."),
+        ])
+        harness = coding_harness(
+            tmp_path,
+            provider=worker_provider,
+            memory_graph=graph,
+            memory_scope=scope,
+        )
+        assert "[Shared Memory Graph]" in harness.system_prompt
+        res = await harness.run("Fix LaunchServices in app_launch.c")
+        assert res.status.value == "completed"
+        # Turn 1 received Block-2 directory index without polluting Block 0
+        assert any("Shared Memory Graph Index" in t for t in worker_provider.calls[0].ephemeral_tail)
+        # Turn 2 saw the search + trace tool outputs containing the verified pitfall & refuted attempt
+        tool_texts = "\n".join(m.plain_text() for m in worker_provider.calls[1].messages if m.role == "tool")
+        assert "不要在运行时尝试 remount 根目录" in tool_texts
+        assert "yields_pitfall" in tool_texts
+    finally:
+        graph.close()
 
 
 @pytest.mark.asyncio

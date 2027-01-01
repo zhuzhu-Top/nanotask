@@ -76,6 +76,11 @@ function parseObserver(data: Record<string, unknown>): ObserverReportView | null
     risk_level: risk,
     risk_note: String(data.risk_note ?? ""),
     last_error: String(data.last_error ?? ""),
+    node_count: Number(data.node_count ?? 0),
+    pitfall_count: Number(data.pitfall_count ?? 0),
+    deviation_count: Number(data.deviation_count ?? 0),
+    obstacle_count: Number(data.obstacle_count ?? 0),
+    graph_version: Number(data.graph_version ?? 0),
   };
 }
 

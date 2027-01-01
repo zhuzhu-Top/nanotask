@@ -6,9 +6,13 @@ import {
 import type { RunView } from "../generated/protocol";
 import { t } from "../i18n";
 import { MarkdownView } from "../shared/MarkdownView";
+import { MemoryGraphView } from "./MemoryGraphView";
 
 interface Props {
   run: RunView | null;
+  hostId: string;
+  workspace: string;
+  token: string;
   onRefreshObserver: (runId: string) => void;
   onPauseAndReview: (runId: string) => void;
   onReviewChat: (runId: string, text: string) => void;
@@ -17,6 +21,9 @@ interface Props {
     action: "resume_keep" | "resume_steer" | "rewind_replan",
     opts?: { instruction?: string; at_turn?: number },
   ) => void;
+  onAnnotateMemory: (payload: Record<string, unknown>) => void;
+  onAddMemory: (payload: Record<string, unknown>) => void;
+  onDeleteMemory: (nodeId: string) => void;
 }
 
 const RISK_META = {
@@ -27,10 +34,16 @@ const RISK_META = {
 
 export function ObserverPanel({
   run,
+  hostId,
+  workspace,
+  token,
   onRefreshObserver,
   onPauseAndReview,
   onReviewChat,
   onResolveReview,
+  onAnnotateMemory,
+  onAddMemory,
+  onDeleteMemory,
 }: Props) {
   const [chatInput, setChatInput] = useState("");
   const [customInstruction, setCustomInstruction] = useState("");
@@ -161,6 +174,17 @@ export function ObserverPanel({
             </div>
           </div>
         </div>
+
+        <MemoryGraphView
+          runId={run.run_id}
+          hostId={run.host_id || hostId}
+          workspace={run.workspace || workspace}
+          token={token}
+          graphVersion={obs?.graph_version ?? 0}
+          onAnnotateNode={onAnnotateMemory}
+          onAddNode={onAddMemory}
+          onDeleteNode={onDeleteMemory}
+        />
 
         <div className="rounded-2xl border border-line bg-surface p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">

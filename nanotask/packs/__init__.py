@@ -6,6 +6,7 @@ from nanotask.packs.git_iso import GitIsoPack, PreWriteBackupHook
 from nanotask.packs.guardrails import AntiThrashHook, GuardrailPack
 from nanotask.packs.hosts import HostDirectory, RemoteHostsPack
 from nanotask.packs.mcp import MCPGateway, MCPPack, MCPServerSpec
+from nanotask.packs.memory import MemoryGraphReader, MemoryPack
 from nanotask.packs.policy import PolicyEngine, PolicyPack, PolicyRule
 from nanotask.packs.selfdev import (
     LAST_KNOWN_GOOD_REF,
@@ -39,6 +40,8 @@ __all__ = [
     "MCPPack",
     "MCPServerSpec",
     "ManagedSubagent",
+    "MemoryGraphReader",
+    "MemoryPack",
     "PolicyEngine",
     "PolicyPack",
     "PolicyRule",

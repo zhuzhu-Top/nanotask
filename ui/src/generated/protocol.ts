@@ -181,6 +181,65 @@ export interface ObserverReportView {
   risk_level: "ok" | "warn" | "alert";
   risk_note: string;
   last_error: string;
+  node_count: number;
+  pitfall_count: number;
+  deviation_count: number;
+  obstacle_count: number;
+  graph_version: number;
+}
+
+export type MemoryNodeKind = "goal" | "attempt" | "obstacle" | "finding" | "pitfall";
+export type MemoryNodeStatus =
+  | "active"
+  | "succeeded"
+  | "failed"
+  | "deviated"
+  | "verified"
+  | "refuted"
+  | "human_verified"
+  | "superseded";
+export type MemoryNodeConfidence = "inferred" | "verified" | "human_verified";
+export type MemoryEdgeKind =
+  | "spawns"
+  | "blocked_by"
+  | "pivots_to"
+  | "confirms"
+  | "refutes"
+  | "yields_pitfall"
+  | "relates_to";
+
+export interface MemoryNodeView {
+  id: string;
+  scope: string;
+  run_id: string;
+  thread_id: string;
+  kind: MemoryNodeKind;
+  status: MemoryNodeStatus;
+  title: string;
+  detail: string;
+  keywords: string[];
+  files: string[];
+  source_turns: number[];
+  confidence: MemoryNodeConfidence;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemoryEdgeView {
+  id: string;
+  scope: string;
+  src_id: string;
+  dst_id: string;
+  kind: MemoryEdgeKind;
+  note: string;
+  created_at: string;
+}
+
+export interface MemoryGraphPayload {
+  scope: string;
+  run_id: string;
+  nodes: MemoryNodeView[];
+  edges: MemoryEdgeView[];
 }
 
 export interface SideReviewMessageView {
@@ -422,6 +481,9 @@ export type ClientCommandType =
   | "cmd.observer.pause_and_review"
   | "cmd.observer.review_chat"
   | "cmd.observer.resolve_review"
+  | "cmd.memory.annotate"
+  | "cmd.memory.add"
+  | "cmd.memory.delete"
   | "debug.telemetry"
   | "debug.action_ack";
 

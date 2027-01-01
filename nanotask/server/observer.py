@@ -1,4 +1,4 @@
-"""Decoupled, read-only ObserverService that streams live Chinese supervision reports from RunEvents."""
+"""Decoupled, read-only ObserverService that compiles RunEvents into the shared SQLite Memory Graph."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from nanotask.core import EventKind, Message, Provider, ReplayProvider, RunEvent, utc_now_iso
 from nanotask.providers import AntigravityProvider, OpenAIProvider
 from nanotask.server.protocol import ObserverReportView, ObserverSettingsView, RunView
+from nanotask.storage import normalize_graph_scope
 
 if TYPE_CHECKING:
     from nanotask.server.hub import ControlPlaneHub
@@ -27,17 +28,29 @@ _FAST_ANTIGRAVITY_MODELS = (
 )
 
 _OBSERVER_SYSTEM_PROMPT = (
-    "你是 NanoTask 的「独立旁观监工」审计助手（只读旁观，不干预执行）。\n"
-    "你的职责是把执行 Agent（可能使用英文思考）的最近动作、意图、以及方案外临时决定翻译提炼成高信噪比的简体中文实时简报。\n"
-    "重点盯防：执行 Agent 是否遇到了未提及的新问题并擅自拍脑袋绕路/降级/改接口/删测试/加临时 hack。\n"
-    "严格只输出合法 JSON 对象，字段如下：\n"
+    "你是 NanoTask 的「独立旁观审计与记忆图谱编译器」（后台只读旁观，不干扰主 Agent）。\n"
+    "你的双重职责：\n"
+    "1) 用高信噪比的简体中文实时总结主 Agent 此刻在干嘛、是否偏离原方案；\n"
+    "2) 把增量事件编译为【增量因果记忆图谱补丁】（Append-Only，绝不丢失历史步骤），供人类追溯与主 Agent 后续查历史避坑。\n"
+    "节点类型 kind 仅限 5 种：goal(目标/阶段), attempt(尝试/改动), obstacle(报错/撞墙), finding(已证实根因/结论), pitfall(可跨会话复用的避坑经验)。\n"
+    "节点状态 status：active | succeeded | failed | deviated(方案外擅自绕路) | verified | refuted | superseded。\n"
+    "因果边 kind：spawns | blocked_by | pivots_to | confirms | refutes(自动把旧节点标为已证伪) | yields_pitfall | relates_to。\n"
+    "严格只输出合法 JSON 对象：\n"
     "{\n"
-    '  "current_action": "1-2句简体中文，概括执行 Agent 此刻在做什么、验证什么",\n'
-    '  "decisions_and_deviations": ["列出关键中间决策与方案外偏差/妥协（最多6条；保留重要历史偏差，无则空数组）"],\n'
-    '  "file_intents": ["文件路径：为什么改或查它（最多6条）"],\n'
+    '  "current_action": "1-2句简体中文，概括此刻动作",\n'
+    '  "decisions_and_deviations": ["本轮或近期关键决策/方案外绕路（最多5条）"],\n'
+    '  "file_intents": ["文件路径：修改或排查意图（最多6条）"],\n'
     '  "risk_level": "ok | warn | alert",\n'
-    '  "risk_note": "无风险留空字符串；有偏离、连续试错或潜在副作用时用1句直白提醒"\n'
-    "}"
+    '  "risk_note": "无风险留空；有偏离、死循环或副作用风险用1句提醒",\n'
+    '  "add_nodes": [\n'
+    '    {"ref": "n1", "kind": "attempt|obstacle|finding|pitfall|goal", "status": "active|succeeded|failed|deviated|verified", '
+    '"title": "简明中文标题", "detail": "根因/做法/避坑建议", "keywords": ["中英双语关键词", "函数名或错误码"], '
+    '"files": ["涉及路径"], "source_turns": [12]}\n'
+    "  ],\n"
+    '  "update_nodes": [{"id": "已有节点真实ID", "status": "succeeded|failed|verified|refuted", "detail": "补充结论"}],\n'
+    '  "add_edges": [{"src": "已有ID或ref", "dst": "已有ID或ref", "kind": "blocked_by|pivots_to|refutes|confirms|yields_pitfall|spawns", "note": "简短因果说明"}]\n'
+    "}\n"
+    "规则：只在有实质新进展/新尝试/新报错/新结论/新避坑时新增节点，避免重复添加相同节点；已有节点请用 update_nodes 更新状态。"
 )
 
 
@@ -108,13 +121,17 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
         return None
 
 
-def _summarize_events(events: list[RunEvent]) -> str:
+def _summarize_events(events: list[RunEvent]) -> tuple[str, list[int]]:
     lines: list[str] = []
-    for ev in events[-32:]:
+    turns: set[int] = set()
+    for ev in events[-36:]:
         p = ev.payload
         k = ev.kind
+        tval = p.get("turn")
+        if isinstance(tval, int) and tval > 0:
+            turns.add(tval)
         if k == EventKind.TURN_STARTED:
-            lines.append(f"--- Turn {p.get('turn')} ---")
+            lines.append(f"--- Turn {tval} ---")
         elif k == EventKind.MODEL_COMPLETED:
             rs = str(p.get("reasoning_summary") or "").strip()[:700]
             txt = str(p.get("text") or "").strip()[:500]
@@ -130,7 +147,7 @@ def _summarize_events(events: list[RunEvent]) -> str:
             compact_args = {
                 ak: (str(av)[:180] if isinstance(av, str) else av)
                 for ak, av in (args.items() if isinstance(args, Mapping) else ())
-                if ak in {"path", "host", "command", "cwd", "role", "scope", "action"}
+                if ak in {"path", "host", "command", "cwd", "role", "scope", "action", "query"}
             }
             lines.append(f"-> {p.get('tool')} {json.dumps(compact_args, ensure_ascii=False)}")
         elif k == EventKind.TOOL_COMPLETED:
@@ -141,11 +158,25 @@ def _summarize_events(events: list[RunEvent]) -> str:
             data = p.get("data") or {}
             diff = str(data.get("diff") or "")[:360] if isinstance(data, Mapping) else ""
             lines.append(f"[Diff] {p.get('path')}: {diff}")
+    return "\n".join(lines), sorted(turns)
+
+
+def _format_existing_nodes(nodes: list[dict[str, Any]]) -> str:
+    if not nodes:
+        return "(尚无历史节点，可先创建一个 goal 节点)"
+    lines = []
+    for n in nodes[-28:]:
+        turns = ",".join(f"t{t}" for t in (n.get("source_turns") or [])[:4])
+        lines.append(
+            f"- [{n['id']}] ({n['kind']}/{n['status']}"
+            + (f" {turns}" if turns else "")
+            + f") {n['title']}"
+        )
     return "\n".join(lines)
 
 
 class ObserverService:
-    """Subscribes to RunEvents asynchronously and emits concise Chinese ObserverReportView updates."""
+    """Subscribes to RunEvents asynchronously, updates SQLite Memory Graph, and emits ObserverReportView."""
 
     def __init__(
         self,
@@ -264,12 +295,18 @@ class ObserverService:
             return
 
         try:
+            scope = normalize_graph_scope(run.host_id, run.workspace)
+            existing_graph = await self._hub.memory_graph.get_graph(run_id=run_id, limit_nodes=60)
+            ev_summary, batch_turns = _summarize_events(batch)
+            if not batch_turns and run.turn > 0:
+                batch_turns = [run.turn]
+
             prompt_text = (
                 f"【用户原始需求】\n{run.user_prompt or '(无)'}\n\n"
-                f"【上一次旁观简报】\n"
-                f"{json.dumps(prev.model_dump(mode='json'), ensure_ascii=False) if prev.current_action else '(首次汇报)'}\n\n"
+                f"【本任务已有图谱节点索引 (可 update_nodes / add_edges 引用真实 ID)】\n"
+                f"{_format_existing_nodes(existing_graph['nodes'])}\n\n"
                 f"【最新增量事件 (截至 Turn {run.turn})】\n"
-                f"{_summarize_events(batch)}"
+                f"{ev_summary}"
             )
             resp = await asyncio.wait_for(
                 provider.complete(_OBSERVER_SYSTEM_PROMPT, [Message.user(prompt_text, turn=0)], []),
@@ -278,6 +315,36 @@ class ObserverService:
             parsed = _extract_json_object(resp.text)
             if parsed is None:
                 raise ValueError("Observer returned non-JSON response")
+
+            raw_add = parsed.get("add_nodes")
+            raw_upd = parsed.get("update_nodes")
+            raw_edges = parsed.get("add_edges")
+            add_nodes = [x for x in raw_add if isinstance(x, Mapping)] if isinstance(raw_add, list) else []
+            update_nodes = [x for x in raw_upd if isinstance(x, Mapping)] if isinstance(raw_upd, list) else []
+            add_edges = [x for x in raw_edges if isinstance(x, Mapping)] if isinstance(raw_edges, list) else []
+
+            # If auditor returned summary without explicit nodes on first step, record a minimal attempt node so history is never blank.
+            current_action = str(parsed.get("current_action") or "").strip()
+            if not add_nodes and not update_nodes and current_action:
+                add_nodes = [{
+                    "ref": "auto_step",
+                    "kind": "attempt",
+                    "status": "deviated" if str(parsed.get("risk_level") or "") in {"warn", "alert"} else "active",
+                    "title": current_action[:120],
+                    "detail": str(parsed.get("risk_note") or current_action),
+                    "source_turns": batch_turns,
+                }]
+
+            await self._hub.memory_graph.apply_patch(
+                scope=scope,
+                run_id=run_id,
+                thread_id=run.thread_id,
+                add_nodes=add_nodes,
+                update_nodes=update_nodes,
+                add_edges=add_edges,
+                default_turns=batch_turns,
+            )
+            counts = await self._hub.memory_graph.summarize_counts(run_id=run_id)
 
             risk = str(parsed.get("risk_level") or "ok").strip().lower()
             if risk not in {"ok", "warn", "alert"}:
@@ -288,7 +355,7 @@ class ObserverService:
                 updated_at=utc_now_iso(),
                 model=str(getattr(provider, "model", "") or target_model),
                 status="ready",
-                current_action=str(parsed.get("current_action") or "").strip(),
+                current_action=current_action,
                 decisions_and_deviations=[
                     str(x).strip() for x in (parsed.get("decisions_and_deviations") or []) if str(x).strip()
                 ][:8],
@@ -298,6 +365,11 @@ class ObserverService:
                 risk_level=cast(Literal["ok", "warn", "alert"], risk),
                 risk_note=str(parsed.get("risk_note") or "").strip(),
                 last_error="",
+                node_count=counts["node_count"],
+                pitfall_count=counts["pitfall_count"],
+                deviation_count=counts["deviation_count"],
+                obstacle_count=counts["obstacle_count"],
+                graph_version=prev.graph_version + 1,
             )
             ws.last_observed_seq = batch[-1].seq
             ws.last_observed_turn = run.turn

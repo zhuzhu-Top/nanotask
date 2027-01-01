@@ -33,6 +33,8 @@ from nanotask.packs import (
     HostDirectory,
     MCPGateway,
     MCPPack,
+    MemoryGraphReader,
+    MemoryPack,
     PolicyPack,
     PolicyRule,
     ReloadCallback,
@@ -87,6 +89,7 @@ def _build_coding_system_prompt(
     host_directory: HostDirectory | None,
     custom_system_prompt: str,
     preloaded_skill_bodies: Sequence[tuple[str, str]],
+    has_memory_graph: bool = False,
 ) -> str:
     mode_note = (
         "\n[READ-ONLY MODE]\n"
@@ -94,6 +97,15 @@ def _build_coding_system_prompt(
         "do NOT run mutating shell commands (such as rm, mv, sed -i, redirects, git commit/reset/checkout), "
         "and do NOT transfer or mutate state."
         if read_only
+        else ""
+    )
+    memory_note = (
+        "\n[Shared Memory Graph]\n"
+        "An independent background auditor continuously compiles your execution history, dead ends, root causes, "
+        "and reusable pitfalls into a persistent Memory Graph. Whenever you need prior attempts, ruled-out paths, "
+        "or cross-session project experience (especially after long runs or on a fresh session), call "
+        "`memory_search` / `memory_trace` instead of repeating failed investigations."
+        if has_memory_graph
         else ""
     )
     sys_parts = [
@@ -108,7 +120,7 @@ def _build_coding_system_prompt(
         "For broad multi-module investigation, cross-device checks, or independent reviews, delegate parallel "
         "read-only exploration via `spawn_subagent(role=\"explore\", background=True, ...)` and join with "
         "`subagent(action=\"wait\")` so your main context stays lean."
-        f"{mode_note}"
+        f"{memory_note}{mode_note}"
     ]
     if host_directory is not None:
         host_lines = []
@@ -320,8 +332,10 @@ def coding_harness(
     selfdev_manager: SelfDevManager | None = None,
     self_dev_enabled: bool = False,
     on_selfdev_reload: ReloadCallback | None = None,
+    memory_graph: MemoryGraphReader | None = None,
+    memory_scope: str = "",
 ) -> Harness:
-    """Full-featured engineering harness: Fs + Shell + Git + Hosts + Context + Policy + Skills + MCP + Subagents + Guardrails."""
+    """Full-featured engineering harness: Fs + Shell + Git + Hosts + Context + Memory + Policy + Skills + MCP + Subagents + Guardrails."""
     # The trace tool and child harnesses must read from the same store the engine writes to.
     if store is None:
         store = InMemoryStore()
@@ -333,6 +347,7 @@ def coding_harness(
         host_directory=host_directory,
         custom_system_prompt=custom_system_prompt,
         preloaded_skill_bodies=preloaded_skill_bodies,
+        has_memory_graph=memory_graph is not None,
     )
 
     rules: list[PolicyRule] = []
@@ -407,6 +422,9 @@ def coding_harness(
         builder.with_pack(SkillsPack(paths=merged_skill_paths))
     if mcp_gateway is not None:
         builder.with_pack(MCPPack(mcp_gateway))
+    if memory_graph is not None:
+        scope_id = memory_scope.strip() or f"{exec_target.name}:{exec_target.workspace}"
+        builder.with_pack(MemoryPack(memory_graph, scope=scope_id))
 
     if enable_subagents:
         builder.with_pack(

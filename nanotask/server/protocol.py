@@ -195,6 +195,11 @@ class ObserverReportView(ProtocolModel):
     risk_level: Literal["ok", "warn", "alert"] = "ok"
     risk_note: str = ""
     last_error: str = ""
+    node_count: int = 0
+    pitfall_count: int = 0
+    deviation_count: int = 0
+    obstacle_count: int = 0
+    graph_version: int = 0
 
 
 class SideReviewMessageView(ProtocolModel):
@@ -442,6 +447,9 @@ class ClientCommand(ProtocolModel):
         "cmd.observer.pause_and_review",
         "cmd.observer.review_chat",
         "cmd.observer.resolve_review",
+        "cmd.memory.annotate",
+        "cmd.memory.add",
+        "cmd.memory.delete",
         "debug.telemetry",
         "debug.action_ack",
     ]

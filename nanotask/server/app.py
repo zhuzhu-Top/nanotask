@@ -57,6 +57,8 @@ def create_web_app(
         web.get("/api/fixtures/{run_id}", _make_fixture_handler(hub)),
         web.get("/api/artifacts/{run_id}/{artifact_id}", _make_artifact_handler(hub)),
         web.get("/api/fs/dirs", _make_fs_dirs_handler(hub)),
+        web.get("/api/memory/graph", _make_memory_graph_handler(hub)),
+        web.get("/api/memory/search", _make_memory_search_handler(hub)),
         web.get("/api/debug/ui-state", _make_debug_state_handler(hub)),
         web.post("/api/debug/ui-action", _make_debug_action_handler(hub, enable_debug_actions)),
     ])
@@ -241,6 +243,55 @@ def _make_fs_dirs_handler(hub: ControlPlaneHub) -> Any:
         })
 
     return fs_dirs
+
+
+def _make_memory_graph_handler(hub: ControlPlaneHub) -> Any:
+    from nanotask.storage import normalize_graph_scope
+
+    async def memory_graph(request: web.Request) -> web.Response:
+        run_id = request.query.get("run_id", "").strip()
+        mode = request.query.get("mode", "run").strip().lower()
+        host_id = request.query.get("host_id", "").strip() or hub.projection.snapshot.active_host_id or "local"
+        workspace = request.query.get("workspace", "").strip()
+        if not workspace:
+            run = hub.projection.snapshot.runs.get(run_id) if run_id else None
+            workspace = run.workspace if run else hub.hosts.get_config(host_id).workspace
+        scope = request.query.get("scope", "").strip() or normalize_graph_scope(host_id, workspace)
+        if mode == "project":
+            data = await hub.memory_graph.get_graph(scope=scope)
+        elif mode == "all":
+            data = await hub.memory_graph.get_graph()
+        else:
+            data = await hub.memory_graph.get_graph(run_id=run_id or None, scope=scope)
+            if not data["nodes"] and scope:
+                data = await hub.memory_graph.get_graph(scope=scope)
+        return web.json_response(data)
+
+    return memory_graph
+
+
+def _make_memory_search_handler(hub: ControlPlaneHub) -> Any:
+    from nanotask.storage import normalize_graph_scope
+
+    async def memory_search(request: web.Request) -> web.Response:
+        q = request.query.get("q", "").strip()
+        mode = request.query.get("mode", "project").strip().lower()
+        run_id = request.query.get("run_id", "").strip()
+        kind = request.query.get("kind", "").strip()
+        host_id = request.query.get("host_id", "").strip() or hub.projection.snapshot.active_host_id or "local"
+        workspace = request.query.get("workspace", "").strip() or hub.hosts.get_config(host_id).workspace
+        scope = normalize_graph_scope(host_id, workspace)
+        kinds = [k.strip() for k in kind.split(",") if k.strip()] if kind else None
+        res = await hub.memory_graph.search(
+            q,
+            scope=scope if mode == "project" else None,
+            run_id=run_id if mode == "run" else None,
+            kinds=kinds,
+            limit=int(request.query.get("limit", "20") or 20),
+        )
+        return web.json_response(res)
+
+    return memory_search
 
 
 def _make_debug_state_handler(hub: ControlPlaneHub) -> Any:

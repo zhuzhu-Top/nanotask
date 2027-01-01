@@ -69,6 +69,16 @@ export function ObserverBanner({
               {observer.model}
             </span>
           )}
+          {observer && observer.node_count > 0 && (
+            <span className="rounded-full bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] text-accent">
+              图谱 {observer.node_count}
+            </span>
+          )}
+          {observer && observer.pitfall_count > 0 && (
+            <span className="rounded-full bg-ok/15 px-1.5 py-0.5 font-mono text-[10px] text-ok">
+              避坑 {observer.pitfall_count}
+            </span>
+          )}
           {deviations.length > 0 && (
             <span className="rounded-full bg-warn/15 px-1.5 py-0.5 font-mono text-[10px] text-warn">
               {deviations.length} 项决策/偏差

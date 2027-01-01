@@ -109,12 +109,18 @@ export function WorkbenchCenterBody({
     return (
       <ObserverPanel
         run={activeRun}
+        hostId={snapshot.active_host_id}
+        workspace={activeWorkspace}
+        token={token}
         onRefreshObserver={(runId) => send("cmd.observer.refresh", { run_id: runId })}
         onPauseAndReview={(runId) => send("cmd.observer.pause_and_review", { run_id: runId })}
         onReviewChat={(runId, text) => send("cmd.observer.review_chat", { run_id: runId, text })}
         onResolveReview={(runId, action, opts) =>
           send("cmd.observer.resolve_review", { run_id: runId, action, ...(opts ?? {}) })
         }
+        onAnnotateMemory={(payload) => send("cmd.memory.annotate", payload)}
+        onAddMemory={(payload) => send("cmd.memory.add", payload)}
+        onDeleteMemory={(nodeId) => send("cmd.memory.delete", { node_id: nodeId, run_id: activeRun?.run_id ?? "" })}
       />
     );
   }

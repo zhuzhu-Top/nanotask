@@ -8,8 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 from nanotask.core import EventKind, Message, Provider, ReplayProvider, new_id, utc_now_iso
 from nanotask.server.observer import clone_observer_provider
-from nanotask.server.protocol import RunView, SideReviewMessageView, SideReviewView
+from nanotask.server.protocol import (
+    ObserverReportView,
+    RunView,
+    SideReviewMessageView,
+    SideReviewView,
+)
 from nanotask.server.run_ops import fork_run, resume_run
+from nanotask.storage import normalize_graph_scope
 
 if TYPE_CHECKING:
     from nanotask.server.hub import ControlPlaneHub
@@ -266,3 +272,81 @@ async def handle_observer_command(hub: ControlPlaneHub, kind: str, p: dict[str, 
     if kind == "cmd.observer.resolve_review":
         return await _resolve_review(hub, p)
     raise ValueError(f"unsupported observer command: {kind}")
+
+
+async def _bump_run_graph_version(hub: ControlPlaneHub, run_id: str) -> None:
+    run = hub.projection.snapshot.runs.get(run_id)
+    if run is None:
+        return
+    counts = await hub.memory_graph.summarize_counts(run_id=run_id)
+    prev = run.observer or ObserverReportView(status="ready", turn=run.turn)
+    updated = prev.model_copy(
+        update={
+            "node_count": counts["node_count"],
+            "pitfall_count": counts["pitfall_count"],
+            "deviation_count": counts["deviation_count"],
+            "obstacle_count": counts["obstacle_count"],
+            "graph_version": prev.graph_version + 1,
+            "updated_at": utc_now_iso(),
+        }
+    )
+    await hub.emit_server_event(run_id, EventKind.OBSERVER_UPDATED, updated.model_dump(mode="json"))
+
+
+async def handle_memory_command(hub: ControlPlaneHub, kind: str, p: dict[str, Any]) -> dict[str, Any]:
+    if kind == "cmd.memory.annotate":
+        node_id = str(p.get("node_id", "")).strip()
+        if not node_id:
+            raise ValueError("node_id is required")
+        updated = await hub.memory_graph.annotate_node(
+            node_id,
+            status=str(p["status"]).strip() if p.get("status") else None,
+            confidence=str(p["confidence"]).strip() if p.get("confidence") else None,
+            kind=str(p["kind"]).strip() if p.get("kind") else None,
+            title=str(p["title"]) if "title" in p and p["title"] is not None else None,
+            detail=str(p["detail"]) if "detail" in p and p["detail"] is not None else None,
+        )
+        run_id = str(p.get("run_id") or updated.run_id or "")
+        if run_id:
+            await _bump_run_graph_version(hub, run_id)
+        return {"ok": True, "node": updated.to_dict()}
+
+    if kind == "cmd.memory.add":
+        run_id = str(p.get("run_id") or hub.projection.snapshot.active_run_id or "")
+        run = hub.projection.snapshot.runs.get(run_id) if run_id else None
+        host_id = str(p.get("host_id") or (run.host_id if run else hub.projection.snapshot.active_host_id) or "local")
+        workspace = str(p.get("workspace") or (run.workspace if run else hub.hosts.get_config(host_id).workspace))
+        scope = str(p.get("scope") or normalize_graph_scope(host_id, workspace))
+        title = str(p.get("title", "")).strip()
+        if not title:
+            raise ValueError("title is required")
+        nodes, _ = await hub.memory_graph.apply_patch(
+            scope=scope,
+            run_id=run_id,
+            thread_id=run.thread_id if run else hub.projection.snapshot.active_thread_id,
+            add_nodes=[{
+                "kind": str(p.get("kind") or "pitfall"),
+                "status": str(p.get("status") or "human_verified"),
+                "confidence": "human_verified",
+                "title": title,
+                "detail": str(p.get("detail") or ""),
+                "keywords": p.get("keywords") or [],
+                "files": p.get("files") or [],
+                "source_turns": [run.turn] if run and run.turn > 0 else [],
+            }],
+        )
+        if run_id:
+            await _bump_run_graph_version(hub, run_id)
+        return {"ok": True, "node": nodes[0].to_dict() if nodes else None}
+
+    if kind == "cmd.memory.delete":
+        node_id = str(p.get("node_id", "")).strip()
+        if not node_id:
+            raise ValueError("node_id is required")
+        deleted = await hub.memory_graph.delete_node(node_id)
+        run_id = str(p.get("run_id") or hub.projection.snapshot.active_run_id or "")
+        if run_id:
+            await _bump_run_graph_version(hub, run_id)
+        return {"ok": True, "deleted": deleted}
+
+    raise ValueError(f"unsupported memory command: {kind}")

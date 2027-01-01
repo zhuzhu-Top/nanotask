@@ -76,7 +76,7 @@ from nanotask.server.provider_ops import (
     settings_from_harness,
     try_mutate_provider_in_place,
 )
-from nanotask.server.review_ops import handle_observer_command
+from nanotask.server.review_ops import handle_memory_command, handle_observer_command
 from nanotask.server.run_ops import (
     can_resume_run,
     fork_run,
@@ -86,7 +86,7 @@ from nanotask.server.run_ops import (
     start_run,
 )
 from nanotask.server.thread_ops import handle_thread_command, persist_thread_workspace
-from nanotask.storage import SQLiteStore
+from nanotask.storage import MemoryGraphStore, SQLiteStore
 
 WSSender = Callable[[dict[str, Any]], Awaitable[None]]
 HostHarnessFactory = Callable[[str, str, bool], Harness]
@@ -145,6 +145,8 @@ class ControlPlaneHub:
         self._clients: dict[str, WSSender] = {}
         self._broadcast_seq = 0
         self._lock = asyncio.Lock()
+        graph_db_path = harness.store.path if isinstance(harness.store, SQLiteStore) else ":memory:"
+        self.memory_graph = MemoryGraphStore(graph_db_path)
         self.observer = ObserverService(self, emit_event=self.emit_server_event)
         self.harness.event_bus.add_listener(self._on_run_event)
 
@@ -235,6 +237,8 @@ class ControlPlaneHub:
             return await self._handle_gateway_command(cmd.type, p)
         if cmd.type.startswith("cmd.observer."):
             return await handle_observer_command(self, cmd.type, p)
+        if cmd.type.startswith("cmd.memory."):
+            return await handle_memory_command(self, cmd.type, p)
         return await self._handle_misc_command(cmd.type, p)
 
     async def _handle_gateway_command(self, kind: str, p: dict[str, Any]) -> dict[str, Any]:
@@ -736,6 +740,7 @@ class ControlPlaneHub:
             self._acp_probe_task.cancel()
         self.harness.event_bus.remove_listener(self._on_run_event)
         await self.observer.close()
+        self.memory_graph.close()
         await self.supervisor.close()
         await self.subagents.close_all()
         await self.processes.close()

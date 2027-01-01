@@ -12,7 +12,7 @@ from nanotask.core import ExecutionTarget, RunBudget
 from nanotask.packs import SelfDevManager
 from nanotask.server.capabilities_ops import enabled_skill_paths, load_preloaded_skill_bodies
 from nanotask.server.mcp_bridge import expected_bridge_tool_names
-from nanotask.storage import SQLiteStore
+from nanotask.storage import SQLiteStore, normalize_graph_scope
 
 if TYPE_CHECKING:
     from nanotask.server.hub import ControlPlaneHub
@@ -157,6 +157,8 @@ def build_configured_harness(
         selfdev_manager=selfdev_manager_for(hub, host_id, workspace),
         self_dev_enabled=pol.self_dev_enabled,
         on_selfdev_reload=hub.request_supervised_reload if pol.self_dev_enabled else None,
+        memory_graph=hub.memory_graph,
+        memory_scope=normalize_graph_scope(host_id, workspace),
     )
 
 
