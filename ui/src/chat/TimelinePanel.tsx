@@ -67,6 +67,7 @@ export function TimelinePanel({
   onRequestRestore,
 }: Props) {
   const input = useAppStore((s) => s.composerDraft);
+  const activeThreadId = useAppStore((s) => s.snapshot.active_thread_id) || activeRun?.thread_id || runs[0]?.thread_id || "";
   const setInput = useAppStore((s) => s.setComposerDraft);
   const attachments = useAppStore((s) => s.composerAttachments);
   const addAttachment = useAppStore((s) => s.addComposerAttachment);
@@ -129,7 +130,7 @@ export function TimelinePanel({
     autoFollowRef.current = true;
     setShowJumpButton(false);
     scrollToBottomImmediate();
-  }, [activeRun?.thread_id, scrollToBottomImmediate]);
+  }, [activeThreadId, scrollToBottomImmediate]);
 
   useLayoutEffect(() => {
     if (autoFollowRef.current) scheduleFollowScroll();

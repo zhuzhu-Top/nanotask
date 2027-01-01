@@ -237,7 +237,7 @@ export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateA
     <ChatDockPane
       runs={threadRuns}
       activeRun={activeRun}
-      loadingRun={Boolean(activeRunId && snapshot.runs[activeRunId] && !activeRun)}
+      loadingRun={Boolean(activeRunId && snapshot.runs[activeRunId] && !activeRun && threadRuns.length === 0)}
       onLoadEarlier={unloadedOlderIds.length > 0 && connectionState === "connected" ? () => { for (const id of unloadedOlderIds) { requestedRunIdsRef.current.add(id); requestRun(id); } } : undefined}
       modelName={activeBackend.displayLabel}
       quickControls={quickControls("above")}

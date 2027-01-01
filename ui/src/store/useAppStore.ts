@@ -194,6 +194,29 @@ function projectFixture(jsonlText: string) {
   return { snapshot, runDetails, selectedRunId: "", connectionState: "fixture" as const, lastError: null };
 }
 
+const TERMINAL_RUN_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted"]);
+
+function retainUnchangedTerminalRuns(
+  prevRuns: Record<string, RunView>,
+  nextSummaries: Record<string, RunSummary>,
+): Record<string, RunView> {
+  const retained: Record<string, RunView> = {};
+  for (const [id, detail] of Object.entries(prevRuns)) {
+    const summary = Object.hasOwn(nextSummaries, id) ? nextSummaries[id] : undefined;
+    if (
+      summary &&
+      TERMINAL_RUN_STATUSES.has(detail.status) &&
+      TERMINAL_RUN_STATUSES.has(summary.status) &&
+      detail.status === summary.status &&
+      detail.turn === summary.turn &&
+      detail.tool_calls.length === summary.tool_call_count
+    ) {
+      retained[id] = detail;
+    }
+  }
+  return retained;
+}
+
 export const useAppStore = create<AppStoreState>((set, get) => ({
   ...initial(),
   setActivePanel: (activePanel) => set({ activePanel }),
@@ -222,10 +245,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     let { snapshot, snapshotEpoch, runDetails, selectedRunId, lastError } = s;
     for (const msg of msgs) {
       if (msg.type === "state.snapshot") {
+        const prevSnapshot = snapshot;
         snapshot = msg.payload;
         snapshotEpoch += 1;
-        runDetails = {};
-        selectedRunId = "";
+        runDetails = retainUnchangedTerminalRuns(runDetails, snapshot.runs);
+        if (
+          selectedRunId &&
+          (!Object.hasOwn(snapshot.runs, selectedRunId) ||
+            snapshot.active_run_id !== prevSnapshot.active_run_id ||
+            snapshot.active_thread_id !== prevSnapshot.active_thread_id)
+        ) {
+          selectedRunId = "";
+        }
         lastError = null;
       } else if (msg.type === "state.run_detail") {
         const { run } = msg.payload;

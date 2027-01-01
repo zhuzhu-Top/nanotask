@@ -183,4 +183,20 @@ describe("workspace event projection", () => {
     useWorkbenchStore.getState().reset();
     expect(localStorage.getItem("nanotask_v2_editor_groups")).toBeNull();
   });
+
+  it("retains unchanged terminal runDetails across state.snapshot broadcasts", () => {
+    fixture(
+      event(1, "run.started", { prompt: "First task" }),
+      event(2, "model.completed", { text: "First answer" }),
+      event(3, "run.finished", { status: "completed", outcome: "success" }),
+    );
+    const { snapshot, runDetails: { r: completedDetail } } = store();
+    expect(completedDetail.status).toBe("completed");
+    store().applyServerMessage({
+      type: "state.snapshot",
+      seq: snapshot.seq + 1,
+      payload: { ...snapshot, seq: snapshot.seq + 1 },
+    });
+    expect(store().runDetails.r).toBe(completedDetail);
+  });
 });
