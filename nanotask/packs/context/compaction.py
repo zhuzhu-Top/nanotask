@@ -1,4 +1,4 @@
-"""L2 Block Observation Clearing & L3 Phase-Aware / Active-Model Semantic Compaction."""
+"""L2 Block Observation Clearing & L3 Semantic Compaction."""
 
 from __future__ import annotations
 
@@ -9,11 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from nanotask.core import CancellationToken, Message, Provider, ProviderError, TextPart
-from nanotask.packs.context.mission import (
-    MissionLedger,
-    apply_mission_update,
-    render_mission_summary,
-)
 
 DEFAULT_HANDOFF_SLOTS: tuple[str, ...] = (
     "原始目标 (Verbatim)",
@@ -137,25 +132,24 @@ def build_structured_handoff(
     extra_slots: Sequence[str] = (),
     custom_summary: str = "",
     tail_turns: int = 6,
-    mission: MissionLedger | None = None,
+    discoveries: Sequence[str] = (),
+    dead_ends_seed: Sequence[str] = (),
+    open_questions: Sequence[str] = (),
     artifacts_dir: Path | None = None,
     run_id: str = "",
     current_turn: int = 0,
 ) -> list[Message]:
-    """L3: Fold old transcript into a structured anti-amnesia handoff while keeping verbatim tail, pins & Mission Ledger."""
+    """L3: Fold old transcript into a structured anti-amnesia handoff while keeping verbatim tail & pins."""
     if not messages:
         return []
     max_turn = max(m.turn for m in messages)
     tail_cutoff = max(0, max_turn - max(1, tail_turns) + 1)
-    # Normally a tool batch shares one turn. If a batch straddles the cutoff,
-    # retain the entire batch rather than emitting an output without its call.
     call_turns = {call.id: m.turn for m in messages for call in m.tool_calls}
     for m in reversed(messages):
         if m.turn >= tail_cutoff and m.tool_call_id in call_turns:
             tail_cutoff = min(tail_cutoff, call_turns[m.tool_call_id])
 
     older_msgs = [m for m in messages if not m.pinned and m.turn < tail_cutoff]
-
     if not older_msgs and not custom_summary:
         return list(messages)
 
@@ -167,12 +161,11 @@ def build_structured_handoff(
     goal = pinned_users[-1] if pinned_users else next(iter(users), None)
     goal_parts = goal.parts if goal is not None else ()
     if goal is not None and "goal_part_count" in goal.metadata:
-        # Refolding reuses the verbatim goal, not the previous handoff around it.
         goal_parts = goal_parts[1:1 + int(goal.metadata["goal_part_count"])]
     pinned_msgs = [m for m in messages if m.pinned and m.turn < tail_cutoff and m is not goal]
     tail_msgs = [m for m in messages if m.turn >= tail_cutoff and m is not goal]
 
-    dead_ends: list[str] = list(mission.dead_ends) if mission else []
+    dead_ends: list[str] = list(dead_ends_seed)
     recent_actions: list[str] = []
     for msg in older_msgs:
         if msg.role == "tool" and msg.metadata.get("is_error"):
@@ -183,19 +176,19 @@ def build_structured_handoff(
             names = ", ".join(c.name for c in msg.tool_calls)
             recent_actions.append(f"- Turn {msg.turn}: called {names}")
 
-    sections: list[str] = []
-    if mission is not None and not mission.is_empty():
-        sections.append(render_mission_summary(mission))
-    sections.extend([
+    evidence_lines = [*pinned_facts, *discoveries]
+    sections: list[str] = [
         f"## {DEFAULT_HANDOFF_SLOTS[1]}\n"
-        + ("\n".join(f"- {f}" for f in pinned_facts) if pinned_facts else "- (none pinned yet)"),
+        + ("\n".join(f"- {f}" for f in evidence_lines) if evidence_lines else "- (none pinned yet)"),
         f"## {DEFAULT_HANDOFF_SLOTS[2]}\n"
         + ("\n".join(f"- {d}" for d in dead_ends[-10:]) if dead_ends else "- (none recorded)"),
         f"## {DEFAULT_HANDOFF_SLOTS[3]}\n"
         + (custom_summary if custom_summary else ("\n".join(recent_actions[-10:]) or "- Continuing task")),
-    ])
+    ]
+    if open_questions:
+        sections.append("## Open Questions\n" + "\n".join(f"- {q}" for q in open_questions[-8:]))
     for slot in extra_slots:
-        sections.append(f"## {slot}\n- (preserve verified domain facts via mission_update)")
+        sections.append(f"## {slot}\n- (preserve verified domain facts)")
 
     header = "[Structured Context Handoff — folded raw turns archived; use search_run_archive to recall exact logs]"
     handoff_msg = Message(
@@ -222,7 +215,6 @@ async def semantic_compact_with_provider(
     provider: Provider,
     messages: Sequence[Message],
     *,
-    mission: MissionLedger,
     pinned_facts: Sequence[str] = (),
     extra_slots: Sequence[str] = (),
     tail_turns: int = 6,
@@ -246,7 +238,6 @@ async def semantic_compact_with_provider(
                 pinned_facts=pinned_facts,
                 extra_slots=extra_slots,
                 tail_turns=tail_turns,
-                mission=mission,
                 artifacts_dir=artifacts_dir,
                 run_id=run_id,
                 current_turn=current_turn,
@@ -269,15 +260,15 @@ async def semantic_compact_with_provider(
         "You are performing lossless technical context compaction for an ongoing long-horizon task.\n"
         "Preserve exact file paths, function/symbol names, hex offsets, error codes, verified conclusions, and ruled-out dead ends.\n"
         "Return ONLY valid JSON with keys:\n"
-        '{"new_discoveries": [{"fact": "...", "evidence": "...", "status": "verified"}], '
+        '{"new_discoveries": [{"fact": "...", "evidence": "..."}], '
         '"new_dead_ends": ["..."], "open_questions": ["..."], "wip_summary": "concise current-phase handoff"}'
     )
-    user_payload = (
-        f"Current Mission Ledger:\n{render_mission_summary(mission) or '(empty)'}\n\n"
-        f"Transcript Segment to Fold:\n" + "\n\n".join(excerpt_lines)
-    )
+    user_payload = "Transcript Segment to Fold:\n" + "\n\n".join(excerpt_lines)
 
     wip_summary = ""
+    discoveries: list[str] = []
+    dead_ends: list[str] = []
+    open_questions: list[str] = []
     diagnostic: dict[str, Any] = {"status": "applied"}
     try:
         resp = await provider.complete(
@@ -297,12 +288,14 @@ async def semantic_compact_with_provider(
         if parsed is None:
             diagnostic = {"status": "failed", "kind": "invalid_json", "message": "Expected a JSON object"}
         else:
-            apply_mission_update(
-                mission,
-                add_discoveries=parsed.get("new_discoveries"),
-                add_dead_ends=parsed.get("new_dead_ends"),
-                open_questions=parsed.get("open_questions") if "open_questions" in parsed else None,
-            )
+            for item in parsed.get("new_discoveries") or ():
+                if isinstance(item, dict) and item.get("fact"):
+                    ev = f" [evidence: {item['evidence']}]" if item.get("evidence") else ""
+                    discoveries.append(f"{item['fact']}{ev}")
+                elif isinstance(item, str) and item.strip():
+                    discoveries.append(item.strip())
+            dead_ends = [str(x).strip() for x in (parsed.get("new_dead_ends") or ()) if str(x).strip()]
+            open_questions = [str(x).strip() for x in (parsed.get("open_questions") or ()) if str(x).strip()]
             wip_summary = str(parsed.get("wip_summary") or "").strip()
 
     folded = build_structured_handoff(
@@ -311,7 +304,9 @@ async def semantic_compact_with_provider(
         extra_slots=extra_slots,
         custom_summary=wip_summary,
         tail_turns=tail_turns,
-        mission=mission,
+        discoveries=discoveries,
+        dead_ends_seed=dead_ends,
+        open_questions=open_questions,
         artifacts_dir=artifacts_dir,
         run_id=run_id,
         current_turn=current_turn,

@@ -107,13 +107,8 @@ def _build_coding_system_prompt(
         "edited file paths together in a single `read_lints(paths=[...])` call rather than one file at a time.\n"
         "For broad multi-module investigation, cross-device checks, or independent reviews, delegate parallel "
         "read-only exploration via `spawn_subagent(role=\"explore\", background=True, ...)` and join with "
-        "`subagent(action=\"wait\")` so your main context stays lean.\n"
-        "For multi-step or open-ended exploration tasks, maintain the Living Mission Board via `mission_update`: "
-        "record dynamic phases (updating/re-planning whenever new discoveries change direction), log verified discoveries "
-        "with evidence and ruled-out dead ends, and keep `fold_completed_phase=False` while context occupancy on the "
-        "meter is low (< 40%) so rich recent context and KV prompt cache stay intact; set `fold_completed_phase=True` "
-        "only when occupancy grows high or a long phase left bulky obsolete outputs (archived logs remain searchable "
-        f"via `search_run_archive`).{mode_note}"
+        "`subagent(action=\"wait\")` so your main context stays lean."
+        f"{mode_note}"
     ]
     if host_directory is not None:
         host_lines = []
@@ -161,16 +156,10 @@ def _clone_provider_for_model(provider: Provider, requested_model: str) -> tuple
 
 
 def _partial_child_summary(state: RunState, status: RunStatus) -> str:
-    """Recover verified mission discoveries and last assistant text when a child terminates without final_text."""
+    """Recover pinned facts and last assistant text when a child terminates without final_text."""
     sections: list[str] = []
-    mission = state.pack_data.get("mission")
-    if isinstance(mission, dict):
-        discoveries = [str(d).strip() for d in mission.get("discoveries") or () if str(d).strip()]
-        dead_ends = [str(d).strip() for d in mission.get("dead_ends") or () if str(d).strip()]
-        if discoveries:
-            sections.append("Verified discoveries:\n" + "\n".join(f"- {d}" for d in discoveries[-12:]))
-        if dead_ends:
-            sections.append("Dead ends:\n" + "\n".join(f"- {d}" for d in dead_ends[-6:]))
+    if state.pinned_facts:
+        sections.append("Pinned facts:\n" + "\n".join(f"- {f}" for f in state.pinned_facts[-12:]))
     for msg in reversed(state.messages):
         if msg.role == "assistant":
             text = msg.plain_text().strip()

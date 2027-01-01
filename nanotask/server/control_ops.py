@@ -98,6 +98,21 @@ async def handle_gateway_command(hub: ControlPlaneHub, kind: str, p: dict[str, A
     raise ValueError(f"unsupported gateway command: {kind}")
 
 
+def _apply_observer_settings(obs: Any, raw_obs: Any) -> None:
+    if not isinstance(raw_obs, dict):
+        return
+    if "enabled" in raw_obs:
+        obs.enabled = bool(raw_obs["enabled"])
+    if "model" in raw_obs:
+        obs.model = str(raw_obs["model"] or "").strip()
+    if "turn_interval" in raw_obs:
+        obs.turn_interval = max(1, int(raw_obs["turn_interval"]))
+    if "min_interval_seconds" in raw_obs:
+        obs.min_interval_seconds = max(2.0, float(raw_obs["min_interval_seconds"]))
+    if "max_idle_seconds" in raw_obs:
+        obs.max_idle_seconds = max(5.0, float(raw_obs["max_idle_seconds"]))
+
+
 async def update_settings_command(hub: ControlPlaneHub, p: dict[str, Any]) -> dict[str, Any]:
     mode = p.get("execution_mode")
     if mode in {"provider", "acp"}:
@@ -136,6 +151,8 @@ async def update_settings_command(hub: ControlPlaneHub, p: dict[str, Any]) -> di
     if isinstance(raw_acp, dict):
         apply_acp_payload(hub._settings.acp, raw_acp)
         hub._host_harnesses.clear()
+
+    _apply_observer_settings(hub._settings.observer, p.get("observer"))
 
     key = (
         (str(prov_payload["api_key"] or "").strip() or None)

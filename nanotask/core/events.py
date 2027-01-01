@@ -29,6 +29,8 @@ class EventKind(StrEnum):
     STEER_RECEIVED = "steer.received"
     VERIFIER_CHECKED = "verifier.checked"
     CHECKPOINT_SAVED = "checkpoint.saved"
+    OBSERVER_UPDATED = "observer.updated"
+    SIDE_REVIEW_UPDATED = "side_review.updated"
     RUN_FINISHED = "run.finished"
     ERROR_RAISED = "error.raised"
 

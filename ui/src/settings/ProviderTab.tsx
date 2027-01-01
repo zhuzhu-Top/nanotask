@@ -62,6 +62,9 @@ export function ProviderTab({
   const [acpExposeMcp, setAcpExposeMcp] = useState(acp.expose_nanotask_mcp);
   const [acpMcpScope, setAcpMcpScope] = useState<AcpMcpScope>(acp.mcp_tool_scope);
   const [acpPermissionMode, setAcpPermissionMode] = useState<AcpPermissionMode>(acp.permission_mode);
+  const [obsEnabled, setObsEnabled] = useState(settings.observer.enabled);
+  const [obsModel, setObsModel] = useState(settings.observer.model);
+  const [obsInterval, setObsInterval] = useState(String(settings.observer.turn_interval));
 
   useEffect(() => {
     setExecMode(settings.execution_mode);
@@ -80,11 +83,14 @@ export function ProviderTab({
     setAcpExposeMcp(acp.expose_nanotask_mcp);
     setAcpMcpScope(acp.mcp_tool_scope);
     setAcpPermissionMode(acp.permission_mode);
+    setObsEnabled(settings.observer.enabled);
+    setObsModel(settings.observer.model);
+    setObsInterval(String(settings.observer.turn_interval));
   }, [
     settings.execution_mode, p.kind, p.base_url, p.model, p.api_surface, p.reasoning_effort,
     acp.profile, acp.command, acp.args, acp.model, acp.effort, acp.auto_compact_override,
     acp.expose_nanotask_mcp, acp.mcp_tool_scope, acp.permission_mode,
-    settings.custom_system_prompt, open,
+    settings.observer, settings.custom_system_prompt, open,
   ]);
 
   const models = Array.from(new Set([model, ...p.available_models].filter(Boolean)));
@@ -298,6 +304,44 @@ export function ProviderTab({
           />
         )}
 
+        <div className="space-y-2 rounded-xl border border-line bg-canvas p-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-ink">
+              <input
+                type="checkbox"
+                checked={obsEnabled}
+                onChange={(e) => setObsEnabled(e.target.checked)}
+              />
+              {t("Enable Chinese Live Observer (旁观监工)")}
+            </label>
+            <span className="text-[11px] text-ink-muted">{t("Auto-summarizes actions & deviations")}</span>
+          </div>
+          {obsEnabled && (
+            <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-3">
+              <div className="sm:col-span-2 space-y-1">
+                <span className="text-[11px] text-ink-muted">{t("Observer Model (blank = Auto Flash)")}</span>
+                <input
+                  value={obsModel}
+                  onChange={(e) => setObsModel(e.target.value)}
+                  placeholder={t("Auto (e.g. gemini-3-flash)")}
+                  className="w-full rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
+                />
+              </div>
+              <div className="space-y-1">
+                <span className="text-[11px] text-ink-muted">{t("Turn Interval")}</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={obsInterval}
+                  onChange={(e) => setObsInterval(e.target.value)}
+                  className="w-full rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
         <div className="space-y-1.5">
           <label className="font-medium text-ink-secondary">
             {t("Global Custom System Instructions")} <span className="text-ink-muted">{t("(injected into Block 0)")}</span>
@@ -343,6 +387,11 @@ export function ProviderTab({
                 expose_nanotask_mcp: acpExposeMcp,
                 mcp_tool_scope: acpMcpScope,
                 permission_mode: acpPermissionMode,
+              },
+              observer: {
+                enabled: obsEnabled,
+                model: obsModel.trim(),
+                turn_interval: Math.max(1, Number(obsInterval) || 3),
               },
               custom_system_prompt: customPrompt,
             });

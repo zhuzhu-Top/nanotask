@@ -501,44 +501,46 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
 
     fireEvent.click(screen.getByRole("button", { name: /^Policy$/i }));
     expect(screen.getByText(/Shell Execution Policy/i)).toBeInTheDocument();
-    // Live Mission Board & Phase Focus compact toggle
+    // Live Observer Banner & Workbench Tab
     act(() => {
       const cur = useAppStore.getState().snapshot.runs.run_demo;
       useAppStore.getState().applyServerMessages([
         { type: "state.run_detail", seq: useAppStore.getState().snapshot.seq, payload: { run: savedRun } },
         {
-        type: "state.patch",
-        seq: 120,
-        payload: {
+          type: "state.patch",
           seq: 120,
-          run_id: "run_demo",
-          summary: { ...cur, has_mission: true },
-          event: { seq: 120, run_id: "run_demo", timestamp: "", kind: "artifact.created", payload: { kind: "mission", data: {
-              goal: "Audit protocol framing",
-              phases: [
-                { id: "p1", title: "Locate entry", status: "completed", objective: "", outcome: "Found sub_104A20" },
-                { id: "p2", title: "Verify table", status: "in_progress", objective: "Dump 256B S-Box", outcome: "" },
-              ],
-              discoveries: [{ id: "d1", fact: "Magic 0x00020100", evidence: "cap:0x00", status: "verified" }],
-              dead_ends: ["Not PKCS7"],
-              open_questions: [],
-              replan_log: ["Added dynamic check"],
-            } } },
+          payload: {
+            seq: 120,
+            run_id: "run_demo",
+            summary: { ...cur, has_observer: true, observer_risk: "warn" },
+            event: {
+              seq: 120, run_id: "run_demo", timestamp: "", kind: "observer.updated",
+              payload: {
+                seq: 120, turn: 2, updated_at: "", model: "gemini-3-flash", status: "ready",
+                current_action: "正在分析自定义帧头格式",
+                decisions_and_deviations: ["模型临时切换为小端序尝试"],
+                file_intents: ["frame.py：校验魔数 0x00020100"],
+                risk_level: "warn",
+                risk_note: "注意确认字节序假设",
+                last_error: "",
+              },
+            },
+          },
         },
-      }]);
+      ]);
     });
-    expect(screen.getByTestId("mission-board")).toBeInTheDocument();
-    expect(screen.getByText(/Phase 2\/2 · Verify table/i)).toBeInTheDocument();
-    expect(screen.getByText(/Magic 0x00020100/i)).toBeInTheDocument();
+    expect(screen.getByTestId("observer-banner")).toBeInTheDocument();
+    expect(screen.getByText(/正在分析自定义帧头格式/)).toBeInTheDocument();
+    expect(screen.getByText(/模型临时切换为小端序尝试/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /View: Detailed/i }));
     expect(screen.getByRole("button", { name: /View: Phase Focus/i })).toBeInTheDocument();
     expect(screen.getByText(/1 tool step/i)).toBeInTheDocument();
 
-    // Top-level `mission` workbench tab opens dedicated Mission Control & Dynamic Plan view
-    fireEvent.click(screen.getByRole("button", { name: /^mission/i }));
-    expect(screen.getByText(/Mission Control & Dynamic Plan/i)).toBeInTheDocument();
-    expect(screen.getByText(/Phase Progress \(1\/2 completed\)/i)).toBeInTheDocument();
+    // Top-level `observer` workbench tab opens dedicated Observer & Side-Review view
+    fireEvent.click(screen.getByRole("button", { name: /^observer$/i }));
+    expect(screen.getByText(/独立旁观监工简报/)).toBeInTheDocument();
+    expect(screen.getByText(/零污染旁路审查会话/)).toBeInTheDocument();
   });
 
   it("executes semantic Debug Bridge actions deterministically", () => {
@@ -666,12 +668,12 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
               run_1: {
                 run_id: "run_1", thread_id: "th_multi", parent_run_id: null, role: "", background: false,
                 host_id: "local", model: "gemini-4-neon-high", status: "completed", turn: 1,
-                prompt_preview: "Turn 1", tool_call_count: 0, has_mission: false,
+                prompt_preview: "Turn 1", tool_call_count: 0, has_observer: false, observer_risk: "ok",
               },
               run_2: {
                 run_id: "run_2", thread_id: "th_multi", parent_run_id: null, role: "", background: false,
                 host_id: "local", model: "gemini-4-neon-high", status: "completed", turn: 1,
-                prompt_preview: "Turn 2", tool_call_count: 0, has_mission: false,
+                prompt_preview: "Turn 2", tool_call_count: 0, has_observer: false, observer_risk: "ok",
               },
             },
           },

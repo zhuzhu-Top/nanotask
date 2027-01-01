@@ -17,7 +17,6 @@ from nanotask.core.protocols import ProviderError
 from nanotask.packs.context import CacheFirstContextAssembler
 from nanotask.providers import OpenAIProvider
 from nanotask.server import ControlPlaneHub
-from nanotask.server.protocol import MissionView
 from nanotask.storage import SQLiteStore
 
 
@@ -137,7 +136,7 @@ async def test_fork_and_pins_survive_hydration(tmp_path: Path) -> None:
     assert handle is not None
     await handle.wait()
     view = hub.projection.snapshot.runs[first["run_id"]]
-    view.mission = MissionView(goal="finish project")
+    assert view.status == "completed"
     await hub.handle_command(cmd("cmd.context.pin", run_id=first["run_id"], fact="verified evidence"))
     fork = await hub.handle_command(cmd("cmd.run.fork", run_id=first["run_id"]))
     await hub.close()
@@ -151,7 +150,6 @@ async def test_fork_and_pins_survive_hydration(tmp_path: Path) -> None:
         continued = hub.supervisor.get(second["run_id"])
         assert continued is not None
         assert [m.plain_text() for m in continued.state.messages] == ["first", "first result", "continue"]
-        assert continued.state.pack_data["mission"]["goal"] == "finish project"
         assert continued.state.pinned_facts == ["verified evidence"]
         await continued.wait()
         await hub.handle_command(cmd("cmd.thread.delete", thread_id=fork["thread_id"]))
@@ -446,7 +444,7 @@ async def test_interrupted_run_recovers_turn_final_text_and_thread_history(tmp_p
         assert view.final_text == "Audit complete before reboot."
         from nanotask.server.thread_ops import collect_thread_context
 
-        msgs, _, _ = collect_thread_context(hub2.projection.snapshot, hub2._fork_contexts, "t_int")
+        msgs, _ = collect_thread_context(hub2.projection.snapshot, hub2._fork_contexts, "t_int")
         assert any("Audit complete before reboot." in m.plain_text() for m in msgs)
     finally:
         await hub2.close()

@@ -63,7 +63,11 @@ describe("workspace event projection", () => {
       event(6, "model.completed", { text: "", usage: { input: 20, cached: 5, output: 3 } }),
       event(7, "tool.completed", { call_id: "c", tool: "example", arguments: { x: 1 }, preview: "done", output: "full output" }),
       event(8, "artifact.created", { kind: "context.compacted" }),
-      event(9, "artifact.created", { kind: "mission", data: { goal: "test", phases: [{ id: "p", title: "Phase" }] } }),
+      event(9, "observer.updated", {
+        seq: 9, turn: 2, updated_at: "", model: "gemini-3-flash", status: "ready",
+        current_action: "正在核查协议解析", decisions_and_deviations: ["改用流式解析"],
+        file_intents: ["proto.py：重写帧解析"], risk_level: "warn", risk_note: "注意边界", last_error: "",
+      }),
       event(10, "artifact.created", { artifact_id: "a", kind: "text" }),
       event(11, "approval.requested", { approval_id: "approval" }),
       event(12, "human.requested", { reason: "verify" }),
@@ -78,10 +82,11 @@ describe("workspace event projection", () => {
     fixture(...events);
     const expected = store().runDetails.r;
     expect(store().snapshot.threads.r.title).toBe(`${"😀".repeat(42)} A...`);
-    expect(store().snapshot.runs.r).toMatchObject({ has_mission: true, tool_call_count: 1 });
+    expect(store().snapshot.runs.r).toMatchObject({ has_observer: true, observer_risk: "warn", tool_call_count: 1 });
     expect(expected).toMatchObject({ final_text: "answer", streaming_text: "", status: "running", can_resume: false,
       model: "selected-model", outcome: null,
-      error: "", pending_approval: null, human_request_reason: "", mission: { goal: "test", phases: [{ status: "planned" }] },
+      error: "", pending_approval: null, human_request_reason: "",
+      observer: { status: "ready", risk_level: "warn", current_action: "正在核查协议解析" },
       context: { compactions: 2, total_tokens: 23, occupancy_pct: 50, cache_hit_pct: 25, pinned_facts: ["fact"] },
       artifacts: [{ id: "a" }], tool_calls: [{ call_id: "c", arguments: { x: 1 }, output: "full output" }],
     });

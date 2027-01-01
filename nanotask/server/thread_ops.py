@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from nanotask.core import Message, new_id
-from nanotask.server.protocol import MissionView, RunView, ThreadView, UIStateSnapshot
+from nanotask.server.protocol import RunView, ThreadView, UIStateSnapshot
 from nanotask.storage import SQLiteStore
 
 if TYPE_CHECKING:
@@ -37,10 +37,10 @@ def collect_thread_context(
     thread_id: str,
     *,
     before: str | None = None,
-) -> tuple[list[Message], MissionView | None, list[str]]:
+) -> tuple[list[Message], list[str]]:
     thread = snapshot.threads.get(thread_id)
     if thread is None:
-        return [], None, []
+        return [], []
     fork = fork_contexts.get(thread_id, {})
     inherited = set(fork.get("run_ids", []))
     if before in inherited:
@@ -50,7 +50,6 @@ def collect_thread_context(
         Message.user(text, turn=0) if role == "user" else Message.assistant(text, turn=0)
         for role, text in fork.get("history", [])
     ]
-    mission = MissionView.model_validate(fork["mission"]) if fork.get("mission") else None
     facts: list[str] = list(fork.get("facts", []))
     for rid in thread.run_ids:
         if rid == before:
@@ -61,9 +60,8 @@ def collect_thread_context(
         if run is None:
             continue
         history.extend(extract_run_history(run))
-        mission = run.mission or mission
         facts = run.context.pinned_facts or facts
-    return history, mission, list(facts)
+    return history, list(facts)
 
 
 async def handle_thread_command(hub: ControlPlaneHub, kind: str, p: dict[str, Any]) -> dict[str, Any]:

@@ -6,7 +6,7 @@ import { resolveActiveBackend } from "./activeBackend";
 import { reduceRunEvent, summarizeTitle } from "./runProjection";
 
 export type PanelKind =
-  | "timeline" | "files" | "changes" | "mission" | "terminal" | "artifacts" | "context" | "subagents";
+  | "timeline" | "files" | "changes" | "observer" | "terminal" | "artifacts" | "context" | "subagents";
 export type ConnectionState = "disconnected" | "connecting" | "connected" | "auth_required" | "fixture";
 
 export interface ComposerAttachment {
@@ -102,6 +102,13 @@ const DEFAULT_SETTINGS: SettingsView = {
     clients: [],
     last_error: "",
   },
+  observer: {
+    enabled: true,
+    model: "",
+    turn_interval: 3,
+    min_interval_seconds: 8.0,
+    max_idle_seconds: 25.0,
+  },
   custom_system_prompt: "",
   skill_paths: [],
   skills: [],
@@ -142,7 +149,7 @@ function fixtureRun(event: RunEventView, settings: SettingsView): RunView {
     context: { estimated_tokens: 0, total_tokens: 0, compactions: 0,
       context_window_tokens: settings.policy.context_window_tokens, last_real_input_tokens: 0,
       last_cached_tokens: 0, occupancy_pct: 0, cache_hit_pct: 0, decayed_images: 0, pinned_facts: [] },
-    timeline: [], tool_calls: [], artifacts: [], mission: null,
+    timeline: [], tool_calls: [], artifacts: [], observer: null, side_review: null,
   };
 }
 
@@ -150,7 +157,9 @@ export function summarizeRun(run: RunView): RunSummary {
   const { run_id, thread_id, parent_run_id, role, background, host_id, model, status, turn } = run;
   return { run_id, thread_id, parent_run_id, role, background, host_id, model, status, turn,
     prompt_preview: Array.from(run.user_prompt).slice(0, 160).join(""),
-    tool_call_count: run.tool_calls.length, has_mission: run.mission !== null };
+    tool_call_count: run.tool_calls.length,
+    has_observer: run.observer !== null,
+    observer_risk: run.observer?.risk_level ?? "ok" };
 }
 
 function projectFixture(jsonlText: string) {

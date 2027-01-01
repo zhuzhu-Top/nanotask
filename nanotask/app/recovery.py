@@ -12,6 +12,8 @@ _RETRYABLE_EVENTS = frozenset({
     EventKind.MODEL_DELTA,
     EventKind.MODEL_COMPLETED,
     EventKind.HOOK_DECISION,
+    EventKind.OBSERVER_UPDATED,
+    EventKind.SIDE_REVIEW_UPDATED,
     EventKind.ERROR_RAISED,
 })
 _RESUMABLE_STATUSES = {RunStatus.RUNNING, RunStatus.WAITING_APPROVAL, RunStatus.NEED_HUMAN}

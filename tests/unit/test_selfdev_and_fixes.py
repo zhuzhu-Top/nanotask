@@ -113,7 +113,7 @@ async def test_active_worktree_switches_tools_and_cleans_artifact_paths(tmp_path
     assert "active_worktree" not in state.pack_data
 
 
-async def test_workspace_agents_md_rules_mission_update_and_read_lints(tmp_path: Path) -> None:
+async def test_workspace_agents_md_rules_and_read_lints(tmp_path: Path) -> None:
     (tmp_path / "AGENTS.md").write_text("# Project Rules\nAlways keep functions small.\n", encoding="utf-8")
     rules_dir = tmp_path / ".nanotask" / "rules"
     rules_dir.mkdir(parents=True)
@@ -130,13 +130,6 @@ async def test_workspace_agents_md_rules_mission_update_and_read_lints(tmp_path:
         ProviderResponse(
             text="",
             tool_calls=(
-                ToolCall(
-                    id="c1",
-                    name="mission_update",
-                    arguments={
-                        "phases": '[{"title":"Inspect bad.py","status":"completed"},{"title":"Fix unused import","status":"in_progress"}]'
-                    },
-                ),
                 ToolCall(id="c2", name="read_lints", arguments={"paths": ["bad.py"]}),
             ),
         ),
@@ -149,7 +142,7 @@ async def test_workspace_agents_md_rules_mission_update_and_read_lints(tmp_path:
     assert "[Workspace Rule: .nanotask/rules/style.md]" in harness.system_prompt
     assert "search_skills" in set(harness.engine.tools.names())
     assert "read_lints" in set(harness.engine.tools.names())
-    assert "mission_update" in set(harness.engine.tools.names())
+    assert "mission_update" not in set(harness.engine.tools.names())
 
     hub = ControlPlaneHub(
         harness=harness,
@@ -260,7 +253,8 @@ async def test_conditional_tool_mounting_and_opt_in_selfdev_toggle(tmp_path: Pat
         hosts=HostRegistry([HostConfig(id="local", mode="local", workspace=str(non_git))], discover_ssh_config=False),
     )
     tools1 = set(hub1._harness_for_host("local").engine.tools.names())
-    assert {"read_lints", "mission_update"} <= tools1
+    assert "read_lints" in tools1
+    assert "mission_update" not in tools1
     assert "worktree" not in tools1
     assert "selfdev_reload" not in tools1
     assert "host_list" not in tools1

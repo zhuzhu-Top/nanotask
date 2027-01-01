@@ -1,5 +1,5 @@
 import type {
-  AttachmentView, ContextMeterView, MissionView, RunEventView, RunView, TimelineEntry, ToolCallView,
+  AttachmentView, ContextMeterView, ObserverReportView, RunEventView, RunView, SideReviewView, TimelineEntry, ToolCallView,
 } from "../generated/protocol";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -54,28 +54,54 @@ function attachments(value: unknown): AttachmentView[] {
   });
 }
 
-function parseMission(data: Record<string, unknown>): MissionView | null {
-  const { goal = "", phases = [], discoveries = [], dead_ends = [], open_questions = [], replan_log = [] } = data;
-  const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every((s) => typeof s === "string");
-  if (typeof goal !== "string" || !Array.isArray(phases) || !Array.isArray(discoveries) ||
-      !strings(dead_ends) || !strings(open_questions) || !strings(replan_log)) return null;
-  const next: MissionView = { goal, phases: [], discoveries: [], dead_ends, open_questions, replan_log };
-  for (const phase of phases) {
-    if (!isRecord(phase)) return null;
-    const { id, title, status = "planned", objective = "", outcome = "" } = phase;
-    if (typeof id !== "string" || typeof title !== "string" || typeof objective !== "string" ||
-        typeof outcome !== "string" || (status !== "planned" && status !== "in_progress" &&
-        status !== "completed" && status !== "skipped")) return null;
-    next.phases.push({ id, title, status, objective, outcome });
+function parseObserver(data: Record<string, unknown>): ObserverReportView | null {
+  const status = data.status;
+  const risk = data.risk_level;
+  const strings = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
+  if (
+    (status !== "idle" && status !== "analyzing" && status !== "ready" && status !== "error") ||
+    (risk !== "ok" && risk !== "warn" && risk !== "alert")
+  ) {
+    return null;
   }
-  for (const discovery of discoveries) {
-    if (!isRecord(discovery)) return null;
-    const { id, fact, evidence = "", status = "verified" } = discovery;
-    if (typeof id !== "string" || typeof fact !== "string" || typeof evidence !== "string" ||
-        (status !== "verified" && status !== "hypothesis")) return null;
-    next.discoveries.push({ id, fact, evidence, status });
+  return {
+    seq: Number(data.seq ?? 0),
+    turn: Number(data.turn ?? 0),
+    updated_at: String(data.updated_at ?? ""),
+    model: String(data.model ?? ""),
+    status,
+    current_action: String(data.current_action ?? ""),
+    decisions_and_deviations: strings(data.decisions_and_deviations),
+    file_intents: strings(data.file_intents),
+    risk_level: risk,
+    risk_note: String(data.risk_note ?? ""),
+    last_error: String(data.last_error ?? ""),
+  };
+}
+
+function parseSideReview(data: Record<string, unknown>): SideReviewView | null {
+  const status = data.status;
+  if (status !== "idle" && status !== "active" && status !== "thinking" && status !== "resolved") {
+    return null;
   }
-  return next;
+  const rawMsgs = Array.isArray(data.messages) ? data.messages : [];
+  const messages = rawMsgs.flatMap((m) => {
+    if (!isRecord(m) || (m.role !== "user" && m.role !== "assistant")) return [];
+    const role: "user" | "assistant" = m.role;
+    return [{ role, text: String(m.text ?? ""), created_at: String(m.created_at ?? "") }];
+  });
+  return {
+    review_id: String(data.review_id ?? ""),
+    run_id: String(data.run_id ?? ""),
+    thread_id: String(data.thread_id ?? ""),
+    paused_at_turn: Number(data.paused_at_turn ?? 0),
+    status,
+    resolution: String(data.resolution ?? ""),
+    model: String(data.model ?? ""),
+    messages,
+    draft_instruction: String(data.draft_instruction ?? ""),
+    error: String(data.error ?? ""),
+  };
 }
 
 function appendTimeline(run: RunView, event: RunEventView, fields: Partial<TimelineEntry>): TimelineEntry[] {
@@ -195,12 +221,17 @@ export function reduceRunEvent(run: RunView, event: RunEventView): RunView {
       const kind = String(p.kind ?? "text");
       const data = record(p.data);
       if (kind === "context.compacted") return { ...run, context: { ...run.context, compactions: run.context.compactions + 1 } };
-      if (kind === "mission") {
-        const mission = parseMission(data);
-        return mission ? { ...run, mission } : run;
-      }
+      if (kind === "mission") return run;
       return { ...run, artifacts: [...run.artifacts, { id: String(p.artifact_id ?? ""), kind,
         title: String(p.title ?? ""), path: String(p.path ?? ""), mime_type: "", data }] };
+    }
+    case "observer.updated": {
+      const observer = parseObserver(p);
+      return observer ? { ...run, observer } : run;
+    }
+    case "side_review.updated": {
+      const side_review = parseSideReview(p);
+      return side_review ? { ...run, side_review } : run;
     }
     case "approval.requested":
       return { ...run, status: "waiting_approval", pending_approval: {

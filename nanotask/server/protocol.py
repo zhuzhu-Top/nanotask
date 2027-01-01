@@ -152,11 +152,20 @@ class GatewaySettingsView(ProtocolModel):
     last_error: str = ""
 
 
+class ObserverSettingsView(ProtocolModel):
+    enabled: bool = True
+    model: str = ""
+    turn_interval: int = 3
+    min_interval_seconds: float = 8.0
+    max_idle_seconds: float = 25.0
+
+
 class SettingsView(ProtocolModel):
     execution_mode: Literal["provider", "acp"] = "provider"
     provider: ProviderSettingsView = Field(default_factory=ProviderSettingsView)
     acp: AcpSettingsView = Field(default_factory=AcpSettingsView)
     gateway: GatewaySettingsView = Field(default_factory=GatewaySettingsView)
+    observer: ObserverSettingsView = Field(default_factory=ObserverSettingsView)
     custom_system_prompt: str = ""
     skill_paths: list[str] = Field(default_factory=list)
     skills: list[SkillItemView] = Field(default_factory=list)
@@ -174,28 +183,37 @@ class SettingsView(ProtocolModel):
         return self.acp.healthy if effective == "acp" else self.provider.healthy
 
 
-class MissionPhaseView(ProtocolModel):
-    id: str
-    title: str
-    status: Literal["planned", "in_progress", "completed", "skipped"] = "planned"
-    objective: str = ""
-    outcome: str = ""
+class ObserverReportView(ProtocolModel):
+    seq: int = 0
+    turn: int = 0
+    updated_at: str = ""
+    model: str = ""
+    status: Literal["idle", "analyzing", "ready", "error"] = "idle"
+    current_action: str = ""
+    decisions_and_deviations: list[str] = Field(default_factory=list)
+    file_intents: list[str] = Field(default_factory=list)
+    risk_level: Literal["ok", "warn", "alert"] = "ok"
+    risk_note: str = ""
+    last_error: str = ""
 
 
-class MissionDiscoveryView(ProtocolModel):
-    id: str
-    fact: str
-    evidence: str = ""
-    status: Literal["verified", "hypothesis"] = "verified"
+class SideReviewMessageView(ProtocolModel):
+    role: Literal["user", "assistant"]
+    text: str
+    created_at: str = ""
 
 
-class MissionView(ProtocolModel):
-    goal: str = ""
-    phases: list[MissionPhaseView] = Field(default_factory=list)
-    discoveries: list[MissionDiscoveryView] = Field(default_factory=list)
-    dead_ends: list[str] = Field(default_factory=list)
-    open_questions: list[str] = Field(default_factory=list)
-    replan_log: list[str] = Field(default_factory=list)
+class SideReviewView(ProtocolModel):
+    review_id: str = ""
+    run_id: str = ""
+    thread_id: str = ""
+    paused_at_turn: int = 0
+    status: Literal["idle", "active", "thinking", "resolved"] = "idle"
+    resolution: str = ""
+    model: str = ""
+    messages: list[SideReviewMessageView] = Field(default_factory=list)
+    draft_instruction: str = ""
+    error: str = ""
 
 
 class ArtifactView(ProtocolModel):
@@ -310,7 +328,8 @@ class RunView(ProtocolModel):
     timeline: list[TimelineEntry] = Field(default_factory=list)
     tool_calls: list[ToolCallView] = Field(default_factory=list)
     artifacts: list[ArtifactView] = Field(default_factory=list)
-    mission: MissionView | None = None
+    observer: ObserverReportView | None = None
+    side_review: SideReviewView | None = None
 
 
 class WorkspaceMetadata(ProtocolModel):
@@ -341,7 +360,8 @@ class RunSummary(ProtocolModel):
     turn: int
     prompt_preview: str = Field(max_length=160)
     tool_call_count: int
-    has_mission: bool
+    has_observer: bool = False
+    observer_risk: Literal["ok", "warn", "alert"] = "ok"
 
 
 class WorkspaceSnapshot(WorkspaceMetadata):
@@ -418,6 +438,10 @@ class ClientCommand(ProtocolModel):
         "cmd.gateway.client.create",
         "cmd.gateway.client.delete",
         "cmd.gateway.refresh_usage",
+        "cmd.observer.refresh",
+        "cmd.observer.pause_and_review",
+        "cmd.observer.review_chat",
+        "cmd.observer.resolve_review",
         "debug.telemetry",
         "debug.action_ack",
     ]

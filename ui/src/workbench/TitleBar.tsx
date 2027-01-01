@@ -23,7 +23,7 @@ interface Props {
   hostsCount: number;
   visibleTabs: PanelKind[];
   currentTab: PanelKind;
-  missionBadge: string;
+  observerRisk: "ok" | "warn" | "alert" | "";
   runningSubagentsCount: number;
   bottomTerminalOpen: boolean;
   runningTerminalsCount: number;
@@ -45,7 +45,7 @@ export function TitleBar({
   hostsCount,
   visibleTabs,
   currentTab,
-  missionBadge,
+  observerRisk,
   runningSubagentsCount,
   bottomTerminalOpen,
   runningTerminalsCount,
@@ -111,14 +111,12 @@ export function TitleBar({
               }`}
             >
               {t(tab)}
-              {tab === "mission" && missionBadge && (
+              {tab === "observer" && observerRisk && observerRisk !== "ok" && (
                 <span
-                  className={`inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono text-[10px] ${
-                    isSelected ? "bg-accent-ink/20 text-accent-ink" : "bg-accent-soft text-accent"
+                  className={`inline-flex h-2 w-2 rounded-full ${
+                    observerRisk === "alert" ? "bg-bad" : "bg-warn"
                   }`}
-                >
-                  {missionBadge}
-                </span>
+                />
               )}
               {tab === "subagents" && runningSubagentsCount > 0 && (
                 <span

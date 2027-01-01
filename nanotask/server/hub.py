@@ -58,6 +58,7 @@ from nanotask.server.host_ops import (
     persist_hosts_state,
     probe_host_target,
 )
+from nanotask.server.observer import ObserverService
 from nanotask.server.projection import UIProjection
 from nanotask.server.protocol import (
     ClientCommand,
@@ -75,6 +76,7 @@ from nanotask.server.provider_ops import (
     settings_from_harness,
     try_mutate_provider_in_place,
 )
+from nanotask.server.review_ops import handle_observer_command
 from nanotask.server.run_ops import (
     can_resume_run,
     fork_run,
@@ -143,6 +145,7 @@ class ControlPlaneHub:
         self._clients: dict[str, WSSender] = {}
         self._broadcast_seq = 0
         self._lock = asyncio.Lock()
+        self.observer = ObserverService(self, emit_event=self.emit_server_event)
         self.harness.event_bus.add_listener(self._on_run_event)
 
     async def hydrate_from_store(self, *, max_runs: int = 30) -> None:
@@ -230,6 +233,8 @@ class ControlPlaneHub:
             return await self._handle_skills_command(cmd.type, p)
         if cmd.type.startswith("cmd.gateway."):
             return await self._handle_gateway_command(cmd.type, p)
+        if cmd.type.startswith("cmd.observer."):
+            return await handle_observer_command(self, cmd.type, p)
         return await self._handle_misc_command(cmd.type, p)
 
     async def _handle_gateway_command(self, kind: str, p: dict[str, Any]) -> dict[str, Any]:
@@ -597,6 +602,17 @@ class ControlPlaneHub:
                 payload=RunDetail(run=run).model_dump(mode="json"),
             ).model_dump(mode="json"))
 
+    def observer_base_provider(self) -> Provider | None:
+        if not self.harness.is_acp:
+            return self.harness.engine.provider
+        if self._provider is not None:
+            return self._provider
+        return None
+
+    async def emit_server_event(self, run_id: str, kind: EventKind, payload: dict[str, Any]) -> None:
+        event = await self.harness.store.append_event(run_id, kind, payload)
+        await self._on_run_event(event)
+
     async def _on_run_event(self, event: RunEvent) -> None:
         async with self._lock:
             # A command can mutate state and then await persistence before its broadcast.
@@ -617,6 +633,7 @@ class ControlPlaneHub:
             patch = self.projection.apply_event(event, can_resume=can_resume)
             msg = ServerMessage(type="state.patch", seq=patch["seq"], payload=patch).model_dump(mode="json")
             await self._broadcast_locked(msg)
+        self.observer.notify_event(event)
 
     async def broadcast_snapshot(self) -> None:
         await self._broadcast_snapshot()
@@ -718,6 +735,7 @@ class ControlPlaneHub:
         if self._acp_probe_task is not None and not self._acp_probe_task.done():
             self._acp_probe_task.cancel()
         self.harness.event_bus.remove_listener(self._on_run_event)
+        await self.observer.close()
         await self.supervisor.close()
         await self.subagents.close_all()
         await self.processes.close()

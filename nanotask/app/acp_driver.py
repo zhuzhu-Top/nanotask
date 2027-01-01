@@ -22,7 +22,6 @@ from nanotask.app.acp_helpers import (
     ActiveTurnState,
     ApprovalDecision,
     apply_session_options,
-    build_mission_from_steps,
     build_prompt_blocks,
     extract_chunk_text,
     extract_latest_user,
@@ -446,8 +445,6 @@ class AcpRunDriver:
                     **turn_ctx.tool_args.get(norm.call_id, {}),
                     **norm.arguments,
                 }
-            if norm.name in {"Run update_steps", "update_steps"}:
-                await self._maybe_emit_mission_from_steps(state, turn_ctx, norm.arguments.get("steps"))
             if norm.status in {"completed", "failed", "error"} and norm.call_id not in turn_ctx.completed_tools:
                 turn_ctx.completed_tools.add(norm.call_id)
                 merged_args = turn_ctx.tool_args.get(norm.call_id, norm.arguments)
@@ -491,28 +488,6 @@ class AcpRunDriver:
                         "estimated_tokens": used if isinstance(used, int) else 0,
                     },
                 )
-
-    async def _maybe_emit_mission_from_steps(
-        self,
-        state: RunState,
-        turn_ctx: ActiveTurnState,
-        raw_steps: Any,
-    ) -> None:
-        sig, mission_data = build_mission_from_steps(state, raw_steps, turn_ctx.last_mission_sig)
-        if mission_data is None:
-            return
-        turn_ctx.last_mission_sig = sig
-        await self._emit(
-            state,
-            EventKind.ARTIFACT_CREATED,
-            {
-                "artifact_id": new_id("art"),
-                "kind": "mission",
-                "title": "Mission Plan",
-                "path": "",
-                "data": mission_data,
-            },
-        )
 
     async def _on_permission(
         self,

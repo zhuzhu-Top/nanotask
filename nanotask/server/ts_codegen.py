@@ -152,11 +152,20 @@ export interface GatewaySettingsView {
   last_error: string;
 }
 
+export interface ObserverSettingsView {
+  enabled: boolean;
+  model: string;
+  turn_interval: number;
+  min_interval_seconds: number;
+  max_idle_seconds: number;
+}
+
 export interface SettingsView {
   execution_mode: ExecutionMode;
   provider: ProviderSettingsView;
   acp: AcpSettingsView;
   gateway: GatewaySettingsView;
+  observer: ObserverSettingsView;
   custom_system_prompt: string;
   skill_paths: string[];
   skills: SkillItemView[];
@@ -164,28 +173,37 @@ export interface SettingsView {
   policy: PolicySettingsView;
 }
 
-export interface MissionPhaseView {
-  id: string;
-  title: string;
-  status: "planned" | "in_progress" | "completed" | "skipped";
-  objective: string;
-  outcome: string;
+export interface ObserverReportView {
+  seq: number;
+  turn: number;
+  updated_at: string;
+  model: string;
+  status: "idle" | "analyzing" | "ready" | "error";
+  current_action: string;
+  decisions_and_deviations: string[];
+  file_intents: string[];
+  risk_level: "ok" | "warn" | "alert";
+  risk_note: string;
+  last_error: string;
 }
 
-export interface MissionDiscoveryView {
-  id: string;
-  fact: string;
-  evidence: string;
-  status: "verified" | "hypothesis";
+export interface SideReviewMessageView {
+  role: "user" | "assistant";
+  text: string;
+  created_at: string;
 }
 
-export interface MissionView {
-  goal: string;
-  phases: MissionPhaseView[];
-  discoveries: MissionDiscoveryView[];
-  dead_ends: string[];
-  open_questions: string[];
-  replan_log: string[];
+export interface SideReviewView {
+  review_id: string;
+  run_id: string;
+  thread_id: string;
+  paused_at_turn: number;
+  status: "idle" | "active" | "thinking" | "resolved";
+  resolution: string;
+  model: string;
+  messages: SideReviewMessageView[];
+  draft_instruction: string;
+  error: string;
 }
 
 export interface ArtifactView {
@@ -302,7 +320,8 @@ export interface RunView {
   timeline: TimelineEntry[];
   tool_calls: ToolCallView[];
   artifacts: ArtifactView[];
-  mission: MissionView | null;
+  observer: ObserverReportView | null;
+  side_review: SideReviewView | null;
 }
 
 export interface RunSummary {
@@ -317,7 +336,8 @@ export interface RunSummary {
   turn: number;
   prompt_preview: string;
   tool_call_count: number;
-  has_mission: boolean;
+  has_observer: boolean;
+  observer_risk: "ok" | "warn" | "alert";
 }
 
 export interface WorkspaceSnapshot {
@@ -402,6 +422,10 @@ export type ClientCommandType =
   | "cmd.gateway.client.create"
   | "cmd.gateway.client.delete"
   | "cmd.gateway.refresh_usage"
+  | "cmd.observer.refresh"
+  | "cmd.observer.pause_and_review"
+  | "cmd.observer.review_chat"
+  | "cmd.observer.resolve_review"
   | "debug.telemetry"
   | "debug.action_ack";
 

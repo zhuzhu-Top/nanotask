@@ -17,7 +17,7 @@ _SLOW_MODULES: dict[str, int] = {
 _INTEGRATION_TESTS: set[str] = {
     "test_git_snapshot_preview_gives_clear_error_when_workspace_is_not_git",
     "test_active_worktree_switches_tools_and_cleans_artifact_paths",
-    "test_workspace_agents_md_rules_mission_update_and_read_lints",
+    "test_workspace_agents_md_rules_and_read_lints",
     "test_selfdev_worktree_verify_apply_and_rollback_ref",
     "test_worktree_custom_verify_json_and_restart_recovery",
     "test_selfdev_reload_endpoint_requires_supervisor",

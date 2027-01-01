@@ -231,12 +231,6 @@ async def test_acp_hub_run_approval_and_projection(monkeypatch: pytest.MonkeyPat
         assert view2.context.occupancy_pct == 78.1
         assert view2.context.cache_hit_pct == 98.7
         assert view2.context.total_tokens == 2755000
-        assert view2.mission is not None
-        assert [(p.title, p.status) for p in view2.mission.phases] == [
-            ("Step A", "completed"),
-            ("Step B", "in_progress"),
-            ("Step C", "planned"),
-        ]
 
         # A run that fails AFTER a completed tool call must still be resumable from checkpoint!
         from nanotask.acp import AcpError

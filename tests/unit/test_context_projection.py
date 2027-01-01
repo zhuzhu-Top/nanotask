@@ -22,9 +22,7 @@ from nanotask.storage import SQLiteStore
 async def test_context_tools_project_live_and_replay() -> None:
     provider = ReplayProvider([
         ProviderResponse(
-            tool_calls=(ToolCall(id="phase", name="mission_update", arguments={
-                "goal": "Use UTC", "fold_completed_phase": True,
-            }),),
+            tool_calls=(ToolCall(id="pin", name="read", arguments={"path": "a.txt"}),),
             usage=TokenUsage(input_tokens=20, output_tokens=5, cached_tokens=10),
         ),
         ProviderResponse(text="Done", usage=TokenUsage(output_tokens=10)),
@@ -33,12 +31,12 @@ async def test_context_tools_project_live_and_replay() -> None:
         ContextPack(context_window_tokens=4096)
     ).build()
     live = UIProjection()
-    observed: list[tuple[str, str, int]] = []
+    observed: list[tuple[str, int]] = []
 
     def listener(event: RunEvent) -> None:
         live.apply_event(event)
         view = live.snapshot.runs[event.run_id]
-        observed.append((event.kind.value, view.mission.goal if view.mission else "", view.context.compactions))
+        observed.append((event.kind.value, view.context.compactions))
 
     harness.event_bus.add_listener(listener)
     await harness.start(
@@ -47,16 +45,12 @@ async def test_context_tools_project_live_and_replay() -> None:
     ).wait()
     run = live.snapshot.runs["r"]
     assert run.context.total_tokens == 35  # Cached tokens are already included in input.
-    assert run.context.compactions == 1
     assert run.context.context_window_tokens == 4096
     assert run.context.cache_hit_pct == 50.0
-    assert (EventKind.ARTIFACT_CREATED.value, "Use UTC", 0) in observed
-    assert (EventKind.ARTIFACT_CREATED.value, "Use UTC", 1) in observed
     assert run.artifacts == []  # Context metadata does not clutter the artifact panel.
 
     replay = UIProjection().apply_events(await harness.store.list_events("r"))
     assert replay.runs["r"].context == run.context
-    assert replay.runs["r"].mission == run.mission
 
 
 async def test_read_only_nudge_changes_ephemeral_tail_only() -> None:
@@ -69,8 +63,7 @@ async def test_read_only_nudge_changes_ephemeral_tail_only() -> None:
     assert late.system_prompt == early.system_prompt == "rules"
     assert late.messages == early.messages == state.messages
     assert not early.ephemeral_tail
-    assert "file paths and line-number evidence" in late.ephemeral_tail[-1]
-    assert "mission_update(add_discoveries=...)" in late.ephemeral_tail[-1]
+    assert "Avoid rereading the same files" in late.ephemeral_tail[-1]
     state.metadata["read_only"] = False
     assert not (await assembler.build(state, [])).ephemeral_tail
 

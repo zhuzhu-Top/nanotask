@@ -5,7 +5,7 @@ import { t } from "../i18n";
 import { NT_DRAG_MIME, type TreeEntry } from "../shared/workspaceTypes";
 import { useAppStore, type ComposerAttachment } from "../store/useAppStore";
 import { apiFetch } from "../transport/apiClient";
-import { MissionBoard } from "./MissionBoard";
+import { ObserverBanner } from "./ObserverBanner";
 import { RunCard } from "./RunCard";
 import { SystemPromptBar } from "./SystemPromptBar";
 import { TimelineComposer } from "./TimelineComposer";
@@ -29,7 +29,9 @@ interface Props {
   onFork?: (runId: string, atTurn?: number) => void;
   onHumanRespond?: (runId: string, text: string) => void;
   onOpenFile?: (path: string, host?: string) => void;
-  onOpenMission?: () => void;
+  onOpenObserver?: () => void;
+  onRefreshObserver?: (runId: string) => void;
+  onPauseAndReview?: (runId: string) => void;
   onRequestRestore?: (runId: string, snapshotId: string, prompt: string) => void;
 }
 
@@ -63,7 +65,9 @@ export function TimelinePanel({
   onFork,
   onHumanRespond,
   onOpenFile,
-  onOpenMission,
+  onOpenObserver,
+  onRefreshObserver,
+  onPauseAndReview,
   onRequestRestore,
 }: Props) {
   const input = useAppStore((s) => s.composerDraft);
@@ -272,7 +276,7 @@ export function TimelinePanel({
     if (activeRun && activeRun.status !== "created") setSubmitting(false);
   }, [activeRun?.run_id, activeRun?.status]);
 
-  const latestMission = [...runs].reverse().find((r) => r.mission)?.mission ?? null;
+  const latestObservedRun = [...runs].reverse().find((r) => r.observer || r.side_review || r.status === "running") ?? activeRun;
 
   return (
     <div
@@ -300,10 +304,18 @@ export function TimelinePanel({
         </div>
       )}
 
-      {latestMission && (
+      {latestObservedRun && (
         <div className="shrink-0 border-b border-line bg-canvas/95 px-4 py-2 sm:px-6">
           <div className="mx-auto w-full" style={{ maxWidth: "var(--nt-read-width)" }}>
-            <MissionBoard mission={latestMission} defaultExpanded onOpenMissionPanel={onOpenMission} />
+            <ObserverBanner
+              runId={latestObservedRun.run_id}
+              runStatus={latestObservedRun.status}
+              observer={latestObservedRun.observer}
+              sideReview={latestObservedRun.side_review}
+              onRefresh={() => onRefreshObserver?.(latestObservedRun.run_id)}
+              onPauseAndReview={() => onPauseAndReview?.(latestObservedRun.run_id)}
+              onOpenPanel={() => onOpenObserver?.()}
+            />
           </div>
         </div>
       )}

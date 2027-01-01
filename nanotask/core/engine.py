@@ -227,6 +227,13 @@ class RunEngine:
                 await self._save_checkpoint(state, prompt_ctx.manifest)
                 return
             await self._save_checkpoint(state, prompt_ctx.manifest)
+            if state.metadata.pop("pause_requested", False):
+                state.status = RunStatus.NEED_HUMAN
+                state.outcome = RunOutcome.NEED_HUMAN
+                state.final_text = "已暂停，等待旁路审查结论"
+                await self._emit(state, EventKind.HUMAN_REQUESTED, {"reason": state.final_text})
+                await self._save_checkpoint(state, prompt_ctx.manifest)
+                return
 
     async def _call_model(
         self, state: RunState, prompt_ctx: PromptContext, cancel: CancellationToken

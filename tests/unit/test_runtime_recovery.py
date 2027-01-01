@@ -60,7 +60,6 @@ async def test_approval_recovery_preserves_state_and_never_replays(
 
     def bootstrap(state: RunState) -> BootstrapResult:
         boot_calls.append(state.run_id)
-        assert state.pack_data["mission"]["goal"] == "test recovery"
         state.pack_data["dynamic_discovery"] = {"one"}
         return BootstrapResult(pinned_facts=("observed",))
 
@@ -85,7 +84,7 @@ async def test_approval_recovery_preserves_state_and_never_replays(
     supervisor = RunSupervisor()
     handle = supervisor.start(
         start, "run tools", parts=(ImagePart("example.png", data_b64="AA=="),),
-        thread_id="thread-test", mission={"goal": "test recovery"}, pinned_facts=["seed"],
+        thread_id="thread-test", pinned_facts=["seed"],
         metadata={"workspace": "example"}, deps={"mode": object()},
     )
     paused = await handle.wait()
@@ -115,7 +114,7 @@ async def test_approval_recovery_preserves_state_and_never_replays(
         assert handle.state.messages[-1].tool_call_id == "a"
         assert handle.state.artifacts[0].title == "written once"
         assert handle.state.metadata == {"workspace": "example"}
-        assert handle.state.pack_data == {"mission": {"goal": "test recovery"}, "dynamic_discovery": {"one"}}
+        assert handle.state.pack_data == {"dynamic_discovery": {"one"}}
         assert handle.state.pinned_facts == ["seed", "observed"]
 
         with pytest.raises(RuntimeError, match="matching pending"):

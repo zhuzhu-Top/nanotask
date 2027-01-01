@@ -1,4 +1,4 @@
-"""Pure helper functions for AcpRunDriver prompt building, usage mapping, and Mission steps."""
+"""Pure helper functions for AcpRunDriver prompt building and usage mapping."""
 
 from __future__ import annotations
 
@@ -28,7 +28,6 @@ class ActiveTurnState:
     tool_args: dict[str, dict[str, Any]] = field(default_factory=dict)
     tool_started_at: dict[str, float] = field(default_factory=dict)
     active_session_id: str = ""
-    last_mission_sig: tuple[tuple[str, str], ...] = ()
 
 
 async def apply_session_options(
@@ -132,52 +131,3 @@ def select_permission_outcome(
     if allow and options:
         return {"outcome": {"outcome": "selected", "optionId": options[0].option_id}}
     return {"outcome": {"outcome": "cancelled"}}
-
-
-def build_mission_from_steps(
-    state: RunState,
-    raw_steps: Any,
-    last_sig: tuple[tuple[str, str], ...],
-) -> tuple[tuple[tuple[str, str], ...], dict[str, Any] | None]:
-    if not isinstance(raw_steps, list):
-        return last_sig, None
-    status_map = {
-        "done": "completed",
-        "completed": "completed",
-        "in_progress": "in_progress",
-        "running": "in_progress",
-        "active": "in_progress",
-        "skipped": "skipped",
-        "cancelled": "skipped",
-    }
-    phases: list[dict[str, str]] = []
-    sig_items: list[tuple[str, str]] = []
-    for idx, item in enumerate(raw_steps, start=1):
-        if not isinstance(item, Mapping):
-            continue
-        title = str(item.get("title") or "").strip()
-        if not title:
-            continue
-        raw_st = str(item.get("status") or "pending").strip().casefold()
-        phase_status = status_map[raw_st] if raw_st in status_map else "planned"
-        phases.append({
-            "id": f"step_{idx}",
-            "title": title,
-            "status": phase_status,
-            "objective": "",
-            "outcome": "",
-        })
-        sig_items.append((title, phase_status))
-    sig = tuple(sig_items)
-    if not phases or sig == last_sig:
-        return last_sig, None
-    _, disp, _ = extract_latest_user(state)
-    goal = disp.strip().splitlines()[0][:120] if disp.strip() else "Mission Plan"
-    return sig, {
-        "goal": goal,
-        "phases": phases,
-        "discoveries": [],
-        "dead_ends": [],
-        "open_questions": [],
-        "replan_log": [],
-    }

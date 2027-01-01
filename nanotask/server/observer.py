@@ -1,0 +1,329 @@
+"""Decoupled, read-only ObserverService that streams live Chinese supervision reports from RunEvents."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+from nanotask.core import EventKind, Message, Provider, ReplayProvider, RunEvent, utc_now_iso
+from nanotask.providers import AntigravityProvider, OpenAIProvider
+from nanotask.server.protocol import ObserverReportView, ObserverSettingsView, RunView
+
+if TYPE_CHECKING:
+    from nanotask.server.hub import ControlPlaneHub
+
+_WRITE_TOOLS = frozenset({"write", "edit", "apply_patch", "move", "delete", "host_transfer"})
+_FAST_ANTIGRAVITY_MODELS = (
+    "gemini-3-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-thinking",
+    "gemini-4-neon-low",
+    "gemini-4-carbon-low",
+)
+
+_OBSERVER_SYSTEM_PROMPT = (
+    "你是 NanoTask 的「独立旁观监工」审计助手（只读旁观，不干预执行）。\n"
+    "你的职责是把执行 Agent（可能使用英文思考）的最近动作、意图、以及方案外临时决定翻译提炼成高信噪比的简体中文实时简报。\n"
+    "重点盯防：执行 Agent 是否遇到了未提及的新问题并擅自拍脑袋绕路/降级/改接口/删测试/加临时 hack。\n"
+    "严格只输出合法 JSON 对象，字段如下：\n"
+    "{\n"
+    '  "current_action": "1-2句简体中文，概括执行 Agent 此刻在做什么、验证什么",\n'
+    '  "decisions_and_deviations": ["列出关键中间决策与方案外偏差/妥协（最多6条；保留重要历史偏差，无则空数组）"],\n'
+    '  "file_intents": ["文件路径：为什么改或查它（最多6条）"],\n'
+    '  "risk_level": "ok | warn | alert",\n'
+    '  "risk_note": "无风险留空字符串；有偏离、连续试错或潜在副作用时用1句直白提醒"\n'
+    "}"
+)
+
+
+@dataclass(slots=True)
+class _RunWatchState:
+    last_observed_seq: int = 0
+    last_observed_turn: int = 0
+    last_run_at: float = 0.0
+    error_streak: int = 0
+    pending_write: bool = False
+    pending_recheck: bool = False
+    task: asyncio.Task[None] | None = None
+    buffered: list[RunEvent] = field(default_factory=list)
+
+
+def pick_observer_model(hub: ControlPlaneHub, cfg: ObserverSettingsView) -> str:
+    explicit = cfg.model.strip()
+    if explicit:
+        return explicit
+    prov = hub._settings.provider
+    if hub._settings.execution_mode == "provider" and prov.kind == "antigravity":
+        avail = set(prov.available_models)
+        for cand in _FAST_ANTIGRAVITY_MODELS:
+            if cand in avail:
+                return cand
+        return prov.model
+    return hub._settings.active_model()
+
+
+def clone_observer_provider(
+    base: Provider | None, target_model: str
+) -> tuple[Provider | None, bool]:
+    if base is None:
+        return None, False
+    if isinstance(base, ReplayProvider):
+        return None, False
+    chosen = target_model.strip()
+    if not chosen:
+        return base, False
+    with_model_fn = getattr(base, "with_model", None)
+    if callable(with_model_fn):
+        cloned: Any = with_model_fn(chosen)
+        owns = cloned is not base
+        if isinstance(cloned, AntigravityProvider):
+            cloned.reasoning_effort = "low"
+        elif isinstance(cloned, OpenAIProvider) and cloned.reasoning_effort not in {"off", "minimal", "low"}:
+            cloned.reasoning_effort = "low"
+        return cast(Provider, cloned), owns
+    return base, False
+
+
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    s = text.strip()
+    if "```" in s:
+        for chunk in s.split("```"):
+            cleaned = chunk.removeprefix("json").strip()
+            if cleaned.startswith("{") and cleaned.endswith("}"):
+                s = cleaned
+                break
+    start = s.find("{")
+    end = s.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        loaded = json.loads(s[start : end + 1])
+        return loaded if isinstance(loaded, dict) else None
+    except ValueError:
+        return None
+
+
+def _summarize_events(events: list[RunEvent]) -> str:
+    lines: list[str] = []
+    for ev in events[-32:]:
+        p = ev.payload
+        k = ev.kind
+        if k == EventKind.TURN_STARTED:
+            lines.append(f"--- Turn {p.get('turn')} ---")
+        elif k == EventKind.MODEL_COMPLETED:
+            rs = str(p.get("reasoning_summary") or "").strip()[:700]
+            txt = str(p.get("text") or "").strip()[:500]
+            tcs = p.get("tool_calls") or []
+            if rs:
+                lines.append(f"[思考] {rs}")
+            if txt:
+                lines.append(f"[回复] {txt}")
+            if tcs:
+                lines.append(f"[调用工具] {', '.join(str(x) for x in tcs)}")
+        elif k == EventKind.TOOL_STARTED:
+            args = p.get("arguments") or {}
+            compact_args = {
+                ak: (str(av)[:180] if isinstance(av, str) else av)
+                for ak, av in (args.items() if isinstance(args, Mapping) else ())
+                if ak in {"path", "host", "command", "cwd", "role", "scope", "action"}
+            }
+            lines.append(f"-> {p.get('tool')} {json.dumps(compact_args, ensure_ascii=False)}")
+        elif k == EventKind.TOOL_COMPLETED:
+            err = " [ERROR]" if p.get("is_error") else ""
+            out = str(p.get("preview") or p.get("output") or "")[:400]
+            lines.append(f"<- {p.get('tool')}{err}: {out}")
+        elif k == EventKind.ARTIFACT_CREATED and p.get("kind") == "diff":
+            data = p.get("data") or {}
+            diff = str(data.get("diff") or "")[:360] if isinstance(data, Mapping) else ""
+            lines.append(f"[Diff] {p.get('path')}: {diff}")
+    return "\n".join(lines)
+
+
+class ObserverService:
+    """Subscribes to RunEvents asynchronously and emits concise Chinese ObserverReportView updates."""
+
+    def __init__(
+        self,
+        hub: ControlPlaneHub,
+        *,
+        emit_event: Callable[[str, EventKind, dict[str, Any]], Awaitable[None]],
+        provider_override: Provider | None = None,
+    ) -> None:
+        self._hub = hub
+        self._emit_event = emit_event
+        self._provider_override = provider_override
+        self._watches: dict[str, _RunWatchState] = {}
+
+    def notify_event(self, event: RunEvent) -> None:
+        if event.kind in {
+            EventKind.MODEL_DELTA,
+            EventKind.CHECKPOINT_SAVED,
+            EventKind.HOOK_DECISION,
+            EventKind.OBSERVER_UPDATED,
+            EventKind.SIDE_REVIEW_UPDATED,
+        }:
+            return
+        cfg = self._hub._settings.observer
+        if not cfg.enabled:
+            return
+        run = self._hub.projection.snapshot.runs.get(event.run_id)
+        if run is None or run.parent_run_id is not None:
+            return
+        if self._provider_override is None:
+            base = self._hub.observer_base_provider()
+            if base is None or isinstance(base, ReplayProvider):
+                return
+
+        ws = self._watches.setdefault(event.run_id, _RunWatchState())
+        ws.buffered.append(event)
+        if event.kind == EventKind.TOOL_COMPLETED:
+            tname = str(event.payload.get("tool") or "")
+            if tname in _WRITE_TOOLS:
+                ws.pending_write = True
+            ws.error_streak = (ws.error_streak + 1) if event.payload.get("is_error") else 0
+
+        self._maybe_schedule(run, ws, cfg, force=(event.kind == EventKind.RUN_FINISHED))
+
+    async def trigger_manual_refresh(self, run_id: str) -> dict[str, Any]:
+        run = self._hub.projection.snapshot.runs.get(run_id)
+        if run is None:
+            raise KeyError(f"unknown run_id: {run_id}")
+        ws = self._watches.setdefault(run_id, _RunWatchState())
+        if ws.task is not None and not ws.task.done():
+            ws.pending_recheck = True
+            return {"ok": True, "queued": True}
+        ws.task = asyncio.create_task(self._run_once(run_id, ws), name=f"observer-{run_id}")
+        return {"ok": True}
+
+    def _maybe_schedule(
+        self,
+        run: RunView,
+        ws: _RunWatchState,
+        cfg: ObserverSettingsView,
+        *,
+        force: bool = False,
+    ) -> None:
+        if not ws.buffered:
+            return
+        if ws.task is not None and not ws.task.done():
+            if force or ws.pending_write or ws.error_streak >= 2:
+                ws.pending_recheck = True
+            return
+
+        now = time.monotonic()
+        elapsed = now - ws.last_run_at if ws.last_run_at > 0 else cfg.min_interval_seconds
+        turn_delta = run.turn - ws.last_observed_turn
+        urgent = ws.pending_write or ws.error_streak >= 2
+        cadence_hit = turn_delta >= max(1, cfg.turn_interval)
+        idle_hit = elapsed >= max(5.0, cfg.max_idle_seconds)
+
+        should_run = force or (
+            elapsed >= max(2.0, cfg.min_interval_seconds) and (urgent or cadence_hit or idle_hit)
+        )
+        if should_run:
+            ws.task = asyncio.create_task(self._run_once(run.run_id, ws), name=f"observer-{run.run_id}")
+
+    async def _run_once(self, run_id: str, ws: _RunWatchState) -> None:
+        cfg = self._hub._settings.observer
+        run = self._hub.projection.snapshot.runs.get(run_id)
+        if run is None:
+            return
+        batch = list(ws.buffered)
+        if not batch:
+            events = await self._hub.harness.store.list_events(run_id, after_seq=ws.last_observed_seq)
+            batch = [e for e in events if e.kind not in {EventKind.MODEL_DELTA, EventKind.CHECKPOINT_SAVED}]
+        if not batch:
+            return
+
+        ws.buffered.clear()
+        ws.pending_write = False
+        ws.pending_recheck = False
+        ws.last_run_at = time.monotonic()
+
+        target_model = pick_observer_model(self._hub, cfg)
+        prev = run.observer or ObserverReportView()
+        analyzing = prev.model_copy(
+            update={"status": "analyzing", "model": target_model, "turn": run.turn, "last_error": ""}
+        )
+        await self._emit_event(run_id, EventKind.OBSERVER_UPDATED, analyzing.model_dump(mode="json"))
+
+        provider: Provider | None
+        owns_provider = False
+        if self._provider_override is not None:
+            provider = self._provider_override
+        else:
+            provider, owns_provider = clone_observer_provider(
+                self._hub.observer_base_provider(), target_model
+            )
+        if provider is None:
+            return
+
+        try:
+            prompt_text = (
+                f"【用户原始需求】\n{run.user_prompt or '(无)'}\n\n"
+                f"【上一次旁观简报】\n"
+                f"{json.dumps(prev.model_dump(mode='json'), ensure_ascii=False) if prev.current_action else '(首次汇报)'}\n\n"
+                f"【最新增量事件 (截至 Turn {run.turn})】\n"
+                f"{_summarize_events(batch)}"
+            )
+            resp = await asyncio.wait_for(
+                provider.complete(_OBSERVER_SYSTEM_PROMPT, [Message.user(prompt_text, turn=0)], []),
+                timeout=30.0,
+            )
+            parsed = _extract_json_object(resp.text)
+            if parsed is None:
+                raise ValueError("Observer returned non-JSON response")
+
+            risk = str(parsed.get("risk_level") or "ok").strip().lower()
+            if risk not in {"ok", "warn", "alert"}:
+                risk = "ok"
+            report = ObserverReportView(
+                seq=batch[-1].seq,
+                turn=run.turn,
+                updated_at=utc_now_iso(),
+                model=str(getattr(provider, "model", "") or target_model),
+                status="ready",
+                current_action=str(parsed.get("current_action") or "").strip(),
+                decisions_and_deviations=[
+                    str(x).strip() for x in (parsed.get("decisions_and_deviations") or []) if str(x).strip()
+                ][:8],
+                file_intents=[
+                    str(x).strip() for x in (parsed.get("file_intents") or []) if str(x).strip()
+                ][:8],
+                risk_level=cast(Literal["ok", "warn", "alert"], risk),
+                risk_note=str(parsed.get("risk_note") or "").strip(),
+                last_error="",
+            )
+            ws.last_observed_seq = batch[-1].seq
+            ws.last_observed_turn = run.turn
+            await self._emit_event(run_id, EventKind.OBSERVER_UPDATED, report.model_dump(mode="json"))
+        except Exception as exc:
+            err_report = prev.model_copy(
+                update={
+                    "status": "error",
+                    "model": target_model,
+                    "turn": run.turn,
+                    "updated_at": utc_now_iso(),
+                    "last_error": str(exc),
+                }
+            )
+            await self._emit_event(run_id, EventKind.OBSERVER_UPDATED, err_report.model_dump(mode="json"))
+        finally:
+            if owns_provider:
+                with contextlib.suppress(Exception):
+                    await provider.close()
+            if ws.pending_recheck and ws.buffered:
+                self._maybe_schedule(run, ws, self._hub._settings.observer, force=False)
+
+    async def close(self) -> None:
+        tasks = [ws.task for ws in self._watches.values() if ws.task is not None and not ws.task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._watches.clear()

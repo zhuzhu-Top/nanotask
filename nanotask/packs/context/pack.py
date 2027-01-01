@@ -1,14 +1,12 @@
-"""ContextPack: CacheFirstContextAssembler + L1 Offloading + Living Mission Ledger + Phase Folding + Archive Search."""
+"""ContextPack: CacheFirstContextAssembler + L1 Offloading + Archive Search."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
 from nanotask.core import (
-    Artifact,
     BaseHook,
     HookDecision,
     PackRegistrar,
@@ -17,19 +15,10 @@ from nanotask.core import (
     ToolCall,
     ToolContext,
     ToolResult,
-    new_id,
     tool,
 )
-from nanotask.packs.context.compaction import (
-    build_structured_handoff,
-    search_archived_messages,
-)
+from nanotask.packs.context.compaction import search_archived_messages
 from nanotask.packs.context.layout import CacheFirstContextAssembler
-from nanotask.packs.context.mission import (
-    MissionLedger,
-    apply_mission_update,
-    save_mission_ledger,
-)
 from nanotask.packs.context.offload import OutputOffloader
 
 
@@ -70,7 +59,7 @@ class AskHumanHook(BaseHook):
 
 class ContextPack:
     name = "context"
-    version = "2.1.0"
+    version = "2.2.0"
     dependencies: tuple[str, ...] = ()
 
     def __init__(
@@ -122,98 +111,11 @@ class ContextPack:
         if not self.allow_self_manage:
             return
 
-        extra_slots = self.extra_slots
         artifacts_dir = self.artifacts_dir
 
         @tool(
-            name="mission_update",
-            description=(
-                "Update the Living Mission Board (goal, dynamic phases, verified discoveries with evidence, "
-                "ruled-out dead ends, open questions, replan_reason). Fill in each completed phase's outcome "
-                "with its conclusion. A fold_summary or new verified discoveries can fill omitted outcomes. "
-                "Keep fold_completed_phase=False while context occupancy is low (< 40%) so recent working "
-                "context and KV prompt cache stay intact; set fold_completed_phase=True only when context "
-                "grows large or an exploratory phase left bulky obsolete outputs to archive."
-            ),
-        )
-        async def mission_update(
-            goal: str | None = None,
-            phases: list[dict[str, Any]] | str | None = None,
-            add_discoveries: list[dict[str, Any]] | list[str] | str | None = None,
-            add_dead_ends: list[str] | str | None = None,
-            open_questions: list[str] | str | None = None,
-            replan_reason: str = "",
-            fold_completed_phase: bool = False,
-            fold_summary: str = "",
-            ctx: ToolContext | None = None,
-        ) -> ToolResult:
-            if ctx is None:
-                return ToolResult.error("missing ToolContext", name="mission_update")
-            ledger = MissionLedger.from_dict(ctx.state.pack_data.get("mission"))
-            apply_mission_update(
-                ledger,
-                goal=goal,
-                phases=phases,
-                add_discoveries=add_discoveries,
-                add_dead_ends=add_dead_ends,
-                open_questions=open_questions,
-                replan_reason=replan_reason,
-                fold_summary=fold_summary,
-            )
-            data = ledger.to_dict()
-            ctx.state.pack_data["mission"] = data
-            ctx.state.pack_data["last_mission_turn"] = ctx.turn
-            save_mission_ledger(artifacts_dir, ctx.run_id, ledger)
-            ctx.emit_artifact(
-                Artifact(
-                    id=new_id("mission"),
-                    kind="mission",
-                    title="Mission Board",
-                    data=data,
-                )
-            )
-
-            folded_info = ""
-            folded = False
-            if fold_completed_phase:
-                before = ctx.state.messages
-                phase_tail_turns = min(self.assembler.tail_turns, max(1, ctx.turn - 1))
-                after = build_structured_handoff(
-                    before,
-                    pinned_facts=ctx.state.pinned_facts,
-                    extra_slots=extra_slots,
-                    custom_summary=fold_summary or replan_reason,
-                    tail_turns=phase_tail_turns,
-                    mission=ledger,
-                    artifacts_dir=artifacts_dir,
-                    run_id=ctx.run_id,
-                    current_turn=ctx.turn,
-                )
-                folded = after != before
-                if folded:
-                    ctx.state.messages = after
-                    _emit_compaction(ctx)
-                    folded_info = f"Folded phase context {len(before)} -> {len(after)} messages."
-
-            return ToolResult.ok(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "phases": len(ledger.phases),
-                        "discoveries": len(ledger.discoveries),
-                        "dead_ends": len(ledger.dead_ends),
-                        "folded": folded,
-                        "note": folded_info,
-                    },
-                    ensure_ascii=False,
-                ),
-                call_id=ctx.call_id,
-                name="mission_update",
-            )
-
-        @tool(
             name="search_run_archive",
-            description="Search raw earlier-phase transcripts that were archived during phase folding or semantic compaction.",
+            description="Search raw earlier-phase transcripts that were archived during semantic compaction.",
             read_only=True,
         )
         async def search_run_archive(query: str, limit: int = 12, ctx: ToolContext | None = None) -> str:
@@ -223,11 +125,4 @@ class ContextPack:
             hits = search_archived_messages(artifacts_dir, ctx.run_id, query, max_hits=bounded)
             return json.dumps({"query": query, "hits": hits}, ensure_ascii=False, indent=2)
 
-        registrar.add_tool(mission_update)
         registrar.add_tool(search_run_archive)
-
-
-def _emit_compaction(ctx: ToolContext) -> None:
-    ctx.emit_artifact(
-        Artifact(id=new_id("compact"), kind="context.compacted", title="Context Compacted", data={"source": "mission_update"})
-    )

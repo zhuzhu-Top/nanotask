@@ -103,9 +103,7 @@ export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateA
   }, [latestRunStatus, latestArtifactCount]);
 
   const activeThread = snapshot.threads[snapshot.active_thread_id];
-  const missionRunId = activeThread?.run_ids.slice().reverse().find((id) => snapshot.runs[id]?.has_mission);
   const activeDetail = runDetails[activeRunId];
-  const missionDetail = missionRunId ? runDetails[missionRunId] : undefined;
   const requestedRunIdsRef = useRef<Set<string>>(new Set());
   const lastSnapshotEpochRef = useRef<number>(snapshotEpoch);
 
@@ -125,10 +123,7 @@ export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateA
         requestedRunIdsRef.current.add(id);
       }
     }
-    if (activePanel === "mission" && missionRunId && !missionDetail && !requestedRunIdsRef.current.has(missionRunId) && requestRun(missionRunId)) {
-      requestedRunIdsRef.current.add(missionRunId);
-    }
-  }, [activeThread, activeRunId, activeDetail, activePanel, missionRunId, missionDetail, runDetails, snapshot.runs, snapshotEpoch, connectionState, requestRun, clientRef]);
+  }, [activeThread, activeRunId, activeDetail, runDetails, snapshot.runs, snapshotEpoch, connectionState, requestRun, clientRef]);
 
   const send = useCallback(
     (type: Parameters<NanoTaskWSClient["send"]>[0]["type"], payload: Record<string, unknown>) => {
@@ -234,11 +229,10 @@ export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateA
 
   const workbenchPanel: PanelKind = effectiveIdeSplit && activePanel === "timeline" ? "changes" : activePanel;
   const visibleTabs: PanelKind[] = effectiveIdeSplit
-    ? ["changes", "files", "mission", "context", "artifacts", "subagents"]
-    : ["timeline", "changes", "files", "mission", "context", "artifacts", "subagents"];
+    ? ["changes", "files", "observer", "context", "artifacts", "subagents"]
+    : ["timeline", "changes", "files", "observer", "context", "artifacts", "subagents"];
   const runningSubagentsCount = Object.values(snapshot.runs).filter((r) => r.parent_run_id !== null && r.status === "running").length;
-  const activeMission = missionDetail?.mission ?? activeRun?.mission ?? null;
-  const missionBadge = activeMission && activeMission.phases.length > 0 ? `${activeMission.phases.filter((p) => p.status === "completed").length}/${activeMission.phases.length}` : "";
+  const observerRisk = activeRun?.observer?.risk_level ?? "";
 
   const renderChatColumn = () => (
     <ChatDockPane
@@ -256,7 +250,7 @@ export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateA
       onToggleReadOnly={() => setReadOnlyMode((v) => !v)}
       send={send}
       onOpenFile={openFileInViewer}
-      onOpenMission={() => setActivePanel("mission")}
+      onOpenObserver={() => setActivePanel("observer")}
       onRequestRestore={(runId, snapshotId, prompt) => setRestoreTarget({ runId, snapshotId, prompt })}
     />
   );
@@ -272,7 +266,7 @@ export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateA
         hostsCount={snapshot.hosts.length}
         visibleTabs={visibleTabs}
         currentTab={currentCenterPanel}
-        missionBadge={missionBadge}
+        observerRisk={observerRisk}
         runningSubagentsCount={runningSubagentsCount}
         bottomTerminalOpen={bottomDockOpen}
         runningTerminalsCount={runningTerminalsCount}
@@ -351,7 +345,7 @@ export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateA
             <ErrorBoundary key={currentCenterPanel} label="Workbench panel">
               <WorkbenchCenterBody
                 panel={currentCenterPanel} snapshot={snapshot} runDetails={runDetails} activeRunId={activeRunId}
-                activeRun={activeRun} threadRuns={threadRuns} missionDetail={missionDetail}
+                activeRun={activeRun} threadRuns={threadRuns}
                 token={token} connectionState={connectionState}
                 effectiveIdeSplit={effectiveIdeSplit} layoutMode={layoutMode} workspaceRefreshNonce={workspaceRefreshNonce}
                 activeWorkspace={activeHostObj?.workspace ?? ""} renderChatColumn={renderChatColumn}

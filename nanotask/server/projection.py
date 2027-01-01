@@ -12,11 +12,12 @@ from nanotask.server.protocol import (
     AttachmentView,
     ContextMeterView,
     HostView,
-    MissionView,
+    ObserverReportView,
     RunEventView,
     RunSummary,
     RunView,
     SettingsView,
+    SideReviewView,
     StatePatch,
     ThreadView,
     TimelineEntry,
@@ -340,7 +341,8 @@ def _summarize_run(run: RunView) -> RunSummary:
         turn=run.turn,
         prompt_preview=run.user_prompt[:160],
         tool_call_count=len(run.tool_calls),
-        has_mission=run.mission is not None,
+        has_observer=run.observer is not None,
+        observer_risk=run.observer.risk_level if run.observer else "ok",
     )
 
 
@@ -423,10 +425,6 @@ def _apply_artifact_created(run: RunView, p: dict[str, Any]) -> None:
         run.context.compactions += 1
         return
     if art_kind == "mission":
-        try:
-            run.mission = MissionView.model_validate(art_data)
-        except Exception:
-            pass
         return
     run.artifacts.append(
         ArtifactView(
@@ -490,6 +488,16 @@ def _apply_control_events(run: RunView, event: RunEvent, p: dict[str, Any]) -> N
             run.pending_approval = None
         if status != "need_human":
             run.human_request_reason = ""
+    elif kind == EventKind.OBSERVER_UPDATED:
+        try:
+            run.observer = ObserverReportView.model_validate(p)
+        except Exception:
+            pass
+    elif kind == EventKind.SIDE_REVIEW_UPDATED:
+        try:
+            run.side_review = SideReviewView.model_validate(p)
+        except Exception:
+            pass
 
 
 def _reduce_run_event(

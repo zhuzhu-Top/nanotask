@@ -134,7 +134,6 @@ class Harness:
         *,
         parts: tuple[ContentPart, ...] = (),
         user_metadata: Mapping[str, Any] | None = None,
-        mission: Mapping[str, Any] | None = None,
         pinned_facts: Sequence[str] = (),
         metadata: Mapping[str, Any] | None = None,
         prior_messages: Sequence[Message] = (),
@@ -163,7 +162,7 @@ class Harness:
             messages=initial_msgs,
             deps=merged_deps,
             pinned_facts=list(dict.fromkeys(pinned_facts)),
-            pack_data={"mission": copy.deepcopy(dict(mission))} if mission is not None else {},
+            pack_data={},
             metadata=copy.deepcopy(dict(metadata or {})),
         )
         if state.run_id in self._handles or state.run_id in self._loading_runs:
@@ -277,7 +276,6 @@ class Harness:
         prompt: str,
         *,
         parts: tuple[ContentPart, ...] = (),
-        mission: Mapping[str, Any] | None = None,
         pinned_facts: Sequence[str] = (),
         metadata: Mapping[str, Any] | None = None,
         thread_id: str | None = None,
@@ -288,7 +286,6 @@ class Harness:
         handle = self.start(
             prompt,
             parts=parts,
-            mission=mission,
             pinned_facts=pinned_facts,
             metadata=metadata,
             thread_id=thread_id,

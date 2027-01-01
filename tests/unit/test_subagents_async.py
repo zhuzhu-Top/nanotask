@@ -417,7 +417,7 @@ async def test_subagent_graceful_wrapup_and_partial_findings_recovery(tmp_path: 
     assert any("Turn Budget Notice" in t for turn, _, t in wrap_tails if turn in (2, 3))
     assert wrap_tails[-1][0] == 4 and wrap_tails[-1][1] == 0 and "Final Turn 4/4" in wrap_tails[-1][2]
 
-    # 2. If a child STILL fails without final_text, verified mission discoveries are preserved in partial output
+    # 2. If a child STILL fails without final_text, last assistant note is preserved in partial output
     class _FailingChildProvider(ReplayProvider):
         def __init__(self) -> None:
             super().__init__([])
@@ -436,11 +436,10 @@ async def test_subagent_graceful_wrapup_and_partial_findings_recovery(tmp_path: 
                 return ProviderResponse(text=f"parent received: {messages[-1].plain_text()}")
             self.child_turn += 1
             if self.child_turn == 1:
-                return ProviderResponse(tool_calls=(
-                    ToolCall(id="m1", name="mission_update", arguments={
-                        "add_discoveries": ["RunningBoard requires flags=0x2"],
-                    }),
-                ))
+                return ProviderResponse(
+                    text="Verified discovery: RunningBoard requires flags=0x2",
+                    tool_calls=(ToolCall(id="m1", name="list_dir", arguments={"path": "."}),),
+                )
             # Stubbornly emit a tool call even on turn 2 -> hits turn budget exceeded on turn 3
             return ProviderResponse(tool_calls=(
                 ToolCall(id="g_stubborn", name="list_dir", arguments={"path": "."}),

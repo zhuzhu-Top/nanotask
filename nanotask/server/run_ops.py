@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from nanotask.app.recovery import load_recovery_state
 from nanotask.core import new_id
 from nanotask.server.attachments_ops import resolve_attachments
-from nanotask.server.protocol import MissionView, RunView
+from nanotask.server.protocol import RunView
 from nanotask.server.thread_ops import collect_thread_context, extract_run_history
 from nanotask.storage import SQLiteStore
 
@@ -86,8 +86,6 @@ async def hydrate_threads_and_runs(
                 str(acp_meta.get("profile") or hub._settings.acp.profile),
                 view.workspace,
             )
-        if view.mission is None and (mission := pack_data.get("mission")):
-            view.mission = MissionView.model_validate(mission)
         pins = await store.get_pack_state("run", rid, "server", "ui_pins")
         view.context.pinned_facts = list(dict.fromkeys([
             *cp_data.get("pinned_facts", []),
@@ -137,7 +135,7 @@ async def start_run(hub: ControlPlaneHub, p: dict[str, Any]) -> dict[str, Any]:
     extra_parts, display_chips = await resolve_attachments(
         active_harness.target, att_list, resolve_upload=hub.resolve_upload_path
     )
-    prior_messages, mission, facts = collect_thread_context(
+    prior_messages, facts = collect_thread_context(
         hub.projection.snapshot, hub._fork_contexts, thread_id
     )
     effective_prompt = prompt or "Please inspect the attached context."
@@ -173,9 +171,6 @@ async def start_run(hub: ControlPlaneHub, p: dict[str, Any]) -> dict[str, Any]:
         checkpoint_snapshot_id=snap_id,
         checkpoint_backend=snap_backend,
     )
-    if mission is not None:
-        handle.state.pack_data["mission"] = mission.model_dump(mode="json")
-        view.mission = mission.model_copy(deep=True)
     if active_harness.is_acp:
         prior_acp = hub._thread_acp_sessions.get(handle.state.thread_id)
         if prior_acp is not None:
@@ -247,14 +242,13 @@ async def fork_run(hub: ControlPlaneHub, p: dict[str, Any]) -> dict[str, Any]:
     at_turn = int(p["at_turn"]) if p.get("at_turn") is not None else None
     if at_turn is not None and not 0 <= at_turn <= source.turn:
         raise ValueError("fork turn is outside the source run")
-    history, mission, facts = collect_thread_context(
+    history, facts = collect_thread_context(
         hub.projection.snapshot, hub._fork_contexts, source.thread_id, before=run_id
     )
     prior = hub.projection.snapshot.threads[source.thread_id].run_ids
     ids = prior[:prior.index(run_id)] if run_id in prior else prior[:]
     history.extend(extract_run_history(source, at_turn))
     if at_turn is None or at_turn == source.turn:
-        mission = source.mission or mission
         facts = source.context.pinned_facts or facts
         ids.append(run_id)
     new_tid = new_id("thread")
@@ -265,7 +259,6 @@ async def fork_run(hub: ControlPlaneHub, p: dict[str, Any]) -> dict[str, Any]:
         "fork": {
             "run_ids": ids,
             "history": [[m.role, m.plain_text()] for m in history],
-            "mission": mission.model_dump(mode="json") if mission else None,
             "facts": facts,
         },
     }

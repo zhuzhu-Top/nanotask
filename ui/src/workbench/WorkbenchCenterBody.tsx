@@ -1,6 +1,6 @@
 import { ArtifactPanel } from "../chat/ArtifactPanel";
 import { ContextMeter } from "../chat/ContextMeter";
-import { MissionPanel } from "../chat/MissionPanel";
+import { ObserverPanel } from "../chat/ObserverPanel";
 import { SubagentPanel } from "../chat/SubagentPanel";
 import { DiffTabView } from "../editor/DiffTabView";
 import { EditorWorkspace } from "../editor/EditorWorkspace";
@@ -17,7 +17,6 @@ interface Props {
   activeRunId: string;
   activeRun: RunView | null;
   threadRuns: RunView[];
-  missionDetail: RunView | undefined;
   token: string;
   connectionState: string;
   effectiveIdeSplit: boolean;
@@ -44,7 +43,6 @@ export function WorkbenchCenterBody({
   activeRunId,
   activeRun,
   threadRuns,
-  missionDetail,
   token,
   connectionState,
   effectiveIdeSplit,
@@ -107,14 +105,16 @@ export function WorkbenchCenterBody({
       />
     );
   }
-  if (panel === "mission") {
-    const latestMissionRun = missionDetail ?? activeRun;
+  if (panel === "observer") {
     return (
-      <MissionPanel
-        mission={latestMissionRun?.mission ?? null}
-        runId={latestMissionRun?.run_id ?? ""}
-        turn={latestMissionRun?.turn ?? 0}
-        status={latestMissionRun?.status ?? ""}
+      <ObserverPanel
+        run={activeRun}
+        onRefreshObserver={(runId) => send("cmd.observer.refresh", { run_id: runId })}
+        onPauseAndReview={(runId) => send("cmd.observer.pause_and_review", { run_id: runId })}
+        onReviewChat={(runId, text) => send("cmd.observer.review_chat", { run_id: runId, text })}
+        onResolveReview={(runId, action, opts) =>
+          send("cmd.observer.resolve_review", { run_id: runId, action, ...(opts ?? {}) })
+        }
       />
     );
   }
