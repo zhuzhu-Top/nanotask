@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, screen, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen, shell } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import { SidecarManager, type SidecarConnection } from "./sidecar";
@@ -359,6 +359,12 @@ ipcMain.handle("nanotask:reloadWindow", async (_ev, mode: "soft" | "full" = "sof
 ipcMain.handle("nanotask:loadPreferences", () => readPrefs());
 
 ipcMain.handle("nanotask:savePreferences", (_ev, patch: Record<string, unknown>) => writePrefs(patch));
+
+ipcMain.handle("nanotask:clipboardWrite", (_ev, text: string) => {
+  clipboard.writeText(String(text ?? ""));
+});
+
+ipcMain.handle("nanotask:clipboardRead", () => clipboard.readText());
 
 app.whenReady().then(async () => {
   buildApplicationMenu();

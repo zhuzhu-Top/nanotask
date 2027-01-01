@@ -18,6 +18,8 @@ export interface NanoTaskDesktopBridge {
   onMenuCommand?: (cb: (commandId: string) => void) => () => void;
   loadPreferences?: () => Promise<DesktopPreferences>;
   savePreferences?: (patch: DesktopPreferences) => Promise<DesktopPreferences>;
+  clipboardWrite?: (text: string) => Promise<void>;
+  clipboardRead?: () => Promise<string>;
 }
 
 declare global {

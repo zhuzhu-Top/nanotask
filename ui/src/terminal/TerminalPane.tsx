@@ -12,6 +12,22 @@ import { buildXtermTheme, saveHostHistory } from "./xtermTheme";
 
 const FILE_LINE_RE = /([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,10}):(\d+)(?::(\d+))?/g;
 
+async function writeTerminalClipboard(text: string): Promise<void> {
+  if (!text) return;
+  if (window.nanotaskDesktop?.clipboardWrite) {
+    await window.nanotaskDesktop.clipboardWrite(text);
+    return;
+  }
+  await navigator.clipboard.writeText(text);
+}
+
+async function readTerminalClipboard(): Promise<string> {
+  if (window.nanotaskDesktop?.clipboardRead) {
+    return await window.nanotaskDesktop.clipboardRead();
+  }
+  return await navigator.clipboard.readText();
+}
+
 export interface TerminalPaneHandle {
   clear: () => void;
   readVisibleText: () => string;
@@ -220,8 +236,49 @@ export function TerminalPane({
         else void fetchCompletions(lineBufRef.current);
         return false;
       }
+      const mod = ev.ctrlKey || ev.metaKey;
+      const key = ev.key.toLowerCase();
+      if (ev.type === "keydown" && mod && key === "c") {
+        if (term.hasSelection()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          void writeTerminalClipboard(term.getSelection());
+          term.clearSelection();
+          return false;
+        }
+        return !ev.shiftKey;
+      }
+      if (ev.type === "keydown" && mod && key === "v") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!readOnlyRef.current) {
+          void readTerminalClipboard().then((txt) => {
+            if (txt) term.paste(txt);
+          });
+        }
+        return false;
+      }
       return true;
     });
+
+    const onCopyEvent = (ev: ClipboardEvent) => {
+      if (!term.hasSelection()) return;
+      ev.preventDefault();
+      ev.clipboardData?.setData("text/plain", term.getSelection());
+    };
+    const onContextMenu = (ev: MouseEvent) => {
+      ev.preventDefault();
+      if (term.hasSelection()) {
+        void writeTerminalClipboard(term.getSelection());
+        term.clearSelection();
+      } else if (!readOnlyRef.current) {
+        void readTerminalClipboard().then((txt) => {
+          if (txt) term.paste(txt);
+        });
+      }
+    };
+    el.addEventListener("copy", onCopyEvent);
+    el.addEventListener("contextmenu", onContextMenu);
 
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => window.requestAnimationFrame(doFit)) : null;
     ro?.observe(el);
@@ -229,6 +286,8 @@ export function TerminalPane({
     mo?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style", "class"] });
 
     return () => {
+      el.removeEventListener("copy", onCopyEvent);
+      el.removeEventListener("contextmenu", onContextMenu);
       clearCompletions();
       linkDisp.dispose();
       dataDisp.dispose();
