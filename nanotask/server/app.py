@@ -22,6 +22,7 @@ from nanotask.server.terminal_api import register_terminal_routes
 from nanotask.server.workspace_api import register_workspace_routes
 
 HUB_KEY: web.AppKey[ControlPlaneHub] = web.AppKey("hub", ControlPlaneHub)
+_BOOT_ID = new_id("boot")
 
 
 def create_web_app(
@@ -84,6 +85,7 @@ def _make_health_handler(hub: ControlPlaneHub) -> Any:
     async def health(_: web.Request) -> web.Response:
         return web.json_response({
             "status": "ok",
+            "boot_id": _BOOT_ID,
             "active_runs": list(hub.supervisor.active_run_ids()),
             "seq": hub.projection.snapshot.seq,
             "supervised": os.environ.get("NANOTASK_SUPERVISED") == "1",

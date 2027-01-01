@@ -212,3 +212,8 @@ async def test_run_scoped_changes_audit_and_selective_restore(tmp_path: Path) ->
         assert "hello again" in (repo / "src" / "beta.py").read_text(encoding="utf-8")
         assert "from task 1" in (repo / "src" / "alpha.py").read_text(encoding="utf-8")
         assert (repo / "dirty_before.txt").read_text(encoding="utf-8") == "user work\n"
+
+        r_health = await client.get("/api/health")
+        assert r_health.status == 200
+        h_data = await r_health.json()
+        assert str(h_data.get("boot_id", "")).startswith("boot_")

@@ -343,6 +343,27 @@ class SelfDevManager:
                 )
             )
 
+        if (wt.path / "desktop" / "package.json").is_file() and shutil.which("npm"):
+            d_changed, d_committed = await asyncio.gather(
+                run_command(["git", "status", "--porcelain", "desktop/"], cwd=wt.path, timeout=10.0),
+                run_command(["git", "diff", "--name-only", wt.base_ref, "--", "desktop/"], cwd=wt.path, timeout=10.0),
+            )
+            if d_changed.stdout.strip() or d_committed.stdout.strip():
+                desktop_cwd = wt.path / "desktop"
+                if not (desktop_cwd / "node_modules").exists() and (self.repo_root / "desktop" / "node_modules").exists():
+                    with contextlib.suppress(OSError):
+                        (desktop_cwd / "node_modules").symlink_to(
+                            self.repo_root / "desktop" / "node_modules", target_is_directory=True
+                        )
+                tasks.append(
+                    _run_check_cmd(
+                        "desktop_build",
+                        "npm run typecheck && npm run build",
+                        cwd=desktop_cwd,
+                        timeout=120.0,
+                    )
+                )
+
         if run_canary and (wt.path / "nanotask" / "server" / "app.py").is_file():
             tasks.append(self._run_canary_boot(wt.path))
 
@@ -466,6 +487,15 @@ class SelfDevManager:
                 shutil.rmtree(main_dist, ignore_errors=True)
             shutil.copytree(wt_dist, main_dist)
 
+        desktop_changed = False
+        wt_desktop_dist = wt.path / "desktop" / "dist"
+        main_desktop_dist = self.repo_root / "desktop" / "dist"
+        if wt_desktop_dist.is_dir() and (wt_desktop_dist / "main.js").is_file():
+            if main_desktop_dist.exists():
+                shutil.rmtree(main_desktop_dist, ignore_errors=True)
+            shutil.copytree(wt_desktop_dist, main_desktop_dist)
+            desktop_changed = True
+
         await self.discard(worktree_id)
         return {
             "ok": True,
@@ -473,6 +503,7 @@ class SelfDevManager:
             "rollback_ref": LAST_KNOWN_GOOD_REF,
             "new_head": new_head,
             "merged_branch": wt.branch,
+            "desktop_changed": desktop_changed,
         }
 
     async def discard(self, worktree_id: str) -> dict[str, Any]:
@@ -481,7 +512,11 @@ class SelfDevManager:
             return {"ok": False, "error": f"unknown worktree_id: {worktree_id}"}
         if wt.path.exists():
             is_junction = getattr(os.path, "isjunction", None)
-            for link_path in (wt.path / "ui" / "node_modules", wt.path / ".venv"):
+            for link_path in (
+                wt.path / "ui" / "node_modules",
+                wt.path / "desktop" / "node_modules",
+                wt.path / ".venv",
+            ):
                 if link_path.is_symlink() or (callable(is_junction) and is_junction(link_path)):
                     with contextlib.suppress(OSError):
                         link_path.unlink()

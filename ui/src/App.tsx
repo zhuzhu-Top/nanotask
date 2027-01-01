@@ -44,6 +44,8 @@ export function App() {
   const clientRef = useRef<NanoTaskWSClient | null>(null);
   const debugCleanupRef = useRef<(() => void) | null>(null);
   const prefsReadyRef = useRef(typeof window === "undefined" || !window.nanotaskDesktop);
+  const bootIdRef = useRef<string>("");
+  const wasDisconnectedRef = useRef(false);
 
   useEffect(() => {
     applyAppearanceToDocument(appearance);
@@ -139,8 +141,9 @@ export function App() {
       if (controller.signal.aborted) return;
       await apiFetch("/api/health", { token: resolvedToken, signal: controller.signal })
         .then((r) => (r.ok ? r.json() : null))
-        .then((h: { supervised?: boolean } | null) => {
+        .then((h: { supervised?: boolean; boot_id?: string } | null) => {
           if (h && typeof h.supervised === "boolean") setIsSupervised(h.supervised);
+          if (h && typeof h.boot_id === "string" && h.boot_id) bootIdRef.current = h.boot_id;
         })
         .catch(() => {});
     };
@@ -164,6 +167,27 @@ export function App() {
       clientRef.current = null;
     };
   }, [connectWithToken]);
+
+  useEffect(() => {
+    if (connectionState === "disconnected") {
+      wasDisconnectedRef.current = true;
+      return;
+    }
+    if (connectionState !== "connected" || !wasDisconnectedRef.current) return;
+    wasDisconnectedRef.current = false;
+    void apiFetch("/api/health", { token })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((h: { supervised?: boolean; boot_id?: string } | null) => {
+        if (!h) return;
+        if (typeof h.supervised === "boolean") setIsSupervised(h.supervised);
+        if (h.boot_id && bootIdRef.current && h.boot_id !== bootIdRef.current) {
+          window.location.reload();
+        } else if (h.boot_id) {
+          bootIdRef.current = h.boot_id;
+        }
+      })
+      .catch(() => {});
+  }, [connectionState, token]);
 
   if (connectionState === "auth_required") {
     return <AuthGate initialToken={token} error={lastError} onConnect={connectWithToken} />;

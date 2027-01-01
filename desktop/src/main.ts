@@ -3,9 +3,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { SidecarManager, type SidecarConnection } from "./sidecar";
 
-const sidecar = new SidecarManager();
 let mainWindow: BrowserWindow | null = null;
 let connectionPromise: Promise<SidecarConnection> | null = null;
+const sidecar = new SidecarManager({
+  onReloaded: () => {
+    mainWindow?.webContents.reloadIgnoringCache();
+  },
+  onError: (msg) => {
+    dialog.showErrorBox("NanoTask Reload Failed", msg);
+  },
+});
 
 function resolveRepoRoot(): string {
   if (app.isPackaged) {
@@ -43,6 +50,11 @@ function installIdeShortcuts(win: BrowserWindow): void {
     }
     if (mod && key === "r" && !input.shift) {
       event.preventDefault();
+      return;
+    }
+    if (mod && input.shift && key === "r") {
+      event.preventDefault();
+      sendCommand("workbench.reloadWindow");
       return;
     }
     if (mod && input.shift && key === "i") {
@@ -103,6 +115,17 @@ function buildApplicationMenu(): void {
         { label: "Quick Open...", click: () => sendCommand("workbench.quickOpen") },
         { label: "Global Search...", click: () => sendCommand("workbench.globalSearch") },
         { label: "Toggle Terminal", click: () => sendCommand("terminal.toggle") },
+        { type: "separator" },
+        { label: "Reload Window", accelerator: "CmdOrCtrl+Shift+R", click: () => sendCommand("workbench.reloadWindow") },
+        {
+          label: "Relaunch Desktop App",
+          click: () => {
+            void sidecar.stop().finally(() => {
+              app.relaunch();
+              app.exit(0);
+            });
+          },
+        },
         { type: "separator" },
         { role: "toggleDevTools" },
         { role: "togglefullscreen" },
@@ -187,6 +210,16 @@ ipcMain.handle("nanotask:windowControls", (_ev, action: "minimize" | "maximize" 
     if (mainWindow.isMaximized()) mainWindow.unmaximize();
     else mainWindow.maximize();
   } else if (action === "close") mainWindow.close();
+});
+
+ipcMain.handle("nanotask:reloadWindow", async (_ev, mode: "soft" | "full" = "soft") => {
+  if (mode === "full") {
+    await sidecar.stop();
+    app.relaunch();
+    app.exit(0);
+    return;
+  }
+  await sidecar.restart();
 });
 
 function prefsFilePath(): string {

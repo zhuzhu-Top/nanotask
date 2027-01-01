@@ -172,4 +172,15 @@ describe("workspace event projection", () => {
     expect(store().runDetails.r.streaming_thought).toBe("");
     expect(store().runDetails.r.timeline.at(-1)?.reasoning_summary).toBe("Step 1. Step 2.");
   });
+
+  it("persists and restores open editor tabs across window reloads", async () => {
+    const { useWorkbenchStore } = await import("./useWorkbenchStore");
+    useWorkbenchStore.getState().reset();
+    useWorkbenchStore.getState().openFileTab({ hostId: "local", path: "src/app.py" });
+    useWorkbenchStore.getState().setTabDirty("file::local::src/app.py", true);
+    const saved = localStorage.getItem("nanotask_v2_editor_groups");
+    expect(saved).toContain("src/app.py");
+    useWorkbenchStore.getState().reset();
+    expect(localStorage.getItem("nanotask_v2_editor_groups")).toBeNull();
+  });
 });

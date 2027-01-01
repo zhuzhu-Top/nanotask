@@ -525,6 +525,8 @@ const zh: Record<string, string> = {
   "Reset Zoom": "重置缩放",
   "Preview {path}": "预览 {path}",
   "Failed to load image preview: {path}": "加载图片预览失败: {path}",
+  "Reload Window": "重载窗口",
+  "Relaunch Desktop App": "重启桌面端应用",
 };
 
 export const DICTIONARIES: Record<LocaleId, Record<string, string>> = {

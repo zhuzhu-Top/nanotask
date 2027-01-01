@@ -14,6 +14,7 @@ export interface NanoTaskDesktopBridge {
   pickFolder: () => Promise<string | null>;
   openExternal: (url: string) => Promise<void>;
   windowControls?: (action: "minimize" | "maximize" | "close") => Promise<void>;
+  reloadWindow?: (mode?: "soft" | "full") => Promise<void>;
   onMenuCommand?: (cb: (commandId: string) => void) => () => void;
   loadPreferences?: () => Promise<DesktopPreferences>;
   savePreferences?: (patch: DesktopPreferences) => Promise<DesktopPreferences>;

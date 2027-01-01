@@ -6,10 +6,12 @@ export function useWorkbenchShortcuts({
   activeHostId,
   hosts,
   openFolderPicker,
+  onReloadWindow,
 }: {
   activeHostId: string;
   hosts: HostView[];
   openFolderPicker: (hostId: string, path: string) => Promise<void>;
+  onReloadWindow?: () => void;
 }) {
   const toggleBottomDock = useWorkbenchStore((s) => s.toggleBottomDock);
   const setPaletteMode = useWorkbenchStore((s) => s.setPaletteMode);
@@ -36,6 +38,9 @@ export function useWorkbenchShortcuts({
       } else if (mod && !e.shiftKey && key === "k") {
         e.preventDefault();
         setInlineEditOpen(true);
+      } else if (mod && e.shiftKey && key === "r") {
+        e.preventDefault();
+        onReloadWindow?.();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -43,6 +48,7 @@ export function useWorkbenchShortcuts({
       if (commandId === "workbench.commandPalette") setPaletteMode("commands");
       else if (commandId === "workbench.quickOpen") setPaletteMode("files");
       else if (commandId === "workbench.globalSearch") setSidebarView("search");
+      else if (commandId === "workbench.reloadWindow") onReloadWindow?.();
       else if (commandId === "terminal.toggle") toggleBottomDock();
       else if (commandId === "editor.closeActiveTab") closeActiveTab();
       else if (commandId === "editor.saveActive") window.dispatchEvent(new CustomEvent("nanotask:saveActiveEditor"));
@@ -63,6 +69,7 @@ export function useWorkbenchShortcuts({
     closeActiveTab,
     setInlineEditOpen,
     openFolderPicker,
+    onReloadWindow,
     activeHostId,
     hosts,
   ]);

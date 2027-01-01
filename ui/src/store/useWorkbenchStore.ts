@@ -29,6 +29,7 @@ export interface CursorPosition {
 
 const STORAGE_LAYOUT_KEY = "nanotask_v2_layout_mode";
 const STORAGE_WIDTHS_KEY = "nanotask_v2_pane_widths";
+const STORAGE_TABS_KEY = "nanotask_v2_editor_groups";
 const DEFAULT_LEFT_WIDTH = 280;
 const MIN_LEFT_WIDTH = 200;
 const MAX_LEFT_WIDTH = 520;
@@ -86,6 +87,39 @@ function readInitialTermHeight(): number {
     // ignore
   }
   return 260;
+}
+
+function readInitialEditorState(): { editorGroups: EditorGroup[]; activeGroupId: string } {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_TABS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { editorGroups?: EditorGroup[]; activeGroupId?: string };
+      if (Array.isArray(parsed.editorGroups) && parsed.editorGroups.length > 0) {
+        const groups = parsed.editorGroups.map((g) => ({
+          id: String(g.id || "group_1"),
+          activeTabId: String(g.activeTabId || ""),
+          tabs: Array.isArray(g.tabs)
+            ? g.tabs.map((tb) => ({ ...tb, dirty: false }))
+            : [],
+        }));
+        const activeId = groups.some((g) => g.id === parsed.activeGroupId)
+          ? String(parsed.activeGroupId)
+          : groups[0].id;
+        return { editorGroups: groups, activeGroupId: activeId };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { editorGroups: [{ id: "group_1", tabs: [], activeTabId: "" }], activeGroupId: "group_1" };
+}
+
+function saveEditorState(editorGroups: EditorGroup[], activeGroupId: string): void {
+  try {
+    window.localStorage.setItem(STORAGE_TABS_KEY, JSON.stringify({ editorGroups, activeGroupId }));
+  } catch {
+    // ignore
+  }
 }
 
 export interface WorkbenchState {
@@ -146,8 +180,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   bottomDockHeight: readInitialTermHeight(),
   paneWidths: readInitialWidths(),
   paletteMode: null,
-  editorGroups: [{ id: "group_1", tabs: [], activeTabId: "" }],
-  activeGroupId: "group_1",
+  ...readInitialEditorState(),
   cursor: null,
   inlineEditOpen: false,
 
@@ -256,6 +289,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
           : [...g.tabs, nextTab];
         return { ...g, tabs, activeTabId: tabId };
       });
+      saveEditorState(groups, targetGroupId);
       return { editorGroups: groups, activeGroupId: targetGroupId };
     }),
 
@@ -272,6 +306,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
             : g.activeTabId;
         return { ...g, tabs, activeTabId: nextActive };
       });
+      saveEditorState(groups, s.activeGroupId);
       return { editorGroups: groups };
     }),
 
@@ -282,20 +317,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
       const idx = grp.tabs.findIndex((t) => t.id === grp.activeTabId);
       const tabs = grp.tabs.filter((t) => t.id !== grp.activeTabId);
       const nextActive = tabs[Math.min(idx, tabs.length - 1)]?.id ?? "";
-      return {
-        editorGroups: s.editorGroups.map((g) =>
-          g.id === grp.id ? { ...g, tabs, activeTabId: nextActive } : g
-        ),
-      };
+      const groups = s.editorGroups.map((g) =>
+        g.id === grp.id ? { ...g, tabs, activeTabId: nextActive } : g
+      );
+      saveEditorState(groups, s.activeGroupId);
+      return { editorGroups: groups };
     }),
 
   setActiveTab: (groupId, tabId) =>
-    set((s) => ({
-      activeGroupId: groupId,
-      editorGroups: s.editorGroups.map((g) =>
+    set((s) => {
+      const groups = s.editorGroups.map((g) =>
         g.id === groupId ? { ...g, activeTabId: tabId } : g
-      ),
-    })),
+      );
+      saveEditorState(groups, groupId);
+      return { activeGroupId: groupId, editorGroups: groups };
+    }),
 
   setTabDirty: (tabId, dirty) =>
     set((s) => ({
@@ -315,10 +351,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
         tabs: activeTab ? [{ ...activeTab }] : [],
         activeTabId: activeTab ? activeTab.id : "",
       };
-      return {
-        editorGroups: [...s.editorGroups, newGroup],
-        activeGroupId: newGroup.id,
-      };
+      const nextGroups = [...s.editorGroups, newGroup];
+      saveEditorState(nextGroups, newGroup.id);
+      return { editorGroups: nextGroups, activeGroupId: newGroup.id };
     }),
 
   closeEditorGroup: (groupId) =>
@@ -327,12 +362,22 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
       const nextGroups = s.editorGroups.filter((g) => g.id !== groupId);
       const nextActive =
         s.activeGroupId === groupId ? nextGroups[0]?.id ?? "group_1" : s.activeGroupId;
+      saveEditorState(nextGroups, nextActive);
       return { editorGroups: nextGroups, activeGroupId: nextActive };
     }),
 
-  setActiveGroupId: (groupId) => set({ activeGroupId: groupId }),
+  setActiveGroupId: (groupId) =>
+    set((s) => {
+      saveEditorState(s.editorGroups, groupId);
+      return { activeGroupId: groupId };
+    }),
 
-  reset: () =>
+  reset: () => {
+    try {
+      window.localStorage.removeItem(STORAGE_TABS_KEY);
+    } catch {
+      // ignore
+    }
     set({
       layoutMode: readInitialLayout(),
       sidebarOpen: true,
@@ -347,5 +392,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
       activeGroupId: "group_1",
       cursor: null,
       inlineEditOpen: false,
-    }),
+    });
+  },
 }));

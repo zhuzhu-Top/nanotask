@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld("nanotaskDesktop", {
   openExternal: (url: string) => ipcRenderer.invoke("nanotask:openExternal", url),
   windowControls: (action: "minimize" | "maximize" | "close") =>
     ipcRenderer.invoke("nanotask:windowControls", action),
+  reloadWindow: (mode: "soft" | "full" = "soft") =>
+    ipcRenderer.invoke("nanotask:reloadWindow", mode),
   loadPreferences: () => ipcRenderer.invoke("nanotask:loadPreferences"),
   savePreferences: (patch: Record<string, unknown>) =>
     ipcRenderer.invoke("nanotask:savePreferences", patch),

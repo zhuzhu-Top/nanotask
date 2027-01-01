@@ -31,13 +31,7 @@ interface Props {
   onToggleTheme: () => void;
 }
 
-export function WorkbenchLayout({
-  clientRef,
-  appearance,
-  isSupervised,
-  onUpdateAppearance,
-  onToggleTheme,
-}: Props) {
+export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateAppearance, onToggleTheme }: Props) {
   const snapshot = useAppStore((s) => s.snapshot);
   const snapshotEpoch = useAppStore((s) => s.snapshotEpoch);
   const runDetails = useAppStore((s) => s.runDetails);
@@ -77,9 +71,7 @@ export function WorkbenchLayout({
   const cursor = useWorkbenchStore((s) => s.cursor);
   const openFileTab = useWorkbenchStore((s) => s.openFileTab);
 
-  const [isWideScreen, setIsWideScreen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 1280 : false
-  );
+  const [isWideScreen, setIsWideScreen] = useState(() => (typeof window !== "undefined" ? window.innerWidth >= 1280 : false));
   const [mobileLeftDrawer, setMobileLeftDrawer] = useState(false);
   const [workspacePicker, setWorkspacePicker] = useState<{ hostId: string; path: string } | null>(null);
   const [workspaceRefreshNonce, setWorkspaceRefreshNonce] = useState(0);
@@ -90,10 +82,7 @@ export function WorkbenchLayout({
   const [reloadingSelf, setReloadingSelf] = useState(false);
 
   const effectiveIdeSplit = layoutMode === "ide" && isWideScreen;
-  const { paneWidths, draggingPane, draggingTerminal, setDraggingTerminal, startResize } = useWorkbenchResize(
-    sidebarOpen,
-    effectiveIdeSplit
-  );
+  const { paneWidths, draggingPane, draggingTerminal, setDraggingTerminal, startResize } = useWorkbenchResize(sidebarOpen, effectiveIdeSplit);
 
   useEffect(() => {
     const onResize = () => setIsWideScreen(window.innerWidth >= 1280);
@@ -146,7 +135,25 @@ export function WorkbenchLayout({
   const openFolderPicker = useCallback(async (hostId: string, currentPath: string) => {
     setWorkspacePicker({ hostId, path: currentPath });
   }, []);
-  useWorkbenchShortcuts({ activeHostId: snapshot.active_host_id, hosts: snapshot.hosts, openFolderPicker });
+  const activeRun = activeDetail ?? null;
+  const threadList = Object.values(snapshot.threads);
+  const reloadWindowNow = useCallback(async (mode: "soft" | "full" = "soft") => {
+    setReloadingSelf(true);
+    try {
+      if (window.nanotaskDesktop?.reloadWindow) await window.nanotaskDesktop.reloadWindow(mode);
+      else if (mode === "soft") await apiFetch("/api/selfdev/reload", { method: "POST", token, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "UI Reload Window" }) });
+    } finally { window.setTimeout(() => setReloadingSelf(false), 3000); }
+  }, [token]);
+  const reloadSelf = useCallback(async () => {
+    if (activeRun?.status === "running") {
+      setReloadingSelf(true);
+      try { await apiFetch("/api/selfdev/reload", { method: "POST", token, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "UI header hot-reload" }) }); }
+      finally { window.setTimeout(() => setReloadingSelf(false), 3000); }
+      return;
+    }
+    await reloadWindowNow("soft");
+  }, [activeRun?.status, reloadWindowNow, token]);
+  useWorkbenchShortcuts({ activeHostId: snapshot.active_host_id, hosts: snapshot.hosts, openFolderPicker, onReloadWindow: () => void reloadWindowNow("soft") });
   useWorkspaceWatcher(snapshot.active_host_id, token, connectionState === "connected", useCallback(() => setWorkspaceRefreshNonce((n) => n + 1), []));
 
   const openFileInViewer = useCallback(
@@ -163,8 +170,6 @@ export function WorkbenchLayout({
   const threadRunIds = activeThread?.run_ids ?? (activeRunId ? [activeRunId] : []);
   const threadRuns = threadRunIds.flatMap((id) => (runDetails[id] ? [runDetails[id]] : []));
   const unloadedOlderIds = threadRunIds.filter((id) => id !== activeRunId && snapshot.runs[id] && !runDetails[id] && !requestedRunIdsRef.current.has(id));
-  const activeRun = activeDetail ?? null;
-  const threadList = Object.values(snapshot.threads);
   const activeHostObj = snapshot.hosts.find((h) => h.id === snapshot.active_host_id) ?? snapshot.hosts[0];
   const activeBackend = resolveActiveBackend(snapshot.settings);
   const isDarkTheme = (THEME_PRESETS[appearance.presetId]?.colorScheme ?? "dark") === "dark";
@@ -179,15 +184,6 @@ export function WorkbenchLayout({
       setWorkspaceRefreshNonce((n) => n + 1);
     } finally { setUndoing(false); }
   };
-  const reloadSelf = async () => {
-    setReloadingSelf(true);
-    try {
-      await apiFetch("/api/selfdev/reload", {
-        method: "POST", token, headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reason: "UI header hot-reload" }),
-      });
-    } finally { window.setTimeout(() => setReloadingSelf(false), 3000); }
-  };
 
   const paletteCommands: PaletteCommand[] = useMemo(() => [
     { id: "file.quickOpen", category: "File", label: "Quick Open File...", shortcut: "Ctrl+P", run: () => setPaletteMode("files") },
@@ -196,9 +192,13 @@ export function WorkbenchLayout({
     { id: "terminal.toggle", category: "View", label: "Toggle Bottom Terminal", shortcut: "Ctrl+`", run: toggleBottomDock },
     { id: "layout.toggle", category: "View", label: "Toggle IDE Split / Chat Focus", run: toggleLayoutMode },
     { id: "theme.toggle", category: "View", label: "Toggle Light / Dark Theme", run: onToggleTheme },
+    { id: "window.reload", category: "Developer", label: "Reload Window", shortcut: "Ctrl+Shift+R", run: () => void reloadWindowNow("soft") },
+    ...(window.nanotaskDesktop?.reloadWindow
+      ? [{ id: "window.relaunch", category: "Developer", label: "Relaunch Desktop App", run: () => void reloadWindowNow("full") }]
+      : []),
     { id: "session.new", category: "AI", label: "New AI Session", run: () => send("cmd.thread.create", { host_id: snapshot.active_host_id }) },
     { id: "settings.open", category: "Preferences", label: "Open Settings...", run: () => setSettingsOpen(true) },
-  ], [setPaletteMode, setSidebarView, openFolderPicker, snapshot.active_host_id, activeHostObj?.workspace, toggleBottomDock, toggleLayoutMode, onToggleTheme, send, setSettingsOpen]);
+  ], [setPaletteMode, setSidebarView, openFolderPicker, snapshot.active_host_id, activeHostObj?.workspace, toggleBottomDock, toggleLayoutMode, onToggleTheme, reloadWindowNow, send, setSettingsOpen]);
 
   const setContextWindow = (tokens: number) => send("cmd.policy.update", { context_window_tokens: tokens });
   const quickControls = (placement: "above" | "below") => (
