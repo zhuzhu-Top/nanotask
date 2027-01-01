@@ -44,6 +44,7 @@ export function TerminalPanel({
   const [errorMsg, setErrorMsg] = useState("");
   const [wsConnected, setWsConnected] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [railOpen, setRailOpen] = useState(true);
 
   const autoSpawnedRef = useRef(false);
   const prevHostIdRef = useRef(hostId);
@@ -223,7 +224,7 @@ export function TerminalPanel({
   const finishedTasks = terminals.filter((t) => t.kind !== "pty" && t.status !== "running");
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-codebg text-ink">
+    <div className="@container/term flex h-full min-h-0 flex-col bg-codebg text-ink">
       <TerminalToolbar
         activeEntry={activeEntry}
         wsConnected={wsConnected}
@@ -234,11 +235,13 @@ export function TerminalPanel({
         maximized={maximized}
         splitOpen={Boolean(splitId)}
         searchOpen={searchOpen}
+        railOpen={railOpen}
         canAttachOutput={Boolean(onAttachOutput)}
         onSelectDevice={(id) => void handleSelectDevice(id)}
         onCreateNew={(id) => void createNewTerminal(id)}
         onToggleSplit={() => void toggleSplit()}
         onToggleSearch={() => setSearchOpen((v) => !v)}
+        onToggleRail={() => setRailOpen((v) => !v)}
         onAttachOutput={attachCurrentTerminalToChat}
         onClearViewport={() =>
           (focusedPane === "split" && splitId ? splitHandleRef.current : primaryHandleRef.current)?.clear()
@@ -294,21 +297,23 @@ export function TerminalPanel({
           )}
         </div>
 
-        <TerminalSessionRail
-          activeId={activeId}
-          ptyEntries={ptyEntries}
-          runningTasks={runningTasks}
-          finishedTasks={finishedTasks}
-          showFinished={showFinished}
-          onToggleFinished={() => setShowFinished((v) => !v)}
-          onSelectTerminal={(entry) => {
-            assignSelectedId(entry.terminal_id);
-            if (entry.kind === "pty") setSpawnHostId(entry.host_id);
-          }}
-          onSelectTask={assignSelectedId}
-          onKillOrDelete={(id) => void killOrDelete(id)}
-          onClearFinished={() => void clearFinished()}
-        />
+        {railOpen && (
+          <TerminalSessionRail
+            activeId={activeId}
+            ptyEntries={ptyEntries}
+            runningTasks={runningTasks}
+            finishedTasks={finishedTasks}
+            showFinished={showFinished}
+            onToggleFinished={() => setShowFinished((v) => !v)}
+            onSelectTerminal={(entry) => {
+              assignSelectedId(entry.terminal_id);
+              if (entry.kind === "pty") setSpawnHostId(entry.host_id);
+            }}
+            onSelectTask={assignSelectedId}
+            onKillOrDelete={(id) => void killOrDelete(id)}
+            onClearFinished={() => void clearFinished()}
+          />
+        )}
       </div>
     </div>
   );

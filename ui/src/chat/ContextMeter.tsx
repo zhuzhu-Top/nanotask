@@ -40,7 +40,7 @@ export function ContextMeter({ context, systemPrompt = "", tools = [], onPinFact
         <div className={`h-full transition-all ${barColor}`} style={{ width: `${barPct}%` }} />
       </div>
 
-      <div className="grid grid-cols-2 gap-2.5 text-xs">
+      <div className="grid grid-cols-1 gap-2.5 text-xs @md/center:grid-cols-2">
         <div className="rounded-lg border border-line bg-codebg p-2.5">
           <div className="text-ink-muted">{t("Real Input Tokens / Context Window")}</div>
           <div className="mt-0.5 font-mono text-sm font-medium text-ink">
@@ -83,7 +83,7 @@ export function ContextMeter({ context, systemPrompt = "", tools = [], onPinFact
         {context.pinned_facts.length > 0 ? (
           <ul className="space-y-1.5 text-xs text-ink">
             {context.pinned_facts.map((fact, idx) => (
-              <li key={idx} className="rounded-lg border border-line bg-codebg px-2.5 py-1.5 font-mono">
+              <li key={idx} className="break-words rounded-lg border border-line bg-codebg px-2.5 py-1.5 font-mono [overflow-wrap:anywhere]">
                 {fact}
               </li>
             ))}

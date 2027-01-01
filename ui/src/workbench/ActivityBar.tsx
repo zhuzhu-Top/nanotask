@@ -40,7 +40,7 @@ export function ActivityBar({
   return (
     <nav
       aria-label={t("Activity Bar")}
-      className="hidden w-11 shrink-0 flex-col items-center justify-between border-r border-line bg-sidebar py-2 md:flex"
+      className="flex w-11 shrink-0 flex-col items-center justify-between border-r border-line bg-sidebar py-2"
     >
       <div className="flex flex-col items-center gap-1">
         {items.map((item) => {

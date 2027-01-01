@@ -3,6 +3,7 @@ import {
   Eraser,
   Maximize2,
   Minimize2,
+  PanelRight,
   Paperclip,
   Plus,
   RefreshCw,
@@ -26,11 +27,13 @@ interface Props {
   maximized: boolean;
   splitOpen: boolean;
   searchOpen: boolean;
+  railOpen: boolean;
   canAttachOutput: boolean;
   onSelectDevice: (hostId: string) => void;
   onCreateNew: (hostId: string) => void;
   onToggleSplit: () => void;
   onToggleSearch: () => void;
+  onToggleRail: () => void;
   onAttachOutput: () => void;
   onClearViewport: () => void;
   onRefresh: () => void;
@@ -49,11 +52,13 @@ export function TerminalToolbar({
   maximized,
   splitOpen,
   searchOpen,
+  railOpen,
   canAttachOutput,
   onSelectDevice,
   onCreateNew,
   onToggleSplit,
   onToggleSearch,
+  onToggleRail,
   onAttachOutput,
   onClearViewport,
   onRefresh,
@@ -85,7 +90,7 @@ export function TerminalToolbar({
         )}
       </div>
 
-      <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1">
         <div className="flex items-center rounded-lg border border-line bg-surface">
           <Select
             ariaLabel={tr("Target device for new terminal")}
@@ -95,7 +100,7 @@ export function TerminalToolbar({
               label: h.mode === "local" ? "local (shell)" : h.id,
             }))}
             onChange={onSelectDevice}
-            buttonClassName="flex max-w-44 items-center justify-between gap-1.5 bg-transparent py-1 pl-2 pr-1 font-mono text-[11px] text-ink focus:outline-none"
+            buttonClassName="flex max-w-36 items-center justify-between gap-1 bg-transparent py-1 pl-2 pr-1 font-mono text-[11px] text-ink focus:outline-none"
           />
           <button
             type="button"
@@ -105,9 +110,19 @@ export function TerminalToolbar({
             className="inline-flex items-center gap-1 border-l border-line px-2 py-1 font-medium text-ink hover:bg-surface-hover disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5 text-accent" />
-            <span>{tr("New")}</span>
+            <span className="hidden @xl/term:inline">{tr("New")}</span>
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={onToggleRail}
+          aria-pressed={railOpen}
+          title={railOpen ? tr("Hide terminal sessions list") : tr("Show terminal sessions list")}
+          className={`rounded-md p-1 ${railOpen ? "bg-accent-soft text-accent" : "text-ink-muted hover:bg-surface-hover hover:text-ink"}`}
+        >
+          <PanelRight className="h-3.5 w-3.5" />
+        </button>
 
         <button
           type="button"

@@ -28,7 +28,7 @@ export function TerminalSessionRail({
   onClearFinished,
 }: Props) {
   return (
-    <div className="flex w-40 shrink-0 flex-col border-l border-line bg-sidebar sm:w-44">
+    <div className="flex w-36 shrink-0 flex-col border-l border-line bg-sidebar @2xl/term:w-44">
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-1.5 text-xs">
         <div>
           <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">

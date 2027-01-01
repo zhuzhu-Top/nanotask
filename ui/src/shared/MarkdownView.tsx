@@ -93,7 +93,7 @@ function CodeBlock({ children, className }: { children: React.ReactNode; classNa
 
 export const MarkdownView = memo(function MarkdownView({ content, filePreview = false }: Props) {
   return (
-    <div className="nt-prose space-y-2.5 text-ink">
+    <div className="nt-prose min-w-0 space-y-2.5 break-words text-ink [overflow-wrap:anywhere]">
       <Markdown
         remarkPlugins={[remarkGfm]}
         skipHtml={filePreview}
@@ -129,7 +129,7 @@ export const MarkdownView = memo(function MarkdownView({ content, filePreview = 
               return <CodeBlock className={className}>{children}</CodeBlock>;
             }
             return (
-              <code className="nt-code rounded-md bg-codebg px-1.5 py-0.5 text-accent">
+              <code className="nt-code break-words rounded-md bg-codebg px-1.5 py-0.5 text-accent [overflow-wrap:anywhere]">
                 {children}
               </code>
             );

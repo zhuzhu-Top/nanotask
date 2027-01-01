@@ -167,3 +167,11 @@ body {
 .monaco-diff-editor .diffOverview {
   display: none !important;
 }
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}

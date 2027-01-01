@@ -527,6 +527,15 @@ const zh: Record<string, string> = {
   "Failed to load image preview: {path}": "加载图片预览失败: {path}",
   "Reload Window": "重载窗口",
   "Relaunch Desktop App": "重启桌面端应用",
+  "Collapse sidebar (Ctrl+B)": "收起左侧栏 (Ctrl+B)",
+  "Expand sidebar (Ctrl+B)": "展开左侧栏 (Ctrl+B)",
+  "Hide AI Chat Panel (Ctrl+Alt+B)": "隐藏右侧 AI 对话栏 (Ctrl+Alt+B)",
+  "Show AI Chat Panel (Ctrl+Alt+B)": "显示右侧 AI 对话栏 (Ctrl+Alt+B)",
+  "Toggle Left Sidebar": "切换左侧栏",
+  "Toggle AI Chat Panel": "切换右侧 AI 对话栏",
+  "Workbench views": "工作台视图",
+  "Hide terminal sessions list": "隐藏终端会话列表",
+  "Show terminal sessions list": "显示终端会话列表",
 };
 
 export const DICTIONARIES: Record<LocaleId, Record<string, string>> = {

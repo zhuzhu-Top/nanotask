@@ -179,13 +179,15 @@ export function DiffTabView({
         diffEditorRef.current = null;
       }
       if (!diffEditor) {
+        const wideEnough = (diffContainerRef.current.clientWidth || 800) >= 680;
         diffEditor = monaco.editor.createDiffEditor(diffContainerRef.current, {
           ...MONACO_DIFF_OPTIONS,
-          renderSideBySide: viewMode === "split",
+          renderSideBySide: viewMode === "split" && wideEnough,
         });
         diffEditorRef.current = diffEditor;
       } else {
-        diffEditor.updateOptions({ renderSideBySide: viewMode === "split", renderOverviewRuler: false });
+        const wideEnough = (diffContainerRef.current.clientWidth || 800) >= 680;
+        diffEditor.updateOptions({ renderSideBySide: viewMode === "split" && wideEnough, renderOverviewRuler: false });
       }
 
       const prevModels = diffEditor.getModel();
@@ -353,7 +355,7 @@ export function DiffTabView({
           onSwitchRepo={() => setScopeOverride("repo")}
         />
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+        <div className="flex min-h-0 flex-1 flex-col @3xl/center:flex-row">
           <DiffFileRail
             files={files}
             activePath={activeFile?.path ?? ""}

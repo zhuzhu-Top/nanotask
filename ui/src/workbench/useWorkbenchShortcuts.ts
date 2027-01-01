@@ -14,6 +14,8 @@ export function useWorkbenchShortcuts({
   onReloadWindow?: () => void;
 }) {
   const toggleBottomDock = useWorkbenchStore((s) => s.toggleBottomDock);
+  const toggleSidebar = useWorkbenchStore((s) => s.toggleSidebar);
+  const toggleChatDock = useWorkbenchStore((s) => s.toggleChatDock);
   const setPaletteMode = useWorkbenchStore((s) => s.setPaletteMode);
   const setSidebarView = useWorkbenchStore((s) => s.setSidebarView);
   const closeActiveTab = useWorkbenchStore((s) => s.closeActiveTab);
@@ -26,6 +28,12 @@ export function useWorkbenchShortcuts({
       if (mod && e.key === "`") {
         e.preventDefault();
         toggleBottomDock();
+      } else if (mod && !e.shiftKey && !e.altKey && key === "b") {
+        e.preventDefault();
+        toggleSidebar();
+      } else if (mod && e.altKey && key === "b") {
+        e.preventDefault();
+        toggleChatDock();
       } else if (mod && e.shiftKey && key === "p") {
         e.preventDefault();
         setPaletteMode("commands");
@@ -48,6 +56,8 @@ export function useWorkbenchShortcuts({
       if (commandId === "workbench.commandPalette") setPaletteMode("commands");
       else if (commandId === "workbench.quickOpen") setPaletteMode("files");
       else if (commandId === "workbench.globalSearch") setSidebarView("search");
+      else if (commandId === "workbench.toggleSidebar") toggleSidebar();
+      else if (commandId === "workbench.toggleChatDock") toggleChatDock();
       else if (commandId === "workbench.reloadWindow") onReloadWindow?.();
       else if (commandId === "terminal.toggle") toggleBottomDock();
       else if (commandId === "editor.closeActiveTab") closeActiveTab();
@@ -64,6 +74,8 @@ export function useWorkbenchShortcuts({
     };
   }, [
     toggleBottomDock,
+    toggleSidebar,
+    toggleChatDock,
     setPaletteMode,
     setSidebarView,
     closeActiveTab,

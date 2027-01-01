@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FolderTree, Layers, MessageSquarePlus, Pencil, Search, Settings, Sparkles, Trash2, X } from "lucide-react";
+import { FolderTree, Layers, MessageSquarePlus, Pencil, Search, Trash2 } from "lucide-react";
 import { FileTreePanel } from "../editor/FileTreePanel";
 import type { HostView, RunSummary, ThreadView } from "../generated/protocol";
 import { SourceControlPanel } from "../git/SourceControlPanel";
@@ -11,7 +11,6 @@ import { HostSwitcher, type UpsertSSHHostPayload } from "./HostSwitcher";
 
 interface Props {
   sidebarView: SidebarView;
-  connectionState: string;
   hosts: HostView[];
   activeHostId: string;
   activeWorkspace: string;
@@ -21,11 +20,7 @@ interface Props {
   selectedFilePath: string;
   token: string;
   refreshNonce: number;
-  backendDisplayLabel: string;
-  backendSubtitle: string;
-  backendHealthy: boolean;
   onChangeView: (view: SidebarView) => void;
-  onCloseMobile: () => void;
   onSwitchFolder: () => void;
   onSelectFile: (path: string, line?: number) => void;
   onAttachEntry: (entry: TreeEntry) => void;
@@ -39,13 +34,11 @@ interface Props {
   onSelectThread: (threadId: string) => void;
   onRenameThread: (threadId: string, title: string) => void;
   onDeleteThread: (threadId: string) => void;
-  onOpenSettings: () => void;
   onRefreshWorkspace: () => void;
 }
 
 export function LeftSidebar({
   sidebarView,
-  connectionState,
   hosts,
   activeHostId,
   activeWorkspace,
@@ -55,11 +48,7 @@ export function LeftSidebar({
   selectedFilePath,
   token,
   refreshNonce,
-  backendDisplayLabel,
-  backendSubtitle,
-  backendHealthy,
   onChangeView,
-  onCloseMobile,
   onSwitchFolder,
   onSelectFile,
   onAttachEntry,
@@ -73,7 +62,6 @@ export function LeftSidebar({
   onSelectThread,
   onRenameThread,
   onDeleteThread,
-  onOpenSettings,
   onRefreshWorkspace,
 }: Props) {
   const [sessionFilter, setSessionFilter] = useState("");
@@ -81,50 +69,25 @@ export function LeftSidebar({
   const [renameDraft, setRenameDraft] = useState("");
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-sidebar p-3 text-ink">
-      <div className="mb-3 flex items-center justify-between px-1">
-        <span className="flex items-center gap-2 text-base font-semibold tracking-tight">
-          <Sparkles className="h-4 w-4 text-accent" />
-          {t("NanoTask V2")}
-        </span>
-        <div className="flex items-center gap-1.5">
-          <span
-            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-              connectionState === "connected" || connectionState === "fixture"
-                ? "bg-ok/15 text-ok"
-                : "bg-warn/15 text-warn"
-            }`}
-          >
-            {t(connectionState)}
-          </span>
-          <button
-            type="button"
-            onClick={onCloseMobile}
-            className="rounded-md p-1 text-ink-muted hover:bg-surface-hover md:hidden"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-      </div>
-
-      <div className="mb-3 grid grid-cols-2 gap-1 rounded-xl border border-line bg-canvas p-1 text-xs">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-sidebar p-2.5 text-ink">
+      <div className="mb-2.5 grid shrink-0 grid-cols-2 gap-1 rounded-lg border border-line bg-canvas p-0.5 text-xs">
         <button
           type="button"
           onClick={() => onChangeView("files")}
-          className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition ${
+          className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1 font-medium transition ${
             sidebarView === "files" ? "bg-surface text-ink shadow-xs" : "text-ink-muted hover:text-ink"
           }`}
         >
-          <FolderTree className="h-3.5 w-3.5" /> {t("Files")}
+          <FolderTree className="h-3.5 w-3.5 shrink-0" /> <span className="truncate">{t("Files")}</span>
         </button>
         <button
           type="button"
           onClick={() => onChangeView("sessions")}
-          className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition ${
+          className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1 font-medium transition ${
             sidebarView === "sessions" ? "bg-surface text-ink shadow-xs" : "text-ink-muted hover:text-ink"
           }`}
         >
-          <Layers className="h-3.5 w-3.5" /> {t("Sessions")} ({threads.length})
+          <Layers className="h-3.5 w-3.5 shrink-0" /> <span className="truncate">{t("Sessions")} ({threads.length})</span>
         </button>
       </div>
 
@@ -180,7 +143,7 @@ export function LeftSidebar({
             onDeleteHost={onDeleteHost}
           />
 
-          <div className="mt-4 flex items-center justify-between px-2">
+          <div className="mt-3 flex shrink-0 items-center justify-between px-1.5">
             <span className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
               {t("Sessions")} ({threads.length})
             </span>
@@ -188,15 +151,15 @@ export function LeftSidebar({
               type="button"
               title={t("New Session")}
               onClick={onCreateThread}
-              className="inline-flex items-center gap-1 rounded-lg bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-hover"
+              className="inline-flex items-center gap-1 rounded-md bg-surface px-2 py-0.5 text-xs font-medium text-ink hover:bg-surface-hover"
             >
               <MessageSquarePlus className="h-3.5 w-3.5" /> {t("New")}
             </button>
           </div>
 
           {threads.length > 3 && (
-            <div className="relative mt-2 px-1">
-              <Search className="pointer-events-none absolute left-3 top-2 h-3.5 w-3.5 text-ink-muted" />
+            <div className="relative mt-2 shrink-0 px-0.5">
+              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-ink-muted" />
               <input
                 value={sessionFilter}
                 onChange={(e) => setSessionFilter(e.target.value)}
@@ -206,7 +169,7 @@ export function LeftSidebar({
             </div>
           )}
 
-          <div className="mt-1.5 flex-1 space-y-1 overflow-y-auto">
+          <div className="mt-1.5 min-h-0 flex-1 space-y-1 overflow-y-auto">
             {threads
               .filter(
                 (th) =>
@@ -220,7 +183,7 @@ export function LeftSidebar({
                 return (
                   <div
                     key={th.thread_id}
-                    className={`group flex items-center justify-between rounded-xl px-3 py-2 text-sm transition ${
+                    className={`group flex items-center justify-between rounded-lg px-2.5 py-1.5 text-sm transition ${
                       selected ? "bg-surface text-ink ring-1 ring-line-strong" : "text-ink-secondary hover:bg-surface-hover hover:text-ink"
                     }`}
                   >
@@ -250,13 +213,13 @@ export function LeftSidebar({
                           onClick={() => onSelectThread(th.thread_id)}
                           className="min-w-0 flex-1 text-left"
                         >
-                          <div className="truncate font-medium">{th.title || th.thread_id}</div>
-                          <div className="truncate font-mono text-[11px] text-ink-muted">
+                          <div className="truncate text-xs font-medium">{th.title || th.thread_id}</div>
+                          <div className="truncate font-mono text-[10px] text-ink-muted">
                             {t(th.run_ids.length === 1 ? "{n} turn" : "{n} turns", { n: th.run_ids.length })} ·{" "}
                             {t(latestRun ? latestRun.status : "idle")}
                           </div>
                         </button>
-                        <div className="ml-1 flex items-center gap-0.5 opacity-0 group-hover:opacity-100">
+                        <div className="ml-1 flex shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100">
                           <button
                             type="button"
                             title={t("Rename session")}
@@ -285,21 +248,6 @@ export function LeftSidebar({
           </div>
         </div>
       )}
-
-      <button
-        type="button"
-        onClick={onOpenSettings}
-        className="mt-3 flex w-full items-center justify-between rounded-xl border border-line bg-surface px-3 py-2 text-sm text-ink transition hover:bg-surface-hover"
-      >
-        <div className="min-w-0 flex-1 text-left">
-          <div className="flex items-center gap-2 truncate">
-            <Settings className="h-3.5 w-3.5 shrink-0 text-accent" />
-            <span className="truncate font-mono text-xs">{backendDisplayLabel}</span>
-          </div>
-          <div className="mt-0.5 truncate font-mono text-[10px] text-ink-muted">{backendSubtitle}</div>
-        </div>
-        <span className={`ml-2 h-2.5 w-2.5 shrink-0 rounded-full ${backendHealthy ? "bg-ok" : "bg-warn"}`} />
-      </button>
     </div>
   );
 }

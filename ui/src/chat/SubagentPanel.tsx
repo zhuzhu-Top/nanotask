@@ -191,8 +191,8 @@ export function SubagentPanel({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-canvas md:flex-row">
-      <div className="flex w-full shrink-0 flex-col border-b border-line bg-sidebar md:w-80 md:border-b-0 md:border-r">
+    <div className="flex h-full min-h-0 flex-col bg-canvas @2xl/center:flex-row">
+      <div className="flex max-h-56 w-full shrink-0 flex-col border-b border-line bg-sidebar @2xl/center:max-h-none @2xl/center:w-72 @2xl/center:border-b-0 @2xl/center:border-r">
         <div className="shrink-0 space-y-2 border-b border-line p-3">
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-ink">

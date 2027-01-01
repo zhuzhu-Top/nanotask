@@ -30,11 +30,12 @@ export interface CursorPosition {
 const STORAGE_LAYOUT_KEY = "nanotask_v2_layout_mode";
 const STORAGE_WIDTHS_KEY = "nanotask_v2_pane_widths";
 const STORAGE_TABS_KEY = "nanotask_v2_editor_groups";
-const DEFAULT_LEFT_WIDTH = 280;
+const STORAGE_CHAT_OPEN_KEY = "nanotask_v2_chat_open";
+const DEFAULT_LEFT_WIDTH = 260;
 const MIN_LEFT_WIDTH = 200;
-const MAX_LEFT_WIDTH = 520;
-const DEFAULT_CHAT_WIDTH = 540;
-const MIN_CHAT_WIDTH = 360;
+const MAX_LEFT_WIDTH = 460;
+const DEFAULT_CHAT_WIDTH = 480;
+const MIN_CHAT_WIDTH = 340;
 
 function readInitialLayout(): "ide" | "chat" {
   try {
@@ -43,7 +44,18 @@ function readInitialLayout(): "ide" | "chat" {
   } catch {
     // ignore
   }
-  return typeof window !== "undefined" && window.innerWidth >= 1280 ? "ide" : "chat";
+  return typeof window !== "undefined" && window.innerWidth >= 960 ? "ide" : "chat";
+}
+
+function readInitialChatOpen(): boolean {
+  try {
+    const saved = window.localStorage.getItem(STORAGE_CHAT_OPEN_KEY);
+    if (saved === "0") return false;
+    if (saved === "1") return true;
+  } catch {
+    // ignore
+  }
+  return true;
 }
 
 function readInitialWidths(): { left: number; chat: number } {
@@ -126,6 +138,7 @@ export interface WorkbenchState {
   layoutMode: "ide" | "chat";
   sidebarOpen: boolean;
   sidebarView: SidebarView;
+  chatDockOpen: boolean;
   bottomDockOpen: boolean;
   bottomDockTab: BottomDockTab;
   bottomDockMax: boolean;
@@ -140,7 +153,10 @@ export interface WorkbenchState {
   setLayoutMode: (mode: "ide" | "chat") => void;
   toggleLayoutMode: () => void;
   setSidebarOpen: (open: boolean) => void;
+  toggleSidebar: () => void;
   setSidebarView: (view: SidebarView) => void;
+  setChatDockOpen: (open: boolean) => void;
+  toggleChatDock: () => void;
   toggleBottomDock: () => void;
   setBottomDockOpen: (open: boolean) => void;
   setBottomDockMax: (max: boolean) => void;
@@ -174,6 +190,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   layoutMode: readInitialLayout(),
   sidebarOpen: true,
   sidebarView: "files",
+  chatDockOpen: readInitialChatOpen(),
   bottomDockOpen: readInitialTermOpen(),
   bottomDockTab: "terminal",
   bottomDockMax: false,
@@ -205,7 +222,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
     }),
 
   setSidebarOpen: (open) => set({ sidebarOpen: open }),
+  toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
   setSidebarView: (view) => set({ sidebarView: view, sidebarOpen: true }),
+  setChatDockOpen: (open) => {
+    try { window.localStorage.setItem(STORAGE_CHAT_OPEN_KEY, open ? "1" : "0"); } catch { /* ignore */ }
+    set({ chatDockOpen: open });
+  },
+  toggleChatDock: () =>
+    set((s) => {
+      const next = !s.chatDockOpen;
+      try { window.localStorage.setItem(STORAGE_CHAT_OPEN_KEY, next ? "1" : "0"); } catch { /* ignore */ }
+      return { chatDockOpen: next };
+    }),
 
   toggleBottomDock: () =>
     set((s) => {

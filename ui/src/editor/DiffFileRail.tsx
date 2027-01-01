@@ -26,7 +26,7 @@ export function DiffFileRail({
   onConfirmRevert,
 }: Props) {
   return (
-    <div className="max-h-48 shrink-0 space-y-1 overflow-y-auto border-b border-line bg-sidebar p-2.5 lg:max-h-none lg:w-64 lg:border-b-0 lg:border-r">
+    <div className="max-h-44 shrink-0 space-y-1 overflow-y-auto border-b border-line bg-sidebar p-2.5 @3xl/center:max-h-none @3xl/center:w-60 @3xl/center:border-b-0 @3xl/center:border-r">
       {files.map((f) => {
         const selected = activePath === f.path;
         const isReviewed = Boolean(reviewed[f.path]);

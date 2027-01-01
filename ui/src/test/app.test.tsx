@@ -310,7 +310,7 @@ describe("NanoTask V2 Full WebUI (Offline Fixture Replay + Tabs + Settings + Aut
     render(<App />);
 
     // User prompt is ALWAYS visible in Timeline, and switching left sidebar to Sessions shows it as title
-    expect(screen.getByText("Check pyproject.toml and summarize")).toBeInTheDocument();
+    expect(screen.getAllByText("Check pyproject.toml and summarize").length).toBeGreaterThanOrEqual(1);
     fireEvent.click(screen.getByRole("button", { name: /Sessions \(1\)/i }));
     expect(screen.getAllByText("Check pyproject.toml and summarize").length).toBeGreaterThanOrEqual(2);
 

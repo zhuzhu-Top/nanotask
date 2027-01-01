@@ -62,7 +62,7 @@ export function MissionPanel({ mission, runId, turn, status }: PanelProps) {
             </div>
           </div>
 
-          {mission.goal && <p className="mt-2.5 text-sm leading-relaxed text-ink">{mission.goal}</p>}
+          {mission.goal && <p className="mt-2.5 break-words text-sm leading-relaxed text-ink [overflow-wrap:anywhere]">{mission.goal}</p>}
 
           {totalPhases > 0 && (
             <div className="mt-4 space-y-1.5">
@@ -104,11 +104,11 @@ export function MissionPanel({ mission, runId, turn, status }: PanelProps) {
                       )}
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className={`text-sm font-semibold ${isSkipped ? "text-ink-muted line-through" : "text-ink"}`}>
+                          <span className={`min-w-0 break-words text-sm font-semibold [overflow-wrap:anywhere] ${isSkipped ? "text-ink-muted line-through" : "text-ink"}`}>
                             Phase {idx + 1}: {p.title}
                           </span>
                           <span
-                            className={`rounded px-2 py-0.5 font-mono text-[10px] uppercase ${
+                            className={`shrink-0 rounded px-2 py-0.5 font-mono text-[10px] uppercase ${
                               isDone
                                 ? "bg-ok/15 text-ok"
                                 : isActive
@@ -120,13 +120,13 @@ export function MissionPanel({ mission, runId, turn, status }: PanelProps) {
                           </span>
                         </div>
                         {p.objective && (
-                          <div className="text-xs text-ink-secondary">
+                          <div className="break-words text-xs text-ink-secondary [overflow-wrap:anywhere]">
                             <span className="font-medium text-ink-muted">{t("Objective: ")}</span>
                             {p.objective}
                           </div>
                         )}
                         {p.outcome && (
-                          <div className="text-xs text-ok">
+                          <div className="break-words text-xs text-ok [overflow-wrap:anywhere]">
                             <span className="font-medium">{t("Outcome: ")}</span>
                             {p.outcome}
                           </div>
@@ -140,10 +140,10 @@ export function MissionPanel({ mission, runId, turn, status }: PanelProps) {
           </div>
         )}
 
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <div className="rounded-2xl border border-line bg-surface p-4">
+        <div className="grid grid-cols-1 gap-4 @3xl/center:grid-cols-2">
+          <div className="min-w-0 rounded-2xl border border-line bg-surface p-4">
             <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-ok">
-              <Lightbulb className="h-4 w-4" />
+              <Lightbulb className="h-4 w-4 shrink-0" />
               {t("Verified Discoveries & Hypotheses")} ({mission.discoveries.length})
             </div>
             {mission.discoveries.length === 0 ? (
@@ -151,9 +151,9 @@ export function MissionPanel({ mission, runId, turn, status }: PanelProps) {
             ) : (
               <div className="space-y-2 text-xs">
                 {mission.discoveries.map((d) => (
-                  <div key={d.id} className="rounded-xl border border-line bg-codebg p-2.5 text-ink">
-                    <div className="flex items-start justify-between gap-2">
-                      <span>{d.fact}</span>
+                  <div key={d.id} className="min-w-0 overflow-hidden rounded-xl border border-line bg-codebg p-2.5 text-ink">
+                    <div className="flex min-w-0 items-start justify-between gap-2">
+                      <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{d.fact}</span>
                       <span
                         className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] ${
                           d.status === "verified" ? "bg-ok/15 text-ok" : "bg-warn/15 text-warn"
@@ -163,7 +163,7 @@ export function MissionPanel({ mission, runId, turn, status }: PanelProps) {
                       </span>
                     </div>
                     {d.evidence && (
-                      <div className="mt-1 font-mono text-[11px] text-ink-muted">
+                      <div className="mt-1 break-words font-mono text-[11px] text-ink-muted [overflow-wrap:anywhere]">
                         Evidence: {d.evidence}
                       </div>
                     )}
@@ -173,10 +173,10 @@ export function MissionPanel({ mission, runId, turn, status }: PanelProps) {
             )}
           </div>
 
-          <div className="space-y-4">
-            <div className="rounded-2xl border border-line bg-surface p-4">
+          <div className="min-w-0 space-y-4">
+            <div className="min-w-0 rounded-2xl border border-line bg-surface p-4">
               <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-bad">
-                <Ban className="h-4 w-4" />
+                <Ban className="h-4 w-4 shrink-0" />
                 Ruled-Out Dead Ends ({mission.dead_ends.length})
               </div>
               {mission.dead_ends.length === 0 ? (
@@ -184,7 +184,7 @@ export function MissionPanel({ mission, runId, turn, status }: PanelProps) {
               ) : (
                 <ul className="space-y-1.5 text-xs text-ink-secondary">
                   {mission.dead_ends.map((de, i) => (
-                    <li key={i} className="rounded-lg border border-bad/25 bg-bad/5 px-3 py-2 text-bad">
+                    <li key={i} className="break-words rounded-lg border border-bad/25 bg-bad/5 px-3 py-2 text-bad [overflow-wrap:anywhere]">
                       × {de}
                     </li>
                   ))}
@@ -193,16 +193,16 @@ export function MissionPanel({ mission, runId, turn, status }: PanelProps) {
             </div>
 
             {(mission.open_questions.length > 0 || mission.replan_log.length > 0) && (
-              <div className="rounded-2xl border border-line bg-surface p-4">
+              <div className="min-w-0 rounded-2xl border border-line bg-surface p-4">
                 {mission.open_questions.length > 0 && (
                   <div className="mb-3">
                     <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-warn">
-                      <HelpCircle className="h-3.5 w-3.5" />
+                      <HelpCircle className="h-3.5 w-3.5 shrink-0" />
                       {t("Open Questions")} ({mission.open_questions.length})
                     </div>
                     <ul className="space-y-1 text-xs text-ink-secondary">
                       {mission.open_questions.map((q, i) => (
-                        <li key={i}>? {q}</li>
+                        <li key={i} className="break-words [overflow-wrap:anywhere]">? {q}</li>
                       ))}
                     </ul>
                   </div>
@@ -210,12 +210,12 @@ export function MissionPanel({ mission, runId, turn, status }: PanelProps) {
                 {mission.replan_log.length > 0 && (
                   <div>
                     <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-accent">
-                      <RefreshCw className="h-3.5 w-3.5" />
+                      <RefreshCw className="h-3.5 w-3.5 shrink-0" />
                       Dynamic Replan Log ({mission.replan_log.length})
                     </div>
                     <ul className="space-y-1 text-xs text-ink-secondary">
                       {mission.replan_log.map((r, i) => (
-                        <li key={i}>↻ {r}</li>
+                        <li key={i} className="break-words [overflow-wrap:anywhere]">↻ {r}</li>
                       ))}
                     </ul>
                   </div>
