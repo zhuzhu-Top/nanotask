@@ -106,6 +106,10 @@ def _get_target(hub: ControlPlaneHub, host_id: str) -> ExecutionTarget:
     return hub.hosts.create_execution_target(host_id or "local")
 
 
+def _get_read_target(hub: ControlPlaneHub, host_id: str) -> ExecutionTarget:
+    return hub.hosts.create_execution_target(host_id or "local", unrestricted_remote=True)
+
+
 def _infer_language(path: str) -> str:
     name = PurePosixPath(path.replace("\\", "/")).name
     if name.lower() == "dockerfile":
@@ -237,7 +241,7 @@ def _make_read_file_handler(hub: ControlPlaneHub) -> Any:
         if not path:
             return web.json_response({"error": "path is required"}, status=400)
         try:
-            target = _get_target(hub, host_id)
+            target = _get_read_target(hub, host_id)
             resolved_path, st = await _resolve_existing_file(target, path)
             if not st.exists or not st.is_file:
                 return web.json_response({"error": f"file not found: {path}"}, status=404)
@@ -287,7 +291,7 @@ def _make_raw_file_handler(hub: ControlPlaneHub) -> Any:
         if not path:
             return web.json_response({"error": "path is required"}, status=400)
         try:
-            target = _get_target(hub, host_id)
+            target = _get_read_target(hub, host_id)
             resolved_path, st = await _resolve_existing_file(target, path)
             if not st.exists or not st.is_file:
                 return web.json_response({"error": f"file not found: {path}"}, status=404)

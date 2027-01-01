@@ -17,6 +17,7 @@ from nanotask.core import (
 )
 from nanotask.packs.fs.apply import apply_patch
 from nanotask.packs.fs.patch import unified_diff
+from nanotask.platform import resolve_app_paths
 from nanotask.platform.target import active_worktree_target, workspace_path
 
 
@@ -83,11 +84,19 @@ class FsPack:
             summary = f"Image {resolved_path} on {target.name} ({len(raw)} bytes)"
             mime_type = f"image/{fmt}"
             image = ImagePart(path=resolved_path, mime_type=mime_type, summary=summary, data_b64=b64encode(raw).decode("ascii"))
+            art_data: dict[str, object] = {"host_id": target.name, "mime_type": mime_type, "bytes": len(raw)}
+            if ctx is not None and ctx.run_id and ctx.call_id:
+                cache_dir = resolve_app_paths().artifacts_dir / ctx.run_id
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                ext = "jpg" if fmt == "jpeg" else fmt
+                cache_file = cache_dir / f"{ctx.call_id}.{ext}"
+                cache_file.write_bytes(raw)
+                art_data["local_cache_path"] = cache_file.as_posix()
             art = Artifact(
                 kind="image",
                 title=f"Image {PurePath(resolved_path).name}",
                 path=resolved_path,
-                data={"host_id": target.name, "mime_type": mime_type, "bytes": len(raw)},
+                data=art_data,
             )
             return ToolResult.ok(
                 summary,

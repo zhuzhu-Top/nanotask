@@ -177,7 +177,7 @@ export function RunCard({
 
             {isUser && entry.attachments && entry.attachments.length > 0 && (
               <div className="mb-2.5">
-                <ComposerChips chips={entry.attachments} onOpenFile={onOpenFile} />
+                <ComposerChips chips={entry.attachments} token={token} onOpenFile={onOpenFile} />
               </div>
             )}
 

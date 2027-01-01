@@ -189,32 +189,38 @@ export function ToolCallCard({ toolName, argumentsObj, output, preview, duration
           </button>
         )}
       </div>
-      {imageSrc && !imageFailed && (
+      {imageSrc && (
         <div className="border-t border-line bg-codebg/70 px-3 py-2.5">
-          <div className="group relative inline-block max-w-full overflow-hidden rounded-lg border border-line bg-canvas">
-            <button
-              type="button"
-              aria-label={t("Preview {path}", { path: path ?? "" })}
-              onClick={() => setLightboxOpen(true)}
-              className="block cursor-zoom-in"
-            >
-              <img
-                src={imageSrc}
-                alt={path}
-                onLoad={(e) => setImageDims({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
-                onError={() => setImageFailed(true)}
-                className="max-h-52 max-w-full object-contain"
-              />
-            </button>
-            <button
-              type="button"
-              title={t("Full preview")}
-              onClick={() => setLightboxOpen(true)}
-              className="absolute right-1.5 top-1.5 rounded-md bg-black/70 p-1 text-white opacity-0 transition group-hover:opacity-100"
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
+          {imageFailed ? (
+            <div className="rounded-lg border border-bad/40 bg-bad/10 px-2.5 py-1.5 font-mono text-[11px] text-bad">
+              {t("Failed to load image preview: {path}", { path: path ?? "" })}
+            </div>
+          ) : (
+            <div className="group relative inline-block max-w-full overflow-hidden rounded-lg border border-line bg-canvas">
+              <button
+                type="button"
+                aria-label={t("Preview {path}", { path: path ?? "" })}
+                onClick={() => setLightboxOpen(true)}
+                className="block cursor-zoom-in"
+              >
+                <img
+                  src={imageSrc}
+                  alt={path}
+                  onLoad={(e) => setImageDims({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+                  onError={() => setImageFailed(true)}
+                  className="max-h-52 max-w-full object-contain"
+                />
+              </button>
+              <button
+                type="button"
+                title={t("Full preview")}
+                onClick={() => setLightboxOpen(true)}
+                className="absolute right-1.5 top-1.5 rounded-md bg-black/70 p-1 text-white opacity-0 transition group-hover:opacity-100"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
           <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-ink-muted">
             <span className="truncate">{path}</span>
             {imageDims && <span>{imageDims.w} × {imageDims.h}</span>}

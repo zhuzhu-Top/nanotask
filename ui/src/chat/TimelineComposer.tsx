@@ -193,7 +193,7 @@ export function TimelineComposer({
         )}
 
         {attachments.length > 0 && (
-          <ComposerChips chips={attachments} removable onRemove={onRemoveAttachment} onOpenFile={onOpenFile} />
+          <ComposerChips chips={attachments} token={token} removable onRemove={onRemoveAttachment} onOpenFile={onOpenFile} />
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-1 px-1 text-xs text-ink-muted">

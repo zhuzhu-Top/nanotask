@@ -17,6 +17,7 @@ from nanotask.platform import (
     get_ssh_pool,
     is_ssh_endpoint_connected,
     parse_ssh_config,
+    resolve_app_paths,
 )
 
 
@@ -143,7 +144,7 @@ class HostRegistry:
         cfg = self.get_config(host_id)
         ws = workspace or cfg.workspace
         if cfg.mode == "local":
-            return LocalTarget(ws, name=cfg.id)
+            return LocalTarget(ws, name=cfg.id, extra_read_roots=(resolve_app_paths().artifacts_dir,))
         return SSHTarget(
             cfg.host,
             ws,

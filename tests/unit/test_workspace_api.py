@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -215,3 +217,27 @@ async def test_workspace_search_upload_and_attachment_auto_injection(tmp_path: P
         assert len(v_res.artifacts) == 1
         assert v_res.artifacts[0].kind == "image"
         assert v_res.artifacts[0].path == "shot.png"
+
+        # 6. SSH outside-workspace paths (e.g. /tmp/ios_ipad_now.png) are readable via /api/workspace/file & /raw
+        from nanotask.core.protocols import FileStat
+        from nanotask.platform import SSHTarget
+
+        hosts.register(HostConfig(id="ssh://mac", mode="ssh_agentless", host="mac", workspace="/Users/dev"))
+        ssh_target = SSHTarget("mac", "/Users/dev", allow_outside_read=True)
+        ssh_target.stat = AsyncMock(return_value=FileStat("/tmp/ios_ipad_now.png", True, False, True, len(png_bytes)))  # type: ignore[method-assign]
+        ssh_target.read_bytes = AsyncMock(return_value=png_bytes)  # type: ignore[method-assign]
+        orig_create = hosts.create_execution_target
+
+        def fake_create(hid: str, *, workspace: str | None = None, unrestricted_remote: bool = False) -> Any:
+            if hid == "ssh://mac":
+                assert unrestricted_remote is True
+                return ssh_target
+            return orig_create(hid, workspace=workspace, unrestricted_remote=unrestricted_remote)
+
+        hosts.create_execution_target = fake_create  # type: ignore[method-assign]
+        ssh_meta = await client.get("/api/workspace/file?host_id=ssh://mac&path=/tmp/ios_ipad_now.png")
+        assert ssh_meta.status == 200
+        assert (await ssh_meta.json())["is_image"] is True
+        ssh_raw = await client.get("/api/workspace/raw?host_id=ssh://mac&path=/tmp/ios_ipad_now.png")
+        assert ssh_raw.status == 200
+        assert await ssh_raw.read() == png_bytes
