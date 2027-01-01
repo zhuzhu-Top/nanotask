@@ -204,4 +204,50 @@ describe("workspace event projection", () => {
     });
     expect(store().runDetails.r).toBe(completedDetail);
   });
+
+  it("retains prior completed runs and seeds newly created active run so patches apply immediately", () => {
+    fixture(
+      event(1, "run.started", { prompt: "First task" }),
+      event(2, "model.completed", { text: "First answer" }),
+      event(3, "run.finished", { status: "completed", outcome: "success" }),
+    );
+    const { snapshot, runDetails: { r: firstDetail } } = store();
+    store().applyServerMessage({
+      type: "state.snapshot",
+      seq: snapshot.seq + 1,
+      payload: {
+        ...snapshot,
+        seq: snapshot.seq + 1,
+        active_run_id: "r2",
+        threads: {
+          ...snapshot.threads,
+          r: { ...snapshot.threads.r, run_ids: ["r", "r2"] },
+        },
+        runs: {
+          ...snapshot.runs,
+          r2: {
+            run_id: "r2",
+            thread_id: "r",
+            parent_run_id: null,
+            role: "",
+            background: false,
+            host_id: "local",
+            model: "gemini-4-neon-high",
+            status: "created",
+            turn: 0,
+            prompt_preview: "Second task",
+            tool_call_count: 0,
+            has_observer: false,
+            observer_risk: "ok",
+          },
+        },
+      },
+    });
+    expect(store().runDetails.r).toBe(firstDetail);
+    expect(store().runDetails.r2).toBeDefined();
+    store().applyServerMessage(patch(snapshot.seq + 2, {
+      run_id: "r2", seq: 2, kind: "user.message", payload: { turn: 0, text: "Second task" }, timestamp: "2026-01-01T00:00:01Z",
+    }));
+    expect(store().runDetails.r2.timeline[0]?.text).toBe("Second task");
+  });
 });

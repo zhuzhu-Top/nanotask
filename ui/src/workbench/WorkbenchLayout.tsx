@@ -118,7 +118,7 @@ export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateA
     if (connectionState !== "connected" || !clientRef.current) { requestedRunIdsRef.current.clear(); return; }
     if (lastSnapshotEpochRef.current !== snapshotEpoch) { requestedRunIdsRef.current.clear(); lastSnapshotEpochRef.current = snapshotEpoch; }
     const ids = activeThread?.run_ids ?? (activeRunId ? [activeRunId] : []);
-    for (const id of ids.slice(-15)) {
+    for (const id of [...ids.slice(-15)].reverse()) {
       if (!runDetails[id] && (snapshot.runs[id] || id === activeRunId) && !requestedRunIdsRef.current.has(id) && requestRun(id)) {
         requestedRunIdsRef.current.add(id);
       }
@@ -397,7 +397,7 @@ export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateA
                 contextCacheHitPct={activeRun?.context.cache_hit_pct}
                 onCreateThread={() => send("cmd.thread.create", { host_id: snapshot.active_host_id })}
               >
-                <ErrorBoundary key={snapshot.active_thread_id} label="Timeline">{renderChatColumn()}</ErrorBoundary>
+                <ErrorBoundary label="Timeline">{renderChatColumn()}</ErrorBoundary>
               </AgentDock>
             </section>
           </>

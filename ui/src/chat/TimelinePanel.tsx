@@ -90,7 +90,6 @@ export function TimelinePanel({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const autoFollowRef = useRef(true);
-  const rafIdRef = useRef<number | null>(null);
   const lastScrollTopRef = useRef(0);
   const lastScrollHeightRef = useRef(0);
 
@@ -99,6 +98,7 @@ export function TimelinePanel({
   const latestTools = activeRun?.tools.length ? activeRun.tools : runs[runs.length - 1]?.tools ?? [];
   const totalEntries = runs.reduce((acc, r) => acc + r.timeline.length, 0);
   const streamLen = activeRun?.streaming_text.length ?? 0;
+  const thoughtLen = activeRun?.streaming_thought.length ?? 0;
 
   const scrollToBottomImmediate = useCallback(() => {
     const el = scrollRef.current;
@@ -110,25 +110,20 @@ export function TimelinePanel({
 
   const scheduleFollowScroll = useCallback(() => {
     if (!autoFollowRef.current) return;
-    if (rafIdRef.current !== null) return;
-    rafIdRef.current = window.requestAnimationFrame(() => {
-      rafIdRef.current = null;
-      if (autoFollowRef.current) scrollToBottomImmediate();
-    });
+    scrollToBottomImmediate();
   }, [scrollToBottomImmediate]);
 
   useEffect(() => {
     const contentEl = contentRef.current;
     if (!contentEl || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
-      if (autoFollowRef.current) scheduleFollowScroll();
+      if (autoFollowRef.current) scrollToBottomImmediate();
     });
     ro.observe(contentEl);
     return () => {
       ro.disconnect();
-      if (rafIdRef.current !== null) window.cancelAnimationFrame(rafIdRef.current);
     };
-  }, [scheduleFollowScroll]);
+  }, [scrollToBottomImmediate]);
 
   useLayoutEffect(() => {
     autoFollowRef.current = true;
@@ -137,8 +132,8 @@ export function TimelinePanel({
   }, [activeThreadId, scrollToBottomImmediate]);
 
   useLayoutEffect(() => {
-    if (autoFollowRef.current) scheduleFollowScroll();
-  }, [totalEntries, streamLen, scheduleFollowScroll]);
+    if (autoFollowRef.current) scrollToBottomImmediate();
+  }, [runs.length, totalEntries, streamLen, thoughtLen, submitting, scrollToBottomImmediate]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -152,8 +147,9 @@ export function TimelinePanel({
     lastScrollHeightRef.current = curHeight;
 
     if (autoFollowRef.current) {
+      if (curHeight === 0 || el.clientHeight === 0) return;
       if (curHeight !== prevHeight) {
-        scheduleFollowScroll();
+        scrollToBottomImmediate();
         return;
       }
       if (curTop < prevTop - 2 && distanceFromBottom > BOTTOM_STICKY_THRESHOLD_PX) {
@@ -166,7 +162,7 @@ export function TimelinePanel({
       autoFollowRef.current = true;
       setShowJumpButton(false);
     }
-  }, [scheduleFollowScroll]);
+  }, [scrollToBottomImmediate]);
 
   const uploadExternalFiles = useCallback(
     async (fileList: FileList | File[]) => {

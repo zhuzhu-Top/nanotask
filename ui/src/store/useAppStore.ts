@@ -226,6 +226,62 @@ function retainUnchangedTerminalRuns(
   return retained;
 }
 
+function seedCreatedActiveRun(
+  retained: Record<string, RunView>,
+  snapshot: WorkspaceSnapshot,
+): Record<string, RunView> {
+  const activeId = snapshot.active_run_id;
+  if (!activeId || Object.hasOwn(retained, activeId)) return retained;
+  const summary = Object.hasOwn(snapshot.runs, activeId) ? snapshot.runs[activeId] : undefined;
+  if (!summary || summary.status !== "created") return retained;
+  return {
+    ...retained,
+    [activeId]: {
+      run_id: summary.run_id,
+      thread_id: summary.thread_id,
+      parent_run_id: summary.parent_run_id,
+      role: summary.role,
+      background: summary.background,
+      host_id: summary.host_id,
+      workspace: snapshot.threads[summary.thread_id]?.workspace ?? ".",
+      execution_mode: snapshot.settings.execution_mode,
+      model: summary.model,
+      system_prompt: "",
+      tools: [],
+      user_prompt: "",
+      checkpoint_snapshot_id: "",
+      checkpoint_backend: "",
+      status: "created",
+      can_resume: false,
+      outcome: null,
+      turn: summary.turn,
+      streaming_text: "",
+      streaming_thought: "",
+      final_text: "",
+      error: null,
+      pending_approval: null,
+      human_request_reason: "",
+      context: {
+        estimated_tokens: 0,
+        total_tokens: 0,
+        compactions: 0,
+        context_window_tokens: snapshot.settings.policy.context_window_tokens,
+        last_real_input_tokens: 0,
+        last_cached_tokens: 0,
+        occupancy_pct: 0,
+        cache_hit_pct: 0,
+        decayed_images: 0,
+        pinned_facts: [],
+      },
+      timeline: [],
+      tool_calls: [],
+      artifacts: [],
+      observer: null,
+      side_review: null,
+    },
+  };
+}
+
 export const useAppStore = create<AppStoreState>((set, get) => ({
   ...initial(),
   setActivePanel: (activePanel) => set({ activePanel }),
@@ -257,7 +313,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         const prevSnapshot = snapshot;
         snapshot = msg.payload;
         snapshotEpoch += 1;
-        runDetails = retainUnchangedTerminalRuns(runDetails, snapshot.runs);
+        runDetails = seedCreatedActiveRun(retainUnchangedTerminalRuns(runDetails, snapshot.runs), snapshot);
         if (
           selectedRunId &&
           (!Object.hasOwn(snapshot.runs, selectedRunId) ||
