@@ -42,6 +42,7 @@ class CacheFirstContextAssembler:
         *,
         context_window_tokens: int = 128_000,
         soft_clear_ratio: float = 0.72,
+        soft_clear_max_tokens: int = 240_000,
         hard_handoff_ratio: float = 0.86,
         media_retention_turns: int = 4,
         tail_turns: int = 6,
@@ -51,6 +52,7 @@ class CacheFirstContextAssembler:
     ) -> None:
         self.context_window_tokens = context_window_tokens
         self.soft_clear_ratio = soft_clear_ratio
+        self.soft_clear_max_tokens = soft_clear_max_tokens
         self.hard_handoff_ratio = hard_handoff_ratio
         self.media_retention_turns = media_retention_turns
         self.tail_turns = tail_turns
@@ -75,14 +77,24 @@ class CacheFirstContextAssembler:
         l3_folded = False
         semantic_compaction: dict[str, Any] | None = None
 
-        if occupancy >= self.soft_clear_ratio and occupancy < self.hard_handoff_ratio:
-            target_release_chars = max(40_000, math.ceil((estimated_tokens - 0.55 * self.context_window_tokens) * 3.5))
-            updated, l2_cleared, released = clear_old_tool_observations(
+        soft_limit_tokens = min(
+            int(self.soft_clear_ratio * self.context_window_tokens),
+            self.soft_clear_max_tokens,
+        )
+        hard_limit_tokens = int(self.hard_handoff_ratio * self.context_window_tokens)
+
+        if estimated_tokens >= soft_limit_tokens and estimated_tokens < hard_limit_tokens:
+            low_watermark_ratio = min(0.78, 0.55 / max(0.01, self.soft_clear_ratio))
+            target_tokens = int(soft_limit_tokens * low_watermark_ratio)
+            target_release_chars = max(40_000, math.ceil((estimated_tokens - target_tokens) * 3.5))
+            min_batch_chars = min(20_000, max(1_000, int(soft_limit_tokens * 0.15 * 3.5)))
+            updated, candidate_cleared, released = clear_old_tool_observations(
                 state.messages,
                 keep_recent_turns=self.tail_turns,
                 target_release_chars=target_release_chars,
             )
-            if l2_cleared > 0:
+            if candidate_cleared > 0 and released >= min_batch_chars:
+                l2_cleared = candidate_cleared
                 state.messages = updated
                 estimated_tokens = max(0, estimated_tokens - int(released / 3.5))
                 occupancy = estimated_tokens / max(1, self.context_window_tokens)

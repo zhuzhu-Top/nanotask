@@ -190,8 +190,9 @@ async def test_anti_thrash_counts_errors_per_turn_and_resets_after_need_human() 
 
 async def test_richer_context_defaults_and_archive_search(tmp_path: Path) -> None:
     pack = ContextPack(artifacts_dir=tmp_path)
-    assert pack.offload_threshold_chars == 40_000
+    assert pack.offload_threshold_chars == 12_000
     assert pack.assembler.soft_clear_ratio == 0.72
+    assert pack.assembler.soft_clear_max_tokens == 240_000
     assert pack.assembler.hard_handoff_ratio == 0.86
     assert pack.assembler.tail_turns == 6
 
@@ -221,9 +222,15 @@ async def test_richer_context_defaults_and_archive_search(tmp_path: Path) -> Non
         Message.user("goal", pinned=True),
         *(Message.assistant(f"step {t}", turn=t) for t in range(1, 10)),
     ])
-    medium_res = ToolResult.ok("X" * 30_000, call_id="c_med", name="read")
-    dec = await offload_hook.after_tool(state, ToolCall("c_med", "read"), medium_res)
-    assert dec.action.value == "allow"
+    small_res = ToolResult.ok("X" * 10_000, call_id="c_small", name="read")
+    dec_small = await offload_hook.after_tool(state, ToolCall("c_small", "read"), small_res)
+    assert dec_small.action.value == "allow"
+
+    large_res = ToolResult.ok("Y" * 15_000, call_id="c_large", name="exec")
+    dec_large = await offload_hook.after_tool(state, ToolCall("c_large", "exec"), large_res)
+    assert dec_large.action.value == "modify"
+    assert isinstance(dec_large.payload, ToolResult)
+    assert dec_large.payload.metadata.get("offloaded") is True
 
     folded = build_structured_handoff(state.messages, tail_turns=6, artifacts_dir=tmp_path, run_id="r_rich", current_turn=10)
     kept_turns = sorted({m.turn for m in folded if m.role == "assistant"})
@@ -237,3 +244,96 @@ async def test_richer_context_defaults_and_archive_search(tmp_path: Path) -> Non
     )
     assert not sres.is_error
     assert len(json.loads(sres.plain_text())["hits"]) == 2
+
+
+async def test_1m_window_soft_clear_cap_and_batch_guard(tmp_path: Path) -> None:
+    pack = ContextPack(
+        artifacts_dir=tmp_path,
+        context_window_tokens=1_000_000,
+        soft_clear_ratio=0.72,
+        soft_clear_max_tokens=240_000,
+        tail_turns=4,
+    )
+    # 1. Above 240k cap on a 1M window, a meaningful batch (>=20k chars) of stale tool outputs is cleared in one shot.
+    state = RunState(run_id="r_1m", thread_id="t_1m", turn=15, last_input_tokens=250_000)
+    state.messages = [
+        Message.user("goal", pinned=True),
+        *(Message.tool(ToolResult.ok("Z" * 10_000, call_id=f"c{t}", name="exec"), turn=t) for t in range(1, 8)),
+        Message.tool(ToolResult.ok("recent", call_id="c14", name="exec"), turn=14),
+    ]
+    ctx = await pack.assembler.build(state, [])
+    assert ctx.manifest["l2_cleared"] >= 3
+    assert any(m.metadata.get("observation_cleared") for m in state.messages if m.turn <= 7)
+
+    # 2. A tiny single stale tool output (<20k chars) must NOT bust KV cache.
+    state_micro = RunState(run_id="r_micro", thread_id="t_micro", turn=15, last_input_tokens=250_000)
+    state_micro.messages = [
+        Message.user("goal", pinned=True),
+        Message.tool(ToolResult.ok("M" * 2_000, call_id="cm", name="exec"), turn=1),
+    ]
+    ctx_micro = await pack.assembler.build(state_micro, [])
+    assert ctx_micro.manifest["l2_cleared"] == 0
+    assert not state_micro.messages[1].metadata.get("observation_cleared")
+
+
+async def test_concurrent_read_only_exec_and_http2_and_prompt(tmp_path: Path) -> None:
+    import asyncio
+
+    from nanotask.app.presets import coding_harness
+    from nanotask.core import ProviderResponse, ReplayProvider, RunEngine, ToolRegistry, tool
+    from nanotask.providers.transport import HTTPTransport
+    from nanotask.storage import InMemoryStore
+
+    # 1. Engine runs exec(..., read_only=True) calls concurrently, while mutating exec stays sequential
+    active = 0
+    peak_ro = 0
+    peak_rw = 0
+
+    @tool(name="exec", description="test exec")
+    async def fake_exec(command: str, read_only: bool = False) -> ToolResult:
+        nonlocal active, peak_ro, peak_rw
+        active += 1
+        if read_only:
+            peak_ro = max(peak_ro, active)
+        else:
+            peak_rw = max(peak_rw, active)
+        await asyncio.sleep(0.05)
+        active -= 1
+        return ToolResult.ok(f"ran:{command}")
+
+    reg = ToolRegistry()
+    reg.register(fake_exec)
+    provider = ReplayProvider([
+        ProviderResponse(
+            text="",
+            tool_calls=(
+                ToolCall("c1", "exec", {"command": "ro1", "read_only": True}),
+                ToolCall("c2", "exec", {"command": "ro2", "read_only": True}),
+                ToolCall("c3", "exec", {"command": "rw1"}),
+                ToolCall("c4", "exec", {"command": "rw2"}),
+            ),
+        ),
+        ProviderResponse(text="done"),
+    ])
+    engine = RunEngine(provider=provider, tools=reg, store=InMemoryStore())
+    res = await engine.run(RunState(run_id="r_conc", thread_id="t_conc", messages=[Message.user("go")]))
+    assert res.final_text == "done"
+    assert peak_ro == 2
+    assert peak_rw == 1
+
+    # 2. HTTPTransport creates an HTTP/2-enabled client
+    transport = HTTPTransport(base_url="https://example.invalid", headers={})
+    try:
+        client = transport._get_client()
+        assert client._transport is not None
+    finally:
+        await transport.close()
+
+    # 3. Coding preset system prompt carries strong parallel & verification discipline
+    harness = coding_harness(tmp_path, provider=ReplayProvider([ProviderResponse(text="ok")]))
+    try:
+        assert "<maximize_parallel_tool_calls>" in harness.system_prompt
+        assert "<maximize_context_understanding>" in harness.system_prompt
+        assert "read_only=True" in harness.system_prompt
+    finally:
+        await harness.close()

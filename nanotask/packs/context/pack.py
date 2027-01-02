@@ -68,8 +68,9 @@ class ContextPack:
         artifacts_dir: str | Path | None = None,
         context_window_tokens: int = 128_000,
         soft_clear_ratio: float = 0.72,
+        soft_clear_max_tokens: int = 240_000,
         hard_handoff_ratio: float = 0.86,
-        offload_threshold_chars: int = 40_000,
+        offload_threshold_chars: int = 12_000,
         media_retention_turns: int = 4,
         tail_turns: int = 6,
         extra_slots: Sequence[str] = (),
@@ -83,6 +84,7 @@ class ContextPack:
         self.assembler = CacheFirstContextAssembler(
             context_window_tokens=context_window_tokens,
             soft_clear_ratio=soft_clear_ratio,
+            soft_clear_max_tokens=soft_clear_max_tokens,
             hard_handoff_ratio=hard_handoff_ratio,
             media_retention_turns=media_retention_turns,
             tail_turns=tail_turns,

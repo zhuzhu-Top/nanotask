@@ -319,9 +319,9 @@ class RunEngine:
         idx = 0
         while idx < len(remaining):
             cancel.raise_if_cancelled()
-            if self._is_read_only(remaining[idx].name):
+            if self._is_read_only(remaining[idx]):
                 end = idx + 1
-                while end < len(remaining) and self._is_read_only(remaining[end].name):
+                while end < len(remaining) and self._is_read_only(remaining[end]):
                     end += 1
                 if end - idx > 1:
                     paused = await self._run_concurrent_reads(
@@ -487,9 +487,11 @@ class RunEngine:
         await self.store.save_checkpoint(cp)
         await self._emit(state, EventKind.CHECKPOINT_SAVED, {"turn": state.turn, "event_seq": cp.event_seq})
 
-    def _is_read_only(self, tool_name: str) -> bool:
-        impl = self.tools.get(tool_name)
-        return impl is not None and impl.spec.read_only
+    def _is_read_only(self, call: ToolCall) -> bool:
+        impl = self.tools.get(call.name)
+        if impl is None:
+            return False
+        return impl.spec.read_only or (call.name == "exec" and call.arguments.get("read_only") is True)
 
     def _emitter(self, state: RunState) -> Any:
         async def emit(kind: EventKind, payload: dict[str, Any]) -> None:

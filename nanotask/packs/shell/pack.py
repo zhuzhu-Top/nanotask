@@ -102,11 +102,23 @@ class ShellPack:
     def register(self, registrar: PackRegistrar) -> None:
         default_timeout = self.default_timeout
 
-        @tool(name="exec", description="Run a shell command on the default target or a configured host.")
+        @tool(
+            name="exec",
+            description=(
+                "Run a shell command on the default target or a configured host. "
+                "Set read_only=true for non-mutating inspection/search commands so multiple independent "
+                "read-only exec calls in the same turn run concurrently."
+            ),
+        )
         async def exec_shell(
-            command: str, cwd: str = ".", timeout: float = default_timeout,
-            host: str = "", ctx: ToolContext | None = None,
+            command: str,
+            cwd: str = ".",
+            timeout: float = default_timeout,
+            host: str = "",
+            read_only: bool = False,
+            ctx: ToolContext | None = None,
         ) -> ToolResult:
+            _ = read_only
             return await self._run_and_record(command, cwd=cwd, timeout=timeout, ctx=ctx, host=host)
 
         registrar.add_tool(exec_shell)

@@ -22,9 +22,9 @@ class OutputOffloader:
         self,
         artifacts_dir: str | Path,
         *,
-        threshold_chars: int = 40_000,
-        head_chars: int = 4_000,
-        tail_chars: int = 2_500,
+        threshold_chars: int = 12_000,
+        head_chars: int = 2_500,
+        tail_chars: int = 1_500,
     ) -> None:
         self.artifacts_dir = Path(artifacts_dir)
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -54,7 +54,7 @@ class OutputOffloader:
             preview = (
                 f"{head}\n\n"
                 f"... [{omitted} chars omitted; full output ({len(part.text)} chars, {lines} lines) "
-                f"saved at: {out_path.as_posix()} — inspect with read/grep] ...\n\n"
+                f"saved at: {out_path.as_posix()} — inspect with read/exec] ...\n\n"
                 f"{tail}"
             )
             art = Artifact(
