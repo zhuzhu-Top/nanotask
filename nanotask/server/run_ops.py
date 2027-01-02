@@ -183,6 +183,7 @@ async def start_run(hub: ControlPlaneHub, p: dict[str, Any]) -> dict[str, Any]:
                 }
     handle.state.pinned_facts[:] = facts
     view.context.pinned_facts = list(facts)
+    hub.projection.set_last_undo("", "")
     hub._show_workspace(host_id, ws_path)
     await hub._persist_thread_workspace(hub.projection.snapshot.threads[handle.state.thread_id])
     if snap_id:

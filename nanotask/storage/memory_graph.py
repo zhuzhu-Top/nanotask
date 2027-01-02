@@ -240,35 +240,38 @@ def _fts_query(query: str) -> str:
 
 def _score_node(node: MemoryNode, query: str, fts_rank: float | None) -> float:
     q = query.strip().casefold()
-    score = 0.0
+    text_score = 0.0
     if fts_rank is not None:
-        score += max(0.5, 10.0 - abs(fts_rank))
+        text_score += max(0.5, 10.0 - abs(fts_rank))
     hay_title = node.title.casefold()
     hay_detail = node.detail.casefold()
     hay_kw = " ".join(node.keywords).casefold()
     hay_files = " ".join(node.files).casefold()
     if q and q in hay_title:
-        score += 12.0
+        text_score += 12.0
     if q and (q in hay_kw or q in hay_files):
-        score += 10.0
+        text_score += 10.0
     if q and q in hay_detail:
-        score += 6.0
+        text_score += 6.0
     for tok in _TOKEN_RE.findall(q):
         if len(tok) < 2:
             continue
         if tok in hay_title:
-            score += 4.0
+            text_score += 4.0
         elif tok in hay_kw or tok in hay_files:
-            score += 3.5
+            text_score += 3.5
         elif tok in hay_detail:
-            score += 2.0
+            text_score += 2.0
+    if text_score <= 0.0:
+        return 0.0
+    bonus = 0.0
     if node.confidence == "human_verified":
-        score += 4.0
+        bonus += 4.0
     elif node.confidence == "verified":
-        score += 1.5
+        bonus += 1.5
     if node.kind == "pitfall":
-        score += 2.5
-    return score
+        bonus += 2.5
+    return text_score + bonus
 
 
 class MemoryGraphStore:
@@ -446,12 +449,21 @@ class MemoryGraphStore:
         dst_id = alias_map.get(raw_dst, raw_dst)
         if not src_id or not dst_id or src_id == dst_id:
             return None, None
-        src_exists = self._conn.execute("SELECT 1 FROM mg_nodes WHERE id = ?", (src_id,)).fetchone()
+        src_row = self._conn.execute("SELECT * FROM mg_nodes WHERE id = ?", (src_id,)).fetchone()
         dst_row = self._conn.execute("SELECT * FROM mg_nodes WHERE id = ?", (dst_id,)).fetchone()
-        if src_exists is None or dst_row is None:
+        if src_row is None or dst_row is None:
             return None, None
         raw_ek = str(raw.get("kind") or "relates_to").strip().lower()
         ek: EdgeKind = cast(EdgeKind, raw_ek if raw_ek in VALID_EDGE_KINDS else "relates_to")
+        # Auto-correct common LLM directional inversions (e.g. obstacle --blocked_by--> attempt).
+        src_kind, dst_kind = str(src_row["kind"]), str(dst_row["kind"])
+        if (
+            (ek == "blocked_by" and src_kind == "obstacle" and dst_kind != "obstacle")
+            or (ek == "spawns" and dst_kind == "goal" and src_kind != "goal")
+            or (ek == "yields_pitfall" and src_kind == "pitfall" and dst_kind != "pitfall")
+        ):
+            src_id, dst_id = dst_id, src_id
+            src_row, dst_row = dst_row, src_row
         note = str(raw.get("note") or "").strip()[:240]
         self._conn.execute(
             """

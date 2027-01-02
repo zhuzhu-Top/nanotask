@@ -266,7 +266,7 @@ export function TimelinePanel({
     setElapsedSec(0);
     const id = window.setInterval(() => setElapsedSec(Math.floor((Date.now() - startedAt) / 1000)), 1000);
     return () => window.clearInterval(id);
-  }, [isRunning, submitting, activeRun?.run_id]);
+  }, [isRunning, submitting, activeRun?.run_id, activeRun?.turn, activeRun?.tool_calls.length]);
 
   useEffect(() => {
     if (activeRun && activeRun.status !== "created") setSubmitting(false);

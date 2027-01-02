@@ -109,7 +109,27 @@ async def test_shared_memory_graph_fts5_temporal_refutation_and_working_agent_re
         assert zh_hits["returned"] >= 1
         code_hits = await graph.search("MNT_RDONLY", scope=scope)
         assert code_hits["returned"] >= 2
+        # Unrelated query MUST return 0 matches (verified/pitfall bonuses must not cause false matches)
+        miss_hits = await graph.search("completely_unrelated_xyz_token", scope=scope)
+        assert miss_hits["returned"] == 0 and miss_hits["total_matches"] == 0
         pitfall_id = next(n["id"] for n in code_hits["nodes"] if n["kind"] == "pitfall")
+
+        # Auto-correction of inverted edge direction (obstacle --blocked_by--> attempt -> attempt --blocked_by--> obstacle)
+        _, corr_edges = await graph.apply_patch(
+            scope=scope,
+            run_id="run_prev",
+            thread_id="th_1",
+            add_nodes=[
+                {"ref": "a2", "kind": "attempt", "title": "尝试2", "source_turns": [190]},
+                {"ref": "o2", "kind": "obstacle", "title": "障碍2", "source_turns": [190]},
+            ],
+            add_edges=[{"src": "o2", "dst": "a2", "kind": "blocked_by"}],
+        )
+        assert len(corr_edges) == 1
+        g_after = await graph.get_graph(scope=scope)
+        kinds_by_id = {n["id"]: n["kind"] for n in g_after["nodes"]}
+        assert kinds_by_id[corr_edges[0].src_id] == "attempt"
+        assert kinds_by_id[corr_edges[0].dst_id] == "obstacle"
 
         # 3. Working agent in a fresh session gets Block-2 directory hook and actively queries memory_search + memory_trace
         worker_provider = ReplayProvider([
@@ -218,4 +238,37 @@ async def test_side_review_pause_chat_and_three_resolutions_zero_pollution(tmp_p
         assert not any("这个改动安全吗" in m.plain_text() for m in new_handle.state.messages)
     finally:
         await hub.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_recovery_allows_observer_event_before_checkpoint_saved(tmp_path: Path) -> None:
+    from nanotask.app.recovery import load_recovery_state
+    from nanotask.core import Checkpoint, EventKind, RunState, RunStatus
+    from nanotask.core.checkpoint import snapshot_run
+
+    store = SQLiteStore(tmp_path / "rec_obs.sqlite3")
+    try:
+        state = RunState(run_id="run_obs_rec", thread_id="th_1", status=RunStatus.RUNNING, turn=24)
+        e1 = await store.append_event("run_obs_rec", EventKind.TOOL_COMPLETED, {"call_id": "c1", "tool": "exec", "output": "ok"})
+        await store.save_checkpoint(
+            Checkpoint(
+                run_id="run_obs_rec",
+                turn=24,
+                event_seq=e1.seq,
+                status=RunStatus.RUNNING,
+                state_snapshot=snapshot_run(state),
+            )
+        )
+        # Asynchronous observer event lands right between tool.completed and checkpoint.saved
+        await store.append_event("run_obs_rec", EventKind.OBSERVER_UPDATED, {"status": "analyzing", "turn": 24})
+        await store.append_event("run_obs_rec", EventKind.CHECKPOINT_SAVED, {"turn": 24, "event_seq": e1.seq})
+        await store.append_event("run_obs_rec", EventKind.TURN_STARTED, {"turn": 25})
+        await store.append_event("run_obs_rec", EventKind.ERROR_RAISED, {"kind": "ProviderError", "message": "safety"})
+        await store.append_event("run_obs_rec", EventKind.RUN_FINISHED, {"status": "failed", "outcome": "failure", "error": "safety"})
+
+        recovered = await load_recovery_state(store, "run_obs_rec")
+        assert recovered.turn == 24
+        assert recovered.last_event_seq == 6
+    finally:
         store.close()

@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import json
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -34,14 +34,20 @@ _OBSERVER_SYSTEM_PROMPT = (
     "2) 把增量事件编译为【增量因果记忆图谱补丁】（Append-Only，绝不丢失历史步骤），供人类追溯与主 Agent 后续查历史避坑。\n"
     "节点类型 kind 仅限 5 种：goal(目标/阶段), attempt(尝试/改动), obstacle(报错/撞墙), finding(已证实根因/结论), pitfall(可跨会话复用的避坑经验)。\n"
     "节点状态 status：active | succeeded | failed | deviated(方案外擅自绕路) | verified | refuted | superseded。\n"
-    "因果边 kind：spawns | blocked_by | pivots_to | confirms | refutes(自动把旧节点标为已证伪) | yields_pitfall | relates_to。\n"
+    "因果边 kind（严格遵守 src -> dst 方向）：\n"
+    "  - spawns: goal -> attempt 或 attempt -> 子步骤\n"
+    "  - blocked_by: attempt -> obstacle（尝试受阻于某个报错/障碍）\n"
+    "  - pivots_to: 旧attempt -> 新attempt\n"
+    "  - confirms / refutes: 新finding/attempt -> 旧finding/attempt（refutes 会把旧节点标为已证伪）\n"
+    "  - yields_pitfall: obstacle/attempt -> pitfall\n"
+    "  - relates_to: 其它关联\n"
     "严格只输出合法 JSON 对象：\n"
     "{\n"
-    '  "current_action": "1-2句简体中文，概括此刻动作",\n'
+    '  "current_action": "1-2句简体中文，概括此刻动作（若出现 [RUN FINISHED status=failed] 或 [ERROR]，必须如实报告失败与原因，严禁虚报完成！）",\n'
     '  "decisions_and_deviations": ["本轮或近期关键决策/方案外绕路（最多5条）"],\n'
     '  "file_intents": ["文件路径：修改或排查意图（最多6条）"],\n'
     '  "risk_level": "ok | warn | alert",\n'
-    '  "risk_note": "无风险留空；有偏离、死循环或副作用风险用1句提醒",\n'
+    '  "risk_note": "无风险留空；有失败/拦截/Traceback/偏离/死循环时用1句直白提醒",\n'
     '  "add_nodes": [\n'
     '    {"ref": "n1", "kind": "attempt|obstacle|finding|pitfall|goal", "status": "active|succeeded|failed|deviated|verified", '
     '"title": "简明中文标题", "detail": "根因/做法/避坑建议", "keywords": ["中英双语关键词", "函数名或错误码"], '
@@ -50,7 +56,8 @@ _OBSERVER_SYSTEM_PROMPT = (
     '  "update_nodes": [{"id": "已有节点真实ID", "status": "succeeded|failed|verified|refuted", "detail": "补充结论"}],\n'
     '  "add_edges": [{"src": "已有ID或ref", "dst": "已有ID或ref", "kind": "blocked_by|pivots_to|refutes|confirms|yields_pitfall|spawns", "note": "简短因果说明"}]\n'
     "}\n"
-    "规则：只在有实质新进展/新尝试/新报错/新结论/新避坑时新增节点，避免重复添加相同节点；已有节点请用 update_nodes 更新状态。"
+    "规则：1) 同一阶段/同一编译验证或同一根因请用 update_nodes 合并更新已有节点，切勿反复新增近义重复节点；"
+    "2) 若工具输出含 [stderr]/Traceback 或出现 [ERROR]/[RUN FINISHED status=failed]，严禁把 goal 标为 succeeded，必须记录 obstacle 并设为 warn/alert。"
 )
 
 
@@ -64,6 +71,69 @@ class _RunWatchState:
     pending_recheck: bool = False
     task: asyncio.Task[None] | None = None
     buffered: list[RunEvent] = field(default_factory=list)
+
+
+def _extract_failure_error(run: RunView, batch: Sequence[RunEvent]) -> str | None:
+    if run.status in {"failed", "interrupted"} and run.error:
+        return str(run.error)
+    failed_events = [
+        e
+        for e in reversed(batch)
+        if e.kind == EventKind.ERROR_RAISED
+        or (e.kind == EventKind.RUN_FINISHED and str(e.payload.get("status") or "") in {"failed", "interrupted"})
+    ]
+    if not failed_events and run.status not in {"failed", "interrupted"}:
+        return None
+    for e in failed_events:
+        msg = str(e.payload.get("message") or e.payload.get("error") or "")
+        if msg:
+            return msg
+    return f"status={run.status}"
+
+
+def _build_observer_report(
+    parsed: Mapping[str, Any],
+    run: RunView,
+    batch: Sequence[RunEvent],
+    *,
+    model_name: str,
+    counts: Mapping[str, int],
+    prev_graph_version: int,
+) -> ObserverReportView:
+    current_action = str(parsed.get("current_action") or "").strip()
+    risk = str(parsed.get("risk_level") or "ok").strip().lower()
+    if risk not in {"ok", "warn", "alert"}:
+        risk = "ok"
+    risk_note = str(parsed.get("risk_note") or "").strip()
+    failure_err = _extract_failure_error(run, batch)
+    if failure_err is not None:
+        risk = "alert"
+        if failure_err[:40] not in risk_note:
+            risk_note = f"任务异常终止：{failure_err[:220]}"
+        if not current_action or any(w in current_action for w in ("完成", "收尾", "成功")):
+            current_action = f"任务在第 {run.turn} 轮因异常终止（status={run.status}），等待人工决定恢复或调整方向。"
+    return ObserverReportView(
+        seq=batch[-1].seq,
+        turn=run.turn,
+        updated_at=utc_now_iso(),
+        model=model_name,
+        status="ready",
+        current_action=current_action,
+        decisions_and_deviations=[
+            str(x).strip() for x in (parsed.get("decisions_and_deviations") or []) if str(x).strip()
+        ][:8],
+        file_intents=[
+            str(x).strip() for x in (parsed.get("file_intents") or []) if str(x).strip()
+        ][:8],
+        risk_level=cast(Literal["ok", "warn", "alert"], risk),
+        risk_note=risk_note,
+        last_error="",
+        node_count=counts["node_count"],
+        pitfall_count=counts["pitfall_count"],
+        deviation_count=counts["deviation_count"],
+        obstacle_count=counts["obstacle_count"],
+        graph_version=prev_graph_version + 1,
+    )
 
 
 def pick_observer_model(hub: ControlPlaneHub, cfg: ObserverSettingsView) -> str:
@@ -152,8 +222,19 @@ def _summarize_events(events: list[RunEvent]) -> tuple[str, list[int]]:
             lines.append(f"-> {p.get('tool')} {json.dumps(compact_args, ensure_ascii=False)}")
         elif k == EventKind.TOOL_COMPLETED:
             err = " [ERROR]" if p.get("is_error") else ""
-            out = str(p.get("preview") or p.get("output") or "")[:400]
+            full_out = str(p.get("output") or p.get("preview") or "")
+            out = full_out[:400]
+            stderr_idx = full_out.find("[stderr]")
+            if stderr_idx >= 0 and stderr_idx >= 360:
+                out += "\n" + full_out[stderr_idx : stderr_idx + 360]
             lines.append(f"<- {p.get('tool')}{err}: {out}")
+        elif k == EventKind.ERROR_RAISED:
+            lines.append(f"[ERROR] {p.get('kind') or 'Error'}: {str(p.get('message') or '')[:500]}")
+        elif k == EventKind.RUN_FINISHED:
+            st_val = str(p.get("status") or "")
+            oc_val = str(p.get("outcome") or "")
+            er_val = str(p.get("error") or "")[:500]
+            lines.append(f"[RUN FINISHED] status={st_val} outcome={oc_val}" + (f" error={er_val}" if er_val else ""))
         elif k == EventKind.ARTIFACT_CREATED and p.get("kind") == "diff":
             data = p.get("data") or {}
             diff = str(data.get("diff") or "")[:360] if isinstance(data, Mapping) else ""
@@ -251,7 +332,7 @@ class ObserverService:
         turn_delta = run.turn - ws.last_observed_turn
         urgent = ws.pending_write or ws.error_streak >= 2
         cadence_hit = turn_delta >= max(1, cfg.turn_interval)
-        idle_hit = elapsed >= max(5.0, cfg.max_idle_seconds)
+        idle_hit = turn_delta >= 1 and elapsed >= max(5.0, cfg.max_idle_seconds)
 
         should_run = force or (
             elapsed >= max(2.0, cfg.min_interval_seconds) and (urgent or cadence_hit or idle_hit)
@@ -345,31 +426,13 @@ class ObserverService:
                 default_turns=batch_turns,
             )
             counts = await self._hub.memory_graph.summarize_counts(run_id=run_id)
-
-            risk = str(parsed.get("risk_level") or "ok").strip().lower()
-            if risk not in {"ok", "warn", "alert"}:
-                risk = "ok"
-            report = ObserverReportView(
-                seq=batch[-1].seq,
-                turn=run.turn,
-                updated_at=utc_now_iso(),
-                model=str(getattr(provider, "model", "") or target_model),
-                status="ready",
-                current_action=current_action,
-                decisions_and_deviations=[
-                    str(x).strip() for x in (parsed.get("decisions_and_deviations") or []) if str(x).strip()
-                ][:8],
-                file_intents=[
-                    str(x).strip() for x in (parsed.get("file_intents") or []) if str(x).strip()
-                ][:8],
-                risk_level=cast(Literal["ok", "warn", "alert"], risk),
-                risk_note=str(parsed.get("risk_note") or "").strip(),
-                last_error="",
-                node_count=counts["node_count"],
-                pitfall_count=counts["pitfall_count"],
-                deviation_count=counts["deviation_count"],
-                obstacle_count=counts["obstacle_count"],
-                graph_version=prev.graph_version + 1,
+            report = _build_observer_report(
+                parsed,
+                run,
+                batch,
+                model_name=str(getattr(provider, "model", "") or target_model),
+                counts=counts,
+                prev_graph_version=prev.graph_version,
             )
             ws.last_observed_seq = batch[-1].seq
             ws.last_observed_turn = run.turn

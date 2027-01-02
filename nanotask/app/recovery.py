@@ -16,6 +16,10 @@ _RETRYABLE_EVENTS = frozenset({
     EventKind.SIDE_REVIEW_UPDATED,
     EventKind.ERROR_RAISED,
 })
+_OUT_OF_BAND_EVENTS = frozenset({
+    EventKind.OBSERVER_UPDATED,
+    EventKind.SIDE_REVIEW_UPDATED,
+})
 _RESUMABLE_STATUSES = {RunStatus.RUNNING, RunStatus.WAITING_APPROVAL, RunStatus.NEED_HUMAN}
 _RUN_ABORTED = {RunStatus.FAILED.value, RunStatus.CANCELLED.value, RunStatus.INTERRUPTED.value}
 
@@ -38,17 +42,26 @@ async def load_recovery_state(store: Store, run_id: str) -> RunState:
         if not events or events[0].seq != checkpoint.event_seq:
             raise ValueError("checkpoint event is missing from the run log")
         events = events[1:]
+    seen_checkpoint_saved = False
+    seen_post_boundary_step = False
     for event in events:
         if event.run_id != run_id or event.seq != state.last_event_seq + 1:
             raise ValueError("run log is not contiguous after the checkpoint")
         if event.kind == EventKind.CHECKPOINT_SAVED:
-            safe = (event.seq == checkpoint.event_seq + 1 and
-                    event.payload.get("event_seq") == checkpoint.event_seq and
-                    event.payload.get("turn") == checkpoint.turn)
+            safe = (
+                not seen_checkpoint_saved
+                and not seen_post_boundary_step
+                and event.payload.get("event_seq") == checkpoint.event_seq
+                and event.payload.get("turn") == checkpoint.turn
+            )
+            seen_checkpoint_saved = True
         elif event.kind == EventKind.RUN_FINISHED:
             safe = event.payload.get("status") in _RUN_ABORTED
+            seen_post_boundary_step = True
         else:
             safe = event.kind in _RETRYABLE_EVENTS
+            if event.kind not in _OUT_OF_BAND_EVENTS:
+                seen_post_boundary_step = True
         if not safe:
             raise ValueError(f"cannot safely resume: {event.kind.value} after checkpoint (seq {event.seq})")
         if event.kind == EventKind.RUN_STARTED:
