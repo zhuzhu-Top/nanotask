@@ -2,6 +2,7 @@ import { Bot, Brain, ChevronDown, ChevronRight, GitFork, Loader2, RotateCcw, Squ
 import type { RunView } from "../generated/protocol";
 import { t } from "../i18n";
 import { ComposerChips } from "../shared/ComposerChips";
+import { indexRunDiffArtifacts, type EditDiffPayload } from "../shared/diffPreview";
 import { MarkdownView } from "../shared/MarkdownView";
 import { LiveToolCard, ToolCallCard } from "./ToolCallCard";
 import { describeTool } from "./toolDisplay";
@@ -32,6 +33,7 @@ interface Props {
   onRestart: (prompt: string) => void;
   onHumanRespond?: (runId: string, text: string) => void;
   onOpenFile?: (path: string, host?: string) => void;
+  onOpenDiff?: (path: string, host: string | undefined, payload: EditDiffPayload) => void;
   onRequestRestore?: (runId: string, snapshotId: string, prompt: string) => void;
 }
 
@@ -50,9 +52,11 @@ export function RunCard({
   onRestart,
   onHumanRespond,
   onOpenFile,
+  onOpenDiff,
   onRequestRestore,
 }: Props) {
   const callsById = indexCalls(run.tool_calls);
+  const diffBySeq = indexRunDiffArtifacts(run.timeline, run.artifacts);
   const aborted = ["interrupted", "failed", "cancelled"].includes(run.status);
   const liveCalls = run.status === "running" ? run.tool_calls.filter((tc) => tc.status === "running") : [];
   const liveDisplays = liveCalls.map((tc) => ({ tc, display: describeTool(tc.name, tc.arguments) }));
@@ -116,7 +120,9 @@ export function RunCard({
                     seq={entry.seq}
                     hostId={run.host_id}
                     token={token}
+                    unifiedDiff={diffBySeq.get(entry.seq)}
                     onOpenFile={onOpenFile && ((path, host) => onOpenFile(path, host || run.host_id))}
+                    onOpenDiff={onOpenDiff && ((path, host, payload) => onOpenDiff(path, host || run.host_id, payload))}
                   />
                 ))}
             </div>
@@ -138,7 +144,9 @@ export function RunCard({
               seq={entry.seq}
               hostId={run.host_id}
               token={token}
+              unifiedDiff={diffBySeq.get(entry.seq)}
               onOpenFile={onOpenFile && ((path, host) => onOpenFile(path, host || run.host_id))}
+              onOpenDiff={onOpenDiff && ((path, host, payload) => onOpenDiff(path, host || run.host_id, payload))}
             />
           );
         }

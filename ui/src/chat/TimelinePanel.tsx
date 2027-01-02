@@ -3,6 +3,7 @@ import { ArrowDown, Loader2, Terminal, Upload } from "lucide-react";
 import type { RunView } from "../generated/protocol";
 import { t } from "../i18n";
 import { NT_DRAG_MIME, type TreeEntry } from "../shared/workspaceTypes";
+import type { EditDiffPayload } from "../shared/diffPreview";
 import { useAppStore, type ComposerAttachment } from "../store/useAppStore";
 import { apiFetch } from "../transport/apiClient";
 import { ObserverBanner } from "./ObserverBanner";
@@ -29,6 +30,7 @@ interface Props {
   onFork?: (runId: string, atTurn?: number) => void;
   onHumanRespond?: (runId: string, text: string) => void;
   onOpenFile?: (path: string, host?: string) => void;
+  onOpenDiff?: (path: string, host: string | undefined, payload: EditDiffPayload) => void;
   onOpenObserver?: () => void;
   onRefreshObserver?: (runId: string) => void;
   onPauseAndReview?: (runId: string) => void;
@@ -65,6 +67,7 @@ export function TimelinePanel({
   onFork,
   onHumanRespond,
   onOpenFile,
+  onOpenDiff,
   onOpenObserver,
   onRefreshObserver,
   onPauseAndReview,
@@ -384,6 +387,7 @@ export function TimelinePanel({
               }}
               onHumanRespond={onHumanRespond}
               onOpenFile={onOpenFile}
+              onOpenDiff={onOpenDiff}
               onRequestRestore={onRequestRestore}
             />
           ))}

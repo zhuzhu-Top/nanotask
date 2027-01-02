@@ -6,6 +6,8 @@ import {
 } from "lucide-react";
 import { ensureLanguageLoaded, highlightCodeSync } from "../theme/highlighter";
 import { apiUrl } from "../transport/apiClient";
+import type { EditDiffPayload } from "../shared/diffPreview";
+import { InlineDiffPreview } from "./InlineDiffPreview";
 import { basename, describeTool, fileLanguage, type DiffLine, type TerminalResult, type ToolDisplay } from "./toolDisplay";
 import { t } from "../i18n";
 
@@ -20,7 +22,9 @@ interface Props {
   seq: number;
   hostId?: string;
   token?: string;
+  unifiedDiff?: string;
   onOpenFile?: (path: string, host?: string) => void;
+  onOpenDiff?: (path: string, host: string | undefined, payload: EditDiffPayload) => void;
 }
 
 const ICONS = {
@@ -145,7 +149,7 @@ export function LiveToolCard({ display, startedAt }: { display: ToolDisplay; sta
   );
 }
 
-export function ToolCallCard({ toolName, argumentsObj, output, preview, durationMs, isError, turn, seq, hostId, token, onOpenFile }: Props) {
+export function ToolCallCard({ toolName, argumentsObj, output, preview, durationMs, isError, turn, seq, hostId, token, unifiedDiff, onOpenFile, onOpenDiff }: Props) {
   const [expanded, setExpanded] = useState(isError);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [imageDims, setImageDims] = useState<{ w: number; h: number } | null>(null);
@@ -154,19 +158,32 @@ export function ToolCallCard({ toolName, argumentsObj, output, preview, duration
   const display = useMemo(() => describeTool(toolName, argumentsObj, fullOutput, isError), [toolName, argumentsObj, fullOutput, isError]);
   const Icon = ICONS[display.kind];
   const path = display.path;
+  const isDiffTool = display.kind === "edit" || (display.kind === "write" && Boolean(unifiedDiff?.trim()));
+  const hasInlineDiff = isDiffTool && !isError && Boolean(unifiedDiff?.trim() || (display.diff && display.diff.length > 0));
+  const diffPayload: EditDiffPayload | null = path && isDiffTool
+    ? {
+        unifiedDiff,
+        oldString: typeof argumentsObj.old_string === "string" ? argumentsObj.old_string : undefined,
+        newString: typeof argumentsObj.new_string === "string" ? argumentsObj.new_string : undefined,
+        replaceAll: argumentsObj.replace_all === true,
+        title: display.title,
+        seq,
+        toolName,
+      }
+    : null;
   const imageHost = display.host || hostId || "local";
   const imageSrc = toolName === "view_image" && !isError && path
     ? apiUrl(`/api/workspace/raw?host_id=${encodeURIComponent(imageHost)}&path=${encodeURIComponent(path)}${token ? `&token=${encodeURIComponent(token)}` : ""}`)
     : "";
   const snippet = preview.replace(/\s+/g, " ").slice(0, 90);
-  const showPreview = !expanded && !imageSrc && snippet && (display.kind === "read" || display.kind === "other");
+  const showPreview = !expanded && !imageSrc && !hasInlineDiff && snippet && (display.kind === "read" || display.kind === "other");
   const specialized = Boolean(display.code || display.diff || display.terminal || display.rows || imageSrc);
   const args = expanded ? JSON.stringify(argumentsObj, null, 2) : "";
   return (
     <div className={`min-w-0 overflow-hidden rounded-xl border text-sm ${isError ? "border-bad/45 bg-bad/5" : "border-line bg-surface"}`}>
       <div className="flex min-w-0 items-start">
         <button type="button" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}
-          className="flex min-w-0 flex-1 items-start gap-2.5 px-3 py-2.5 text-left hover:bg-surface-hover">
+          className="flex min-w-0 flex-1 items-start gap-2.5 px-3 py-2 text-left hover:bg-surface-hover">
           {expanded ? <ChevronDown aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-ink-muted" /> : <ChevronRight aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-ink-muted" />}
           <Icon aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-accent" />
           <span className="flex min-w-0 flex-1 flex-col gap-1">
@@ -182,13 +199,30 @@ export function ToolCallCard({ toolName, argumentsObj, output, preview, duration
             {showPreview && <span className="truncate font-mono text-xs text-ink-muted">{snippet}</span>}
           </span>
         </button>
-        {path && onOpenFile && (
+        {path && diffPayload && onOpenDiff ? (
+          <button
+            type="button"
+            title={t("View this diff in full file: {path}", { path })}
+            onClick={() => onOpenDiff(path, display.host, diffPayload)}
+            className="m-2 inline-flex max-w-[38%] shrink-0 items-center gap-1 rounded-md border border-line bg-codebg px-2 py-1 text-[11px] font-medium text-accent hover:bg-accent-soft"
+          >
+            <FileDiff aria-hidden="true" className="h-3 w-3 shrink-0" />
+            <span className="truncate">{t("View in file")}</span>
+          </button>
+        ) : path && onOpenFile ? (
           <button type="button" title={`Open ${path}${display.host ? ` on ${display.host}` : ""}`} onClick={() => onOpenFile(path, display.host)}
             className="m-2 inline-flex max-w-[35%] shrink-0 items-center gap-1 rounded-md border border-line bg-codebg px-1.5 py-1 font-mono text-[11px] text-accent hover:bg-accent-soft">
             <ExternalLink aria-hidden="true" className="h-3 w-3 shrink-0" /><span className="truncate">{basename(path)}</span>
           </button>
-        )}
+        ) : null}
       </div>
+      {hasInlineDiff && !expanded && (
+        <InlineDiffPreview
+          unifiedDiff={unifiedDiff}
+          diffLines={display.diff ?? []}
+          onExpandFull={() => setExpanded(true)}
+        />
+      )}
       {imageSrc && (
         <div className="border-t border-line bg-codebg/70 px-3 py-2.5">
           {imageFailed ? (

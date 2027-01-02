@@ -211,3 +211,60 @@ it("renders inline image thumbnail and lightbox for view_image tool calls", () =
   fireEvent.click(screen.getByRole("button", { name: "Preview shots/ui.png" }));
   expect(screen.getAllByAltText("shots/ui.png")).toHaveLength(2);
 });
+
+it("shows compact inline diff preview by default with line numbers and View in file diff action", async () => {
+  const { reconstructEditPair } = await import("../shared/diffPreview");
+  const onOpenDiff = vi.fn();
+  const unifiedDiff = [
+    "--- a/tests/test_x.py",
+    "+++ b/tests/test_x.py",
+    "@@ -317,3 +317,3 @@",
+    " ])",
+    "-engine = RunEngine(provider=provider, tools=reg)",
+    "+engine = RunEngine(provider=provider, tools=reg, store=InMemoryStore())",
+    " res = await engine.run(state)",
+  ].join("\n");
+
+  render(
+    <ToolCallCard
+      {...defaults}
+      toolName="edit"
+      argumentsObj={{
+        path: "tests/test_x.py",
+        old_string: "engine = RunEngine(provider=provider, tools=reg)",
+        new_string: "engine = RunEngine(provider=provider, tools=reg, store=InMemoryStore())",
+      }}
+      output="Edited tests/test_x.py"
+      unifiedDiff={unifiedDiff}
+      onOpenDiff={onOpenDiff}
+    />
+  );
+
+  // Visible immediately without clicking expand
+  expect(screen.getByText("317")).toBeInTheDocument();
+  expect(screen.getAllByText("318")).toHaveLength(2);
+  expect(screen.getByText(", store=InMemoryStore()")).toHaveClass("bg-ok/30");
+
+  // Top-right button opens this edit's full-file diff
+  fireEvent.click(screen.getByRole("button", { name: /View in file/ }));
+  expect(onOpenDiff).toHaveBeenCalledWith(
+    "tests/test_x.py",
+    "",
+    expect.objectContaining({
+      unifiedDiff,
+      oldString: "engine = RunEngine(provider=provider, tools=reg)",
+      newString: "engine = RunEngine(provider=provider, tools=reg, store=InMemoryStore())",
+    }),
+  );
+
+  // Reconstructs full original file and reveals the edited line
+  const fullCurrent = "line1\nline2\nengine = RunEngine(provider=provider, tools=reg, store=InMemoryStore())\nline4";
+  const pair = reconstructEditPair(fullCurrent, {
+    oldString: "engine = RunEngine(provider=provider, tools=reg)",
+    newString: "engine = RunEngine(provider=provider, tools=reg, store=InMemoryStore())",
+  });
+  expect(pair.mode).toBe("full-file");
+  expect(pair.revealLine).toBe(3);
+  expect(pair.original).toBe("line1\nline2\nengine = RunEngine(provider=provider, tools=reg)\nline4");
+  expect(pair.modified).toBe(fullCurrent);
+});

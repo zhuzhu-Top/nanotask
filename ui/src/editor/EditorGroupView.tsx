@@ -5,6 +5,7 @@ import { t, useLocale } from "../i18n";
 import type { EditorGroup, EditorTab } from "../store/useWorkbenchStore";
 import { useWorkbenchStore } from "../store/useWorkbenchStore";
 import { apiFetch, apiUrl } from "../transport/apiClient";
+import { EditorDiffView } from "./EditorDiffView";
 import { EditorFallbackBody } from "./EditorFallbackBody";
 import { EditorImagePreview } from "./EditorImagePreview";
 import { EditorTabs } from "./EditorTabs";
@@ -53,6 +54,7 @@ interface Props {
 export function EditorGroupView({ group, isActiveGroup, canSplit, canCloseGroup, token, onAttachRange, onFileSaved, onOpenChanges }: Props) {
   useLocale();
   const setActiveTab = useWorkbenchStore((s) => s.setActiveTab);
+  const openFileTab = useWorkbenchStore((s) => s.openFileTab);
   const closeTab = useWorkbenchStore((s) => s.closeTab);
   const setTabDirty = useWorkbenchStore((s) => s.setTabDirty);
   const splitEditorGroup = useWorkbenchStore((s) => s.splitEditorGroup);
@@ -103,7 +105,7 @@ export function EditorGroupView({ group, isActiveGroup, canSplit, canCloseGroup,
   };
 
   useEffect(() => {
-    if (!activeTab || !filePath) {
+    if (!activeTab || !filePath || activeTab.kind === "diff") {
       setFile(null);
       return;
     }
@@ -233,7 +235,7 @@ export function EditorGroupView({ group, isActiveGroup, canSplit, canCloseGroup,
   useEffect(() => { quoteSelectionRef.current = quoteSelection; }, [quoteSelection]);
 
   useEffect(() => {
-    if (isJsdom || !monacoContainerRef.current || !file || file.is_binary || preview) return;
+    if (isJsdom || !monacoContainerRef.current || !file || file.is_binary || preview || activeTab?.kind === "diff") return;
     let disposed = false;
     let changeSub: MonacoNS.IDisposable | null = null;
     let cursorSub: MonacoNS.IDisposable | null = null;
@@ -369,71 +371,59 @@ export function EditorGroupView({ group, isActiveGroup, canSplit, canCloseGroup,
         onSelectTab={(id) => setActiveTab(group.id, id)} onCloseTab={(id) => closeTab(group.id, id)}
         onSplitGroup={splitEditorGroup} onCloseGroup={() => closeEditorGroup(group.id)}
       />
-
-      <EditorToolbar
-        filePath={filePath} language={file?.language}
-        dirty={Boolean(activeTab.dirty || (editingFallback && draft !== file?.content))}
-        saveToast={saveToast} isMarkdown={isMarkdown} mode={mode} loading={loading}
-        hasBinary={Boolean(file?.is_binary)} hasFile={Boolean(file)} truncated={Boolean(file?.truncated)}
-        rangeMin={rangeMin} rangeMax={rangeMax} saving={saving} copied={copied} isJsdom={isJsdom}
-        editingFallback={editingFallback} onSwitchMode={switchMode} onQuoteSelection={quoteSelection}
-        onOpenInlineEdit={() => setInlineEditOpen(true)} onSave={() => void saveEdit()} onOpenChanges={onOpenChanges}
-        onCopyPath={() => { if (!file) return; void navigator.clipboard?.writeText(file.path); setCopied(true); window.setTimeout(() => setCopied(false), 1200); }}
-        onStartFallbackEdit={() => setEditingFallback(true)}
-        onCancelFallbackEdit={() => { setDraft(file?.content ?? ""); setEditingFallback(false); }}
-      />
-
-      {error && <div className="border-b border-bad/40 bg-bad/10 px-4 py-2 text-xs text-bad">{error}</div>}
-      {isActiveGroup && file && !file.is_binary && !file.truncated && !preview && (
-        <InlineEditWidget
-          open={inlineEditOpen} hostId={hostId} filePath={file.path}
-          content={editorRef.current ? editorRef.current.getValue() : draft}
-          selection={inlineSelectionText}
-          startLine={editorRef.current?.getSelection()?.startLineNumber ?? rangeMin ?? 1}
-          endLine={editorRef.current?.getSelection()?.endLineNumber ?? rangeMax ?? draft.split("\n").length}
-          token={token} onClose={() => setInlineEditOpen(false)} onAccept={applyInlineEdit}
+      {activeTab.kind === "diff" ? (
+        <EditorDiffView
+          tab={activeTab} token={token}
+          onOpenSourceFile={(line) => openFileTab({ hostId: activeTab.hostId, path: activeTab.path, kind: "file", line })}
         />
-      )}
-      {loading && <div className="p-6 text-sm text-ink-muted">{t("Loading {path}...", { path: filePath })}</div>}
-      {!loading && file?.is_image && (
-        <EditorImagePreview
-          src={apiUrl(`/api/workspace/raw?host_id=${encodeURIComponent(hostId)}&path=${encodeURIComponent(file.path)}${token ? `&token=${encodeURIComponent(token)}` : ""}`)}
-          filePath={file.path} hostId={hostId} size={file.size} mimeType={file.mime_type}
-        />
-      )}
-      {!loading && file?.is_binary && !file?.is_image && (
-        <div className="p-6 text-sm text-ink-muted">
-          {t("Binary file ({size} bytes) cannot be rendered as UTF-8 text.", { size: file.size.toLocaleString() })}
-        </div>
-      )}
-      {!loading && file && !file.is_binary && file.truncated && (
-        <div className="shrink-0 border-b border-warn/35 bg-warn/10 px-4 py-1.5 text-xs text-warn">
-          {t("Only part of this file was loaded (read-only).")}
-        </div>
-      )}
-
-      {preview && file && <MarkdownSplitPreview content={draft} />}
-      {!isJsdom && (
-        <div
-          ref={monacoContainerRef}
-          className={!loading && file && !file.is_binary && !preview ? "min-h-0 flex-1 overflow-hidden" : "hidden"}
-        />
-      )}
-      {!loading && file && !file.is_binary && !preview && isJsdom && (
-        <EditorFallbackBody
-          editingFallback={editingFallback}
-          draft={draft}
-          rangeMin={rangeMin}
-          rangeMax={rangeMax}
-          onChangeDraft={setDraft}
-          onSelectLine={(lineNo, shift) => {
-            if (shift && selStart !== null) setSelEnd(lineNo);
-            else {
-              setSelStart(lineNo);
-              setSelEnd(lineNo);
-            }
-          }}
-        />
+      ) : (
+        <>
+          <EditorToolbar
+            filePath={filePath} language={file?.language}
+            dirty={Boolean(activeTab.dirty || (editingFallback && draft !== file?.content))}
+            saveToast={saveToast} isMarkdown={isMarkdown} mode={mode} loading={loading}
+            hasBinary={Boolean(file?.is_binary)} hasFile={Boolean(file)} truncated={Boolean(file?.truncated)}
+            rangeMin={rangeMin} rangeMax={rangeMax} saving={saving} copied={copied} isJsdom={isJsdom}
+            editingFallback={editingFallback} onSwitchMode={switchMode} onQuoteSelection={quoteSelection}
+            onOpenInlineEdit={() => setInlineEditOpen(true)} onSave={() => void saveEdit()} onOpenChanges={onOpenChanges}
+            onCopyPath={() => { if (!file) return; void navigator.clipboard?.writeText(file.path); setCopied(true); window.setTimeout(() => setCopied(false), 1200); }}
+            onStartFallbackEdit={() => setEditingFallback(true)}
+            onCancelFallbackEdit={() => { setDraft(file?.content ?? ""); setEditingFallback(false); }}
+          />
+          {error && <div className="border-b border-bad/40 bg-bad/10 px-4 py-2 text-xs text-bad">{error}</div>}
+          {isActiveGroup && file && !file.is_binary && !file.truncated && !preview && (
+            <InlineEditWidget
+              open={inlineEditOpen} hostId={hostId} filePath={file.path}
+              content={editorRef.current ? editorRef.current.getValue() : draft}
+              selection={inlineSelectionText}
+              startLine={editorRef.current?.getSelection()?.startLineNumber ?? rangeMin ?? 1}
+              endLine={editorRef.current?.getSelection()?.endLineNumber ?? rangeMax ?? draft.split("\n").length}
+              token={token} onClose={() => setInlineEditOpen(false)} onAccept={applyInlineEdit}
+            />
+          )}
+          {loading && <div className="p-6 text-sm text-ink-muted">{t("Loading {path}...", { path: filePath })}</div>}
+          {!loading && file?.is_image && (
+            <EditorImagePreview
+              src={apiUrl(`/api/workspace/raw?host_id=${encodeURIComponent(hostId)}&path=${encodeURIComponent(file.path)}${token ? `&token=${encodeURIComponent(token)}` : ""}`)}
+              filePath={file.path} hostId={hostId} size={file.size} mimeType={file.mime_type}
+            />
+          )}
+          {!loading && file?.is_binary && !file?.is_image && (
+            <div className="p-6 text-sm text-ink-muted">{t("Binary file ({size} bytes) cannot be rendered as UTF-8 text.", { size: file.size.toLocaleString() })}</div>
+          )}
+          {!loading && file && !file.is_binary && file.truncated && (
+            <div className="shrink-0 border-b border-warn/35 bg-warn/10 px-4 py-1.5 text-xs text-warn">{t("Only part of this file was loaded (read-only).")}</div>
+          )}
+          {preview && file && <MarkdownSplitPreview content={draft} />}
+          {!isJsdom && <div ref={monacoContainerRef} className={!loading && file && !file.is_binary && !preview ? "min-h-0 flex-1 overflow-hidden" : "hidden"} />}
+          {!loading && file && !file.is_binary && !preview && isJsdom && (
+            <EditorFallbackBody
+              editingFallback={editingFallback} draft={draft} rangeMin={rangeMin} rangeMax={rangeMax}
+              onChangeDraft={setDraft}
+              onSelectLine={(lineNo, shift) => { if (shift && selStart !== null) setSelEnd(lineNo); else { setSelStart(lineNo); setSelEnd(lineNo); } }}
+            />
+          )}
+        </>
       )}
     </div>
   );

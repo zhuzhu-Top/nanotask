@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
 import { QuickModelBar } from "../chat/QuickModelBar";
 import { t } from "../i18n";
+import type { EditDiffPayload } from "../shared/diffPreview";
 import { ErrorBoundary } from "../shared/ErrorBoundary";
 import { resolveActiveBackend } from "../store/activeBackend";
 import { useAppStore, type PanelKind } from "../store/useAppStore";
@@ -166,6 +167,15 @@ export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateA
     },
     [snapshot.active_host_id, setSelectedFilePath, openFileTab, setActivePanel],
   );
+  const openDiffInViewer = useCallback(
+    (path: string, host: string | undefined, diffPayload: EditDiffPayload) => {
+      const targetHost = host || snapshot.active_host_id;
+      setSelectedFilePath(path);
+      openFileTab({ hostId: targetHost, path, kind: "diff", diffPayload });
+      setActivePanel("files");
+    },
+    [snapshot.active_host_id, setSelectedFilePath, openFileTab, setActivePanel],
+  );
 
   const threadRunIds = activeThread?.run_ids ?? (activeRunId ? [activeRunId] : []);
   const threadRuns = threadRunIds.flatMap((id) => (runDetails[id] ? [runDetails[id]] : []));
@@ -250,6 +260,7 @@ export function WorkbenchLayout({ clientRef, appearance, isSupervised, onUpdateA
       onToggleReadOnly={() => setReadOnlyMode((v) => !v)}
       send={send}
       onOpenFile={openFileInViewer}
+      onOpenDiff={openDiffInViewer}
       onOpenObserver={() => setActivePanel("observer")}
       onRequestRestore={(runId, snapshotId, prompt) => setRestoreTarget({ runId, snapshotId, prompt })}
     />

@@ -544,6 +544,17 @@ const zh: Record<string, string> = {
   "Workbench views": "工作台视图",
   "Hide terminal sessions list": "隐藏终端会话列表",
   "Show terminal sessions list": "显示终端会话列表",
+  "View in file": "看文件",
+  "View this diff in full file: {path}": "在完整文件中查看这次 Diff: {path}",
+  "Show {n} more diff lines": "展开剩余 {n} 行变更",
+  "Full-file diff": "完整文件 Diff",
+  "Edit snippet diff": "本次修改片段 Diff",
+  "Previous change": "上一处变更",
+  "Next change": "下一处变更",
+  "Inline": "内联",
+  "Open File": "打开文件",
+  "This file was modified again later; showing this edit's original snippet diff.": "该文件后续被再次修改过，当前展示本次编辑的原始片段 Diff。",
+  "This file was modified again later; showing this edit's original hunk diff.": "该文件后续被再次修改过，当前展示本次编辑的原始变更块 Diff。",
 };
 
 export const DICTIONARIES: Record<LocaleId, Record<string, string>> = {

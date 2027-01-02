@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { ApprovalBanner } from "../chat/ApprovalBanner";
 import { TimelinePanel } from "../chat/TimelinePanel";
 import type { RunView } from "../generated/protocol";
+import type { EditDiffPayload } from "../shared/diffPreview";
 import type { ComposerAttachment } from "../store/useAppStore";
 import type { NanoTaskWSClient } from "../transport/wsClient";
 
@@ -20,6 +21,7 @@ interface Props {
   onToggleReadOnly: () => void;
   send: (type: Parameters<NanoTaskWSClient["send"]>[0]["type"], payload: Record<string, unknown>) => void;
   onOpenFile: (path: string, host?: string) => void;
+  onOpenDiff?: (path: string, host: string | undefined, payload: EditDiffPayload) => void;
   onOpenObserver: () => void;
   onRequestRestore: (runId: string, snapshotId: string, prompt: string) => void;
 }
@@ -39,6 +41,7 @@ export function ChatDockPane({
   onToggleReadOnly,
   send,
   onOpenFile,
+  onOpenDiff,
   onOpenObserver,
   onRequestRestore,
 }: Props) {
@@ -88,6 +91,7 @@ export function ChatDockPane({
         onFork={(runId, atTurn) => send("cmd.run.fork", { run_id: runId, at_turn: atTurn })}
         onHumanRespond={(runId, text) => send("cmd.human.respond", { run_id: runId, text })}
         onOpenFile={onOpenFile}
+        onOpenDiff={onOpenDiff}
         onOpenObserver={onOpenObserver}
         onRefreshObserver={(runId) => send("cmd.observer.refresh", { run_id: runId })}
         onPauseAndReview={(runId) => send("cmd.observer.pause_and_review", { run_id: runId })}

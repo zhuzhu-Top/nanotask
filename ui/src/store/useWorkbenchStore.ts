@@ -1,5 +1,15 @@
 import { create } from "zustand";
 
+export interface EditDiffPayload {
+  unifiedDiff?: string;
+  oldString?: string;
+  newString?: string;
+  replaceAll?: boolean;
+  title?: string;
+  seq?: number;
+  toolName?: string;
+}
+
 export type SidebarView = "files" | "search" | "git" | "sessions" | "subagents";
 export type BottomDockTab = "terminal" | "output";
 export type PaletteMode = null | "commands" | "files";
@@ -13,6 +23,7 @@ export interface EditorTab {
   dirty?: boolean;
   revealLine?: number;
   revealColumn?: number;
+  diffPayload?: EditDiffPayload;
 }
 
 export interface EditorGroup {
@@ -128,7 +139,14 @@ function readInitialEditorState(): { editorGroups: EditorGroup[]; activeGroupId:
 
 function saveEditorState(editorGroups: EditorGroup[], activeGroupId: string): void {
   try {
-    window.localStorage.setItem(STORAGE_TABS_KEY, JSON.stringify({ editorGroups, activeGroupId }));
+    const persisted = editorGroups.map((g) => ({
+      ...g,
+      tabs: g.tabs.filter((t) => t.kind === "file").map(({ diffPayload: _drop, ...rest }) => rest),
+      activeTabId: g.tabs.some((t) => t.id === g.activeTabId && t.kind === "file")
+        ? g.activeTabId
+        : g.tabs.find((t) => t.kind === "file")?.id ?? "",
+    }));
+    window.localStorage.setItem(STORAGE_TABS_KEY, JSON.stringify({ editorGroups: persisted, activeGroupId }));
   } catch {
     // ignore
   }
@@ -175,6 +193,7 @@ export interface WorkbenchState {
     line?: number;
     column?: number;
     groupId?: string;
+    diffPayload?: EditDiffPayload;
   }) => void;
   closeTab: (groupId: string, tabId: string) => void;
   closeActiveTab: () => void;
@@ -301,17 +320,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   setCursor: (cursor) => set({ cursor }),
   setInlineEditOpen: (open) => set({ inlineEditOpen: open }),
 
-  openFileTab: ({ hostId, path, kind = "file", line, column, groupId }) =>
+  openFileTab: ({ hostId, path, kind = "file", line, column, groupId, diffPayload }) =>
     set((s) => {
       const targetGroupId = groupId || s.activeGroupId || s.editorGroups[0]?.id || "group_1";
       const tabId = `${kind}::${hostId}::${path}`;
-      const label = path.split(/[\\/]/).pop() || path;
+      const base = path.split(/[\\/]/).pop() || path;
+      const label = kind === "diff" ? `${base} (Diff)` : base;
       const groups = s.editorGroups.map((g) => {
         if (g.id !== targetGroupId) return g;
         const existing = g.tabs.find((t) => t.id === tabId);
         const nextTab: EditorTab = existing
-          ? { ...existing, revealLine: line, revealColumn: column }
-          : { id: tabId, kind, hostId, path, label, dirty: false, revealLine: line, revealColumn: column };
+          ? { ...existing, label, revealLine: line, revealColumn: column, diffPayload: diffPayload ?? existing.diffPayload }
+          : { id: tabId, kind, hostId, path, label, dirty: false, revealLine: line, revealColumn: column, diffPayload };
         const tabs = existing
           ? g.tabs.map((t) => (t.id === tabId ? nextTab : t))
           : [...g.tabs, nextTab];
